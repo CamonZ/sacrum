@@ -133,6 +133,76 @@ defmodule Sacrum.ReviewThreads.GraphqlTest do
     assert %{"status" => "accepted", "entry" => ^entry} = write(c.conn, args, %{})
   end
 
+  test "typed GitHub links round-trip with the desktop client's full payload", c do
+    context = %{"kind" => "context", "thread_id" => "PRRT_kwDOAbc", "comment_id" => nil}
+    posted = %{"kind" => "posted", "thread_id" => "PRRT_kwDOAbc", "comment_id" => "PRRC_kwDOAbc"}
+
+    client_payload =
+      Map.merge(c.payload, %{
+        "tool_use_id" => nil,
+        "status" => "open",
+        "outdated_noted" => false,
+        "origin_kind" => "local",
+        "origin_ref" => nil,
+        "links" => [posted, context],
+        "deleted" => false
+      })
+
+    assert %{"status" => "accepted", "entry" => %{"revision" => 1} = original} =
+             write(c.conn, c.args, client_payload)
+
+    assert original["payload"]["links"] == [posted, context]
+    assert %{"entries" => [^original]} = page(c.conn, c.args)
+
+    update = %{c.args | key: Ecto.UUID.generate(), r: 1}
+
+    assert %{"status" => "accepted", "entry" => %{"revision" => 2} = unlinked} =
+             write(c.conn, update, %{"links" => [posted]})
+
+    assert unlinked["payload"]["links"] == [posted]
+    assert unlinked["payload"]["origin_ref"] == nil
+
+    unlinked_payload = Map.delete(c.payload, "links")
+
+    assert %{"entry" => %{"payload" => %{"links" => []}}} =
+             write(c.conn, %{c.args | id: Ecto.UUID.generate()}, unlinked_payload)
+  end
+
+  test "malformed links are rejected atomically", c do
+    assert %{"entry" => original} = write(c.conn, c.args, c.payload)
+    update = %{c.args | key: Ecto.UUID.generate(), r: 1}
+    link = %{"kind" => "context", "thread_id" => "PRRT_kwDOAbc"}
+
+    for links <- [
+          %{},
+          "PRRT_kwDOAbc",
+          ["PRRT_kwDOAbc"],
+          [%{link | "kind" => "nested"}],
+          [Map.delete(link, "kind")],
+          [Map.delete(link, "thread_id")],
+          [Map.put(link, "extra", true)],
+          [%{link | "thread_id" => ""}],
+          [%{link | "thread_id" => "PRRT 1"}],
+          [%{link | "thread_id" => "github-thread:PRRT_1"}],
+          [%{link | "thread_id" => String.duplicate("a", 257)}],
+          [%{link | "thread_id" => 1}],
+          [Map.put(link, "comment_id", "")],
+          [Map.put(link, "comment_id", "a/b")],
+          [link, link],
+          [link, Map.put(link, "comment_id", nil)],
+          for(i <- 1..101, do: %{link | "thread_id" => "PRRT_#{i}"})
+        ] do
+      assert_error(c.conn, update, %{"links" => links}, "invalid_payload")
+    end
+
+    assert %{"entry" => %{"payload" => %{"links" => [_]}}} =
+             write(c.conn, update, %{
+               "links" => [%{link | "thread_id" => String.duplicate("a", 256)}]
+             })
+
+    assert original["payload"]["links"] == []
+  end
+
   test "out-of-range page limits return an invalid_payload error", c do
     for limit <- [0, 201] do
       assert %{"errors" => [%{"code" => "invalid_payload"}]} =

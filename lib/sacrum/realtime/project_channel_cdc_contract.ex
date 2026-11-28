@@ -914,7 +914,7 @@ defmodule Sacrum.Realtime.ProjectChannelCdcContract do
   @review_thread_row_fields ~w(
     id user_id project_id installation_id revision updated_at parent_chat_id path side home_kind
     tool_use_id original_commit_id original_blob_id original_start_line original_line
-    start_line line status outdated_noted origin_kind origin_ref deleted
+    start_line line status outdated_noted origin_kind origin_ref links deleted
   )a
   @review_thread_sources %{
     insert: %{
