@@ -340,7 +340,11 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
         "original_start_line" => 2,
         "original_line" => 4,
         "start_line" => 3,
-        "line" => 5
+        "line" => 5,
+        "links" => [
+          %{"kind" => "posted", "thread_id" => "PRRT_kwDOAbc", "comment_id" => "PRRC_kwDOAbc"},
+          %{"kind" => "context", "thread_id" => "PRRT_kwDOAbc", "comment_id" => nil}
+        ]
       }
 
       writers =
@@ -366,6 +370,7 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
              ] = Elixir.Task.await_many(writers)
 
       assert duplicate == original
+      assert original.payload["links"] == payload["links"]
 
       assert {:ok, %{entries: [^original]}} =
                Accounts.ReviewThreads.list(user.id, project.id, machine, nil, 100)
