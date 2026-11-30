@@ -1,14 +1,74 @@
 defmodule Sacrum.TaskRuns.RunControlsTest do
   use Sacrum.DataCase, async: true
+  use ExUnitProperties
 
   alias Sacrum.Accounts
+  alias Sacrum.Repo.Schemas.{StepExecution, Task, TaskRun}
   alias Sacrum.Repo.TaskDependencies
-  alias Sacrum.TaskRuns.RunControls
+  alias Sacrum.TaskRuns.{RunControls, Status}
 
   setup do
     user = create_user()
     {:ok, project} = Accounts.Projects.insert(user.id, %{name: "Run controls project"})
     %{user: user, project: project}
+  end
+
+  property "present exposes only active runs across task and execution states" do
+    check all(
+            archived? <- boolean(),
+            completed? <- boolean(),
+            task_status <- member_of(["ready", "done"]),
+            workflow_id <- member_of([nil, Ecto.UUID.generate()]),
+            step_id <- member_of([nil, Ecto.UUID.generate()]),
+            blocked? <- boolean(),
+            running? <- boolean(),
+            execution <- member_of([nil, %StepExecution{status: "waiting"}])
+          ) do
+      task = %Task{
+        archived: archived?,
+        completed_at: if(completed?, do: ~U[2026-01-01 00:00:00Z]),
+        status: task_status,
+        workflow_id: workflow_id,
+        current_step_id: step_id
+      }
+
+      opts = [
+        blocked?: blocked?,
+        orchestrator_running?: running?,
+        latest_step_execution: execution
+      ]
+
+      assert_run_contract(RunControls.present(task, nil, opts), nil, nil)
+
+      for status <- Status.values(), representation <- [status, Atom.to_string(status)] do
+        run = %TaskRun{status: representation}
+        assert_run_contract(RunControls.present(task, run, opts), run, status)
+      end
+    end
+  end
+
+  test "all presenter entry points expose the same active run contract", %{
+    user: user,
+    project: project
+  } do
+    entries =
+      for status <- Status.values() do
+        task = create_task(user, project, "Presenter #{status}")
+        {:ok, run} = Accounts.TaskRuns.insert(user.id, project.id, task.id, %{status: status})
+        {task, run}
+      end
+
+    batch = RunControls.for_tasks(user.id, Enum.map(entries, &elem(&1, 0)))
+
+    for {task, run} <- entries do
+      assert {:ok, by_id} = RunControls.for_task(user.id, task.id)
+      assert {:ok, by_task} = RunControls.for_task(user.id, task)
+      assert {:ok, by_run} = RunControls.for_task_run(run)
+
+      for controls <- [by_id, by_task, by_run, Map.fetch!(batch, task.id)] do
+        assert_run_contract(controls, run, run.status)
+      end
+    end
   end
 
   test "returns runnable controls for a schedulable task", %{user: user, project: project} do
@@ -121,6 +181,20 @@ defmodule Sacrum.TaskRuns.RunControlsTest do
     assert controls.disabled_reason_code == "stale_active_run"
     assert controls.disabled_reason =~ "no orchestrator"
     assert controls.active_run.id == run.id
+  end
+
+  defp assert_run_contract(controls, run, status) do
+    if status in Status.active_statuses() do
+      assert controls.active_run.id == run.id
+      assert controls.active_run.status == run.status
+    else
+      assert controls.active_run == nil
+    end
+
+    if controls.stoppable do
+      assert Status.stoppable?(status)
+      assert controls.active_run
+    end
   end
 
   defp create_user do

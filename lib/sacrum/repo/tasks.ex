@@ -18,6 +18,7 @@ defmodule Sacrum.Repo.Tasks do
   alias Sacrum.Repo.Schemas.Task
   alias Sacrum.Repo.Schemas.TaskDependency
   alias Sacrum.Repo.Schemas.TaskRun
+  alias Sacrum.Repo.TaskHierarchy
   alias Sacrum.Repo.UuidPrefixResolver
   alias Sacrum.Tasks.Placement
 
@@ -306,10 +307,9 @@ defmodule Sacrum.Repo.Tasks do
   defp do_insert(%Task{} = task, project_id, user_id, attrs) do
     with :ok <- validate_workspace_owner(user_id, attrs),
          {:ok, prepared_attrs} <- prepare_workflow_attrs(attrs, project_id, user_id) do
-      case task |> Task.create_changeset(prepared_attrs) |> Repo.insert() do
+      case task |> Task.create_changeset(prepared_attrs) |> insert() do
         {:ok, task} ->
-          task = Repo.preload(task, :sections, force: true)
-          {:ok, Task.with_legacy_worktree(task)}
+          {:ok, Repo.preload(task, :sections, force: true)}
 
         error ->
           error
@@ -357,7 +357,11 @@ defmodule Sacrum.Repo.Tasks do
   @doc false
   @spec insert(Ecto.Changeset.t()) :: {:ok, Task.t()} | {:error, Ecto.Changeset.t()}
   def insert(%Ecto.Changeset{} = changeset) do
-    case super(changeset) do
+    case write_with_parent_check(
+           changeset,
+           Ecto.Changeset.get_field(changeset, :parent_id),
+           &Repo.insert/1
+         ) do
       {:ok, %Task{} = task} -> {:ok, Task.with_legacy_worktree(task)}
       error -> error
     end
@@ -366,11 +370,27 @@ defmodule Sacrum.Repo.Tasks do
   @doc false
   @spec update(Ecto.Changeset.t()) :: {:ok, Task.t()} | {:error, Ecto.Changeset.t()}
   def update(%Ecto.Changeset{} = changeset) do
-    case super(changeset) do
+    case write_with_parent_check(
+           changeset,
+           Ecto.Changeset.get_change(changeset, :parent_id),
+           &Repo.update/1
+         ) do
       {:ok, %Task{} = task} -> {:ok, Task.with_legacy_worktree(task)}
       error -> error
     end
   end
+
+  defp write_with_parent_check(%Ecto.Changeset{valid?: true} = changeset, parent_id, write)
+       when is_binary(parent_id) do
+    Repo.transact(fn ->
+      :ok =
+        TaskHierarchy.lock_parent_assignments(Ecto.Changeset.get_field(changeset, :project_id))
+
+      changeset |> TaskHierarchy.validate_parent(parent_id) |> write.()
+    end)
+  end
+
+  defp write_with_parent_check(changeset, _parent_id, write), do: write.(changeset)
 
   defp prepare_workflow_attrs(attrs, project_id, user_id) do
     case Map.fetch(attrs, :workflow_id) do

@@ -17,6 +17,7 @@ defmodule Sacrum.Accounts.Tasks do
   alias Sacrum.Repo.Schemas.Task
   alias Sacrum.Repo.Schemas.TaskSection
   alias Sacrum.Repo.TaskDependencies
+  alias Sacrum.Repo.TaskHierarchy
   alias Sacrum.Repo.TaskRuns, as: TaskRunsRepo
   alias Sacrum.Repo.Tasks, as: TasksRepo
   alias Sacrum.Repo.TaskSections
@@ -212,6 +213,7 @@ defmodule Sacrum.Accounts.Tasks do
     section_deletions = Map.get(attrs, :section_deletions, []) || []
 
     Ecto.Multi.new()
+    |> lock_parent_assignments(task, attrs)
     |> Placement.append_update(:placement, task, attrs)
     |> Ecto.Multi.run(:prepare_task, &prepare_task_update_step(&1, &2, task, attrs))
     |> Ecto.Multi.update(:task, &task_update_changeset/1)
@@ -232,6 +234,20 @@ defmodule Sacrum.Accounts.Tasks do
     |> Ecto.Multi.run(:result, &task_update_result/2)
   end
 
+  @dialyzer {:no_opaque, lock_parent_assignments: 3}
+  defp lock_parent_assignments(multi, task, attrs) do
+    # Acquire the project lock before placement can lock a task row.
+    case Map.get(attrs, :parent_id, Map.get(attrs, "parent_id")) do
+      nil ->
+        multi
+
+      _parent_id ->
+        Ecto.Multi.run(multi, :lock_parent_assignments, fn _repo, _changes ->
+          {:ok, TaskHierarchy.lock_parent_assignments(task.project_id)}
+        end)
+    end
+  end
+
   defp prepare_task_update_step(_repo, %{placement: placement}, _task, attrs) do
     %{task: task_for_update, workspace: workspace} = placement
 
@@ -244,7 +260,8 @@ defmodule Sacrum.Accounts.Tasks do
   end
 
   defp task_update_changeset(%{prepare_task: {task_for_update, task_attrs}}) do
-    Task.update_changeset(task_for_update, task_attrs)
+    changeset = Task.update_changeset(task_for_update, task_attrs)
+    TaskHierarchy.validate_parent(changeset, Ecto.Changeset.get_change(changeset, :parent_id))
   end
 
   defp upsert_task_sections_step(_repo, _changes, task, section_attrs) do
