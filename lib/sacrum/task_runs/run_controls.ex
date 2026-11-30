@@ -67,7 +67,7 @@ defmodule Sacrum.TaskRuns.RunControls do
   def for_task_run(%TaskRun{user_id: user_id, task_id: task_id} = task_run)
       when is_binary(user_id) and is_binary(task_id) do
     with {:ok, %Task{} = task} <- Accounts.Tasks.find(user_id, task_id) do
-      {:ok, present(task, active_run_or_nil(task_run))}
+      {:ok, present(task, task_run)}
     end
   end
 
@@ -228,9 +228,5 @@ defmodule Sacrum.TaskRuns.RunControls do
     user_id
     |> Accounts.TaskRuns.list_active_for_tasks(task_ids)
     |> Enum.reduce(%{}, fn task_run, acc -> Map.put_new(acc, task_run.task_id, task_run) end)
-  end
-
-  defp active_run_or_nil(%TaskRun{} = task_run) do
-    if active_status?(task_run.status), do: task_run, else: nil
   end
 end

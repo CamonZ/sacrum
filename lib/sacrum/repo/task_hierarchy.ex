@@ -2,9 +2,8 @@ defmodule Sacrum.Repo.TaskHierarchy do
   @moduledoc """
   Functions for managing task parent-child hierarchy.
 
-  This module retains the read helpers used by orchestration and routing. Task
-  writes go through `Sacrum.Accounts.Tasks.update/2` so the task changeset and
-  database constraints enforce parent scope consistently.
+  Parent assignments are checked under a project-scoped transaction lock.
+  Database constraints enforce parent scope.
 
   ## Preload Strategy
 
@@ -13,9 +12,71 @@ defmodule Sacrum.Repo.TaskHierarchy do
   task structs but do not automatically preload associations.
   """
 
+  import Ecto.Changeset, only: [add_error: 3, get_field: 2]
   import Ecto.Query
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.Task
+
+  @doc "Serializes parent assignments until the current transaction ends."
+  @spec lock_parent_assignments(Ecto.UUID.t()) :: :ok
+  def lock_parent_assignments(project_id) do
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      "task-parents:" <> Ecto.UUID.cast!(project_id)
+    ])
+
+    :ok
+  end
+
+  @doc "Checks an assignment while the caller holds the project hierarchy lock."
+  @spec validate_parent(Ecto.Changeset.t(), Ecto.UUID.t() | nil) :: Ecto.Changeset.t()
+  def validate_parent(%Ecto.Changeset{valid?: true} = changeset, parent_id)
+      when is_binary(parent_id) do
+    case Ecto.UUID.cast(parent_id) do
+      {:ok, parent_id} ->
+        task_id = get_field(changeset, :id)
+        project_id = get_field(changeset, :project_id)
+
+        if would_create_cycle?(task_id && Ecto.UUID.cast!(task_id), parent_id, project_id) do
+          add_error(changeset, :parent_id, "would create a circular parent")
+        else
+          changeset
+        end
+
+      :error ->
+        add_error(changeset, :parent_id, "is invalid")
+    end
+  end
+
+  def validate_parent(changeset, _parent_id), do: changeset
+
+  defp would_create_cycle?(nil, _parent_id, _project_id), do: false
+  defp would_create_cycle?(id, id, _project_id), do: true
+
+  defp would_create_cycle?(task_id, parent_id, project_id) do
+    # Walk from the proposed parent toward the root, looking for the task.
+    # UNION deduplicates visited rows, so even an existing cycle terminates.
+    base =
+      from(t in Task,
+        where: t.id == ^parent_id and t.project_id == ^project_id,
+        select: %{id: t.id, parent_id: t.parent_id}
+      )
+
+    recurse =
+      from(t in Task,
+        join: a in fragment("task_ancestors"),
+        on: t.id == a.parent_id,
+        where: t.project_id == ^project_id,
+        select: %{id: t.id, parent_id: t.parent_id}
+      )
+
+    ancestors = union(base, ^recurse)
+    query = from(a in "task_ancestors", where: a.id == type(^task_id, :binary_id))
+
+    query
+    |> with_cte("task_ancestors", as: ^ancestors)
+    |> recursive_ctes(true)
+    |> Repo.exists?()
+  end
 
   @spec get_parent(Task.t()) :: {:ok, Task.t()} | {:error, :not_found}
   def get_parent(%Task{parent_id: nil}), do: {:error, :not_found}
