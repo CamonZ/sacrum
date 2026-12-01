@@ -137,9 +137,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
   defp enter_waiting_state(data, children) do
     attrs = waiting_execution_attrs(data, children)
 
-    with {:ok, task_run} <- Lookup.fetch(data.task_run_id) do
-      Repo.transaction(fn -> commit_waiting_state(data, attrs, task_run, children) end)
-    end
+    Repo.transaction(fn -> commit_waiting_state(data, attrs, children) end)
   end
 
   @spec waiting_execution_attrs(FSMData.t(), [Task.t()]) :: map()
@@ -168,9 +166,10 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
     end
   end
 
-  @spec commit_waiting_state(FSMData.t(), map(), TaskRun.t(), [Task.t()]) :: map()
-  defp commit_waiting_state(data, attrs, task_run, children) do
-    with {:ok, execution} <- Repo.insert(waiting_step_execution_changeset(data, attrs)),
+  @spec commit_waiting_state(FSMData.t(), map(), [Task.t()]) :: map()
+  defp commit_waiting_state(data, attrs, children) do
+    with {:ok, task_run} <- Lookup.fetch_locked(data.task_run_id),
+         {:ok, execution} <- Repo.insert(waiting_step_execution_changeset(data, attrs)),
          {:ok, updated_task_run} <-
            task_run
            |> StateTransitions.waiting_changeset(execution.id)

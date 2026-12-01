@@ -149,11 +149,10 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput.Draft do
     query =
       from(e in StepExecution, where: e.user_id == ^user_id and e.id == ^execution_id)
 
-    query = if lock?, do: lock(query, "FOR UPDATE"), else: query
+    execution = if lock?, do: Repo.StepExecutions.lock_with_task_run(query), else: Repo.one(query)
 
-    case Repo.one(query) do
+    case execution do
       nil -> {:error, :not_found}
-      %StepExecution{step_type: :human_input} = e when lock? -> {:ok, HumanInput.lock_task_run(e)}
       %StepExecution{step_type: :human_input} = e -> {:ok, Repo.preload(e, :task_run)}
       %StepExecution{} -> {:error, :not_human_input_execution}
     end

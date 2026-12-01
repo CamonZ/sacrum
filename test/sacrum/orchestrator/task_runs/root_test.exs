@@ -10,6 +10,7 @@ defmodule Sacrum.Orchestrator.TaskRuns.RootTest do
   alias Sacrum.Repo
   alias Sacrum.Repo.{Daemons, StepTransitions, TaskWorkflows}
   alias Sacrum.Repo.Schemas.{Task, WorkflowStep}
+  alias Sacrum.TaskRuns.Status, as: TaskRunStatus
 
   test "get_or_create assigns a connected enrolled daemon to an unassigned task" do
     user = create_user()
@@ -84,7 +85,7 @@ defmodule Sacrum.Orchestrator.TaskRuns.RootTest do
       TaskRuns.insert(user.id, task.project_id, task.id, %{status: :completed})
 
     assert {:error, {:task_run_not_dispatchable, :completed}} =
-             Root.validate_dispatchable(completed_run)
+             TaskRunStatus.validate_dispatchable(completed_run)
   end
 
   test "get_or_create creates a new root run after a run boundary" do

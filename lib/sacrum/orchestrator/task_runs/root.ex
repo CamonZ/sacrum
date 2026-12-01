@@ -8,7 +8,7 @@ defmodule Sacrum.Orchestrator.TaskRuns.Root do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{Task, TaskRun}
   alias Sacrum.Repo.TaskRuns, as: TaskRunsRepo
-  alias Sacrum.TaskRuns.Status, as: TaskRunStatus
+  alias Sacrum.TaskRuns.Status
   alias Sacrum.Tasks.Placement
 
   @dialyzer {:no_opaque, get_or_create: 2}
@@ -19,7 +19,7 @@ defmodule Sacrum.Orchestrator.TaskRuns.Root do
       |> Placement.append_queue_assignment(:placement, task)
       |> Multi.run(:task_run, fn _repo, %{{:placement, :task} => task} ->
         case TaskRuns.get_active_for_task(task.user_id, task.id) do
-          {:ok, %TaskRun{} = task_run} -> validate_dispatchable(task_run)
+          {:ok, %TaskRun{} = task_run} -> Status.validate_dispatchable(task_run)
           {:error, :not_found} -> create(task, opts)
         end
       end)
@@ -28,13 +28,6 @@ defmodule Sacrum.Orchestrator.TaskRuns.Root do
       {:ok, %{task_run: %TaskRun{} = task_run}} -> {:ok, task_run}
       {:error, _operation, reason, _changes} -> {:error, reason}
     end
-  end
-
-  @spec validate_dispatchable(TaskRun.t()) :: {:ok, TaskRun.t()} | {:error, term()}
-  def validate_dispatchable(%TaskRun{} = task_run) do
-    if TaskRunStatus.stoppable?(task_run.status),
-      do: {:ok, task_run},
-      else: {:error, {:task_run_not_dispatchable, task_run.status}}
   end
 
   @spec create(Task.t(), keyword()) :: {:ok, TaskRun.t()} | {:error, term()}

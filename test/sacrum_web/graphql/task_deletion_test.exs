@@ -157,8 +157,7 @@ defmodule SacrumWeb.Graphql.TaskDeletionTest do
 
   for status <- [:queued, :executing, :waiting, :stopping] do
     test "rejects deletion with #{status} owned runs before child detachment", ctx do
-      tree = tree(ctx)
-      {:ok, _} = TaskRuns.update(tree.epic.run, %{status: unquote(status)})
+      tree = tree(ctx, epic: unquote(status))
       before = snapshot(Map.values(tree))
 
       result = delete_task(ctx, tree.epic.task, false)
@@ -170,8 +169,7 @@ defmodule SacrumWeb.Graphql.TaskDeletionTest do
   end
 
   test "rejects cascade when a descendant owns an active run", ctx do
-    tree = tree(ctx)
-    {:ok, _} = TaskRuns.update(tree.grandchild.run, %{status: :executing})
+    tree = tree(ctx, grandchild: :executing)
     before = snapshot(Map.values(tree))
 
     assert {:error, message} = Tasks.delete(tree.epic.task)
@@ -181,8 +179,7 @@ defmodule SacrumWeb.Graphql.TaskDeletionTest do
 
   test "rejects deleting ancestor history referenced by a surviving active run", ctx do
     tree = tree(ctx)
-    external = history(ctx, task(ctx, "External"), tree.child, tree.epic)
-    {:ok, _} = TaskRuns.update(external.run, %{status: :waiting})
+    external = history(ctx, task(ctx, "External"), tree.child, tree.epic, :waiting)
     before = snapshot([external | Map.values(tree)])
 
     result = delete_task(ctx, tree.epic.task)
@@ -194,8 +191,7 @@ defmodule SacrumWeb.Graphql.TaskDeletionTest do
 
   test "non-cascade can preserve independent active descendant runs", ctx do
     epic = history(ctx, task(ctx, "Epic"))
-    child = history(ctx, task(ctx, "Independent child", epic.task))
-    {:ok, _} = TaskRuns.update(child.run, %{status: :executing})
+    child = history(ctx, task(ctx, "Independent child", epic.task), nil, nil, :executing)
     before = Repo.get!(TaskRun, child.run.id)
 
     assert {:ok, _} = Tasks.delete(epic.task, cascade: false)
@@ -249,10 +245,27 @@ defmodule SacrumWeb.Graphql.TaskDeletionTest do
     Enum.each(Map.values(tree), &assert_deleted/1)
   end
 
-  defp tree(ctx) do
-    epic = history(ctx, task(ctx, "Epic", nil, "epic"))
+  defp tree(ctx, statuses \\ []) do
+    epic =
+      history(
+        ctx,
+        task(ctx, "Epic", nil, "epic"),
+        nil,
+        nil,
+        Keyword.get(statuses, :epic, :completed)
+      )
+
     child = history(ctx, task(ctx, "Child", epic.task, "ticket"), epic, epic)
-    grandchild = history(ctx, task(ctx, "Grandchild", child.task), child, epic)
+
+    grandchild =
+      history(
+        ctx,
+        task(ctx, "Grandchild", child.task),
+        child,
+        epic,
+        Keyword.get(statuses, :grandchild, :completed)
+      )
+
     %{epic: epic, child: child, grandchild: grandchild}
   end
 
@@ -262,11 +275,11 @@ defmodule SacrumWeb.Graphql.TaskDeletionTest do
     task
   end
 
-  defp history(ctx, task, parent \\ nil, root \\ nil) do
+  defp history(ctx, task, parent \\ nil, root \\ nil, status \\ :completed) do
     {:ok, run} =
       TaskRuns.insert(ctx.user.id, ctx.project.id, task.id, %{
-        status: :completed,
-        ended_at: DateTime.utc_now(),
+        status: status,
+        ended_at: if(status == :completed, do: DateTime.utc_now()),
         parent_task_run_id: if(parent, do: parent.run.id),
         root_task_run_id: if(root, do: root.run.id),
         triggered_by_step_execution_id: if(parent, do: parent.execution.id)

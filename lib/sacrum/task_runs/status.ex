@@ -40,6 +40,18 @@ defmodule Sacrum.TaskRuns.Status do
   @spec stoppable?(term()) :: boolean()
   def stoppable?(status), do: status in @stoppable_statuses
 
+  @spec validate_dispatchable(Sacrum.Repo.Schemas.TaskRun.t()) ::
+          {:ok, Sacrum.Repo.Schemas.TaskRun.t()} | {:error, term()}
+  def validate_dispatchable(%{status: _} = task_run) do
+    if stoppable?(task_run.status),
+      do: {:ok, task_run},
+      else: {:error, {:task_run_not_dispatchable, task_run.status}}
+  end
+
+  @spec legal_transition?(t(), t()) :: boolean()
+  def legal_transition?(:stopping, target), do: target == :stopped
+  def legal_transition?(source, target), do: stoppable?(source) and target in @values
+
   @spec wire_value(t() | String.t() | nil) :: String.t() | nil
   def wire_value(status) when is_atom(status), do: Atom.to_string(status)
   def wire_value(status), do: status

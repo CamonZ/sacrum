@@ -40,6 +40,77 @@ defmodule Sacrum.Orchestrator.RecoveryConcurrencyTest do
     end)
   end
 
+  test "stop preserves a completion committed while cancellation waits on the attempt" do
+    {task, step, run} = committed(&create_workflow/0)
+    supervisor = start_supervised!({Task.Supervisor, []})
+
+    {:ok, attempt} =
+      committed(fn -> ExecutionDispatcher.create_and_dispatch(task, step, run, nil) end)
+
+    id = attempt.id
+    :ok = Sacrum.Orchestrator.ExecutionEvents.subscribe(id)
+    :ok = SacrumWeb.Endpoint.subscribe("daemon:#{task.workspace.daemon_id}")
+
+    {{:ok, _}, {:ok, :stopped}} =
+      overlap(
+        supervisor,
+        StepExecution,
+        attempt.id,
+        fn -> Accounts.StepExecutions.update(attempt, %{status: "completed", output: "done"}) end,
+        fn -> Sacrum.Orchestrator.stop(task.id) end
+      )
+
+    assert_received {:step_execution_status_changed, %{id: ^id, status: "completed"}}
+    refute_received {:step_execution_status_changed, %{id: ^id, status: "cancelled"}}
+
+    refute_received %Phoenix.Socket.Broadcast{
+      event: "cancel_step",
+      payload: %{step_execution_id: ^id}
+    }
+
+    committed(fn ->
+      assert %{status: "completed", output: "done"} = Repo.reload!(attempt)
+      assert %{status: :stopped} = Repo.reload!(run)
+    end)
+  end
+
+  test "completion cannot replace a cancellation after stop commits" do
+    {task, step, run} = committed(&create_workflow/0)
+
+    committed(fn ->
+      {:ok, attempt} = ExecutionDispatcher.create_and_dispatch(task, step, run, nil)
+      assert {:ok, :stopped} = Sacrum.Orchestrator.stop(task.id)
+
+      assert {:error, rejected} =
+               Accounts.StepExecutions.update(attempt, %{status: "completed", output: "late"})
+
+      assert Keyword.has_key?(rejected.errors, :status)
+      assert %{status: "cancelled"} = Repo.reload!(attempt)
+      assert %{status: :stopped} = Repo.reload!(run)
+    end)
+  end
+
+  test "stop rechecks the run after a competing failure commits" do
+    {task, _step, run} = committed(&create_workflow/0)
+    supervisor = start_supervised!({Task.Supervisor, []})
+
+    {{:ok, failed}, {:ok, :not_running}} =
+      overlap(
+        supervisor,
+        TaskRun,
+        run.id,
+        fn -> Sacrum.Orchestrator.TaskRuns.Failure.mark_if_active(run, :dispatch_failed) end,
+        fn -> Sacrum.Orchestrator.stop(task.id) end
+      )
+
+    committed(fn ->
+      assert %{status: :failed, outcome_kind: "dispatch_failed", stop_requested_at: nil} =
+               Repo.reload!(run)
+
+      assert Repo.reload!(run).ended_at == failed.ended_at
+    end)
+  end
+
   defp create_workflow do
     {:ok, user} =
       Repo.Users.insert(%{

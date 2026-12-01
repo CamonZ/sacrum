@@ -79,11 +79,22 @@ defmodule Sacrum.Repo.TaskRuns do
     Repo.insert(changeset)
   end
 
-  @spec update(TaskRun.t(), map()) :: {:ok, TaskRun.t()} | {:error, Ecto.Changeset.t()}
-  def update(%TaskRun{} = task_run, attrs) do
-    task_run
-    |> TaskRun.update_changeset(attrs)
-    |> Repo.update()
+  @spec fetch_locked(binary()) :: {:ok, TaskRun.t()} | {:error, :task_run_not_found}
+  def fetch_locked(id) when is_binary(id) do
+    case Repo.one(from r in TaskRun, where: r.id == ^id, lock: "FOR UPDATE") do
+      nil -> {:error, :task_run_not_found}
+      run -> {:ok, run}
+    end
+  end
+
+  @spec update(TaskRun.t(), map()) ::
+          {:ok, TaskRun.t()} | {:error, Ecto.Changeset.t() | :task_run_not_found}
+  def update(%TaskRun{id: id}, attrs) do
+    Repo.transact(fn ->
+      with {:ok, run} <- fetch_locked(id) do
+        run |> TaskRun.update_changeset(attrs) |> Repo.update()
+      end
+    end)
   end
 
   @spec get_concurrency_scope(TaskRun.t()) ::

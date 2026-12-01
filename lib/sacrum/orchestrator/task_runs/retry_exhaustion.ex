@@ -4,56 +4,38 @@ defmodule Sacrum.Orchestrator.TaskRuns.RetryExhaustion do
   """
 
   alias Sacrum.Accounts.StepExecutions
-  alias Sacrum.Orchestrator.TaskRuns.Lookup
-  alias Sacrum.Repo
+  alias Sacrum.Orchestrator.TaskRuns.StateTransitions
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun}
-  alias Sacrum.TaskRuns.Status, as: TaskRunStatus
-
-  @outcome_kind "retry_exhausted"
 
   @spec mark(binary() | TaskRun.t(), binary() | nil, map()) ::
           {:ok, TaskRun.t()} | {:ok, :unchanged} | {:error, term()}
-  def mark(task_run_or_id, failed_execution_id, attrs \\ %{}) when is_map(attrs) do
-    with {:ok, %TaskRun{} = task_run} <- Lookup.fetch(task_run_or_id) do
-      mark_if_stoppable(task_run, failed_execution_id, attrs)
-    end
+  def mark(task_run_or_id, failed_execution_id, attrs \\ %{})
+
+  def mark(%TaskRun{id: id}, execution_id, attrs), do: mark(id, execution_id, attrs)
+
+  def mark(id, execution_id, attrs) when is_binary(id) and is_map(attrs) do
+    StateTransitions.transition_if_stoppable(id, fn run ->
+      changeset(
+        run,
+        get_task_run_execution(run, execution_id),
+        Map.put(attrs, :failed_execution_id, execution_id)
+      )
+    end)
   end
 
-  @spec changeset(TaskRun.t(), StepExecution.t() | nil, map()) :: Ecto.Changeset.t()
-  def changeset(%TaskRun{} = task_run, failed_execution, attrs \\ %{}) when is_map(attrs) do
+  @spec changeset(TaskRun.t(), StepExecution.t() | nil, map(), DateTime.t()) :: Ecto.Changeset.t()
+  def changeset(%TaskRun{} = task_run, failed_execution, attrs \\ %{}, now \\ DateTime.utc_now())
+      when is_map(attrs) do
     base_attrs = %{
-      status: :failed,
-      ended_at: DateTime.utc_now(),
-      outcome_kind: @outcome_kind,
       outcome_context: outcome_context(failed_execution, attrs)
     }
 
     update_attrs = maybe_put_latest_step_execution_id(base_attrs, failed_execution)
 
-    TaskRun.update_changeset(task_run, update_attrs)
+    StateTransitions.retry_exhausted_changeset(task_run, update_attrs, now)
   end
 
-  @spec mark_if_stoppable(TaskRun.t(), binary() | nil, map()) ::
-          {:ok, TaskRun.t()} | {:ok, :unchanged} | {:error, term()}
-  defp mark_if_stoppable(task_run, failed_execution_id, attrs) do
-    if TaskRunStatus.stoppable?(task_run.status) do
-      persist(task_run, failed_execution_id, attrs)
-    else
-      {:ok, :unchanged}
-    end
-  end
-
-  @spec persist(TaskRun.t(), binary() | nil, map()) :: {:ok, TaskRun.t()} | {:error, term()}
-  defp persist(task_run, failed_execution_id, attrs) do
-    failed_execution = get_task_run_execution(task_run, failed_execution_id)
-    attrs = Map.put(attrs, :failed_execution_id, failed_execution_id)
-
-    task_run
-    |> changeset(failed_execution, attrs)
-    |> Repo.update()
-  end
-
-  @spec get_task_run_execution(TaskRun.t(), binary() | nil | term()) :: StepExecution.t() | nil
+  @spec get_task_run_execution(TaskRun.t(), binary() | nil) :: StepExecution.t() | nil
   defp get_task_run_execution(_task_run, nil), do: nil
 
   defp get_task_run_execution(
@@ -73,13 +55,11 @@ defmodule Sacrum.Orchestrator.TaskRuns.RetryExhaustion do
     end
   end
 
-  defp get_task_run_execution(_task_run, _failed_execution_id), do: nil
-
-  @spec maybe_put_latest_step_execution_id(map(), StepExecution.t() | nil | term()) :: map()
+  @spec maybe_put_latest_step_execution_id(map(), StepExecution.t() | nil) :: map()
   defp maybe_put_latest_step_execution_id(attrs, %StepExecution{id: id}) when is_binary(id),
     do: Map.put(attrs, :latest_step_execution_id, id)
 
-  defp maybe_put_latest_step_execution_id(attrs, _failed_execution), do: attrs
+  defp maybe_put_latest_step_execution_id(attrs, nil), do: attrs
 
   @spec outcome_context(StepExecution.t() | nil, map()) :: map()
   defp outcome_context(failed_execution, attrs) do
@@ -92,7 +72,7 @@ defmodule Sacrum.Orchestrator.TaskRuns.RetryExhaustion do
   defp base_context(attrs, failed_execution) do
     %{
       "failed_execution_id" => Map.get(attrs, :failed_execution_id),
-      "current_attempt" => Map.get(attrs, :current_attempt) || Map.get(attrs, :attempt),
+      "current_attempt" => Map.get(attrs, :current_attempt),
       "max_attempts" => Map.get(attrs, :max_attempts),
       "task_id" => Map.get(attrs, :task_id),
       "current_step_id" => Map.get(attrs, :current_step_id),

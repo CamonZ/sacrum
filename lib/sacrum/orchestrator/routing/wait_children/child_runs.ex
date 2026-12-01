@@ -7,9 +7,9 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren.ChildRuns do
   """
 
   alias Sacrum.Accounts.TaskRuns
-  alias Sacrum.Orchestrator.TaskRuns.Root
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{Task, TaskRun}
+  alias Sacrum.TaskRuns.Status, as: TaskRunStatus
 
   @spec get_or_create(Task.t(), TaskRun.t(), String.t(), map() | nil) ::
           {:ok, TaskRun.t()} | {:error, term()}
@@ -60,7 +60,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren.ChildRuns do
          %TaskRun{triggered_by_step_execution_id: trigger_id} = task_run,
          trigger_id
        ) do
-    Root.validate_dispatchable(task_run)
+    TaskRunStatus.validate_dispatchable(task_run)
   end
 
   defp reconcile_trigger(%TaskRun{} = task_run, _trigger_id) do
@@ -83,7 +83,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren.ChildRuns do
     |> Repo.update()
     |> case do
       {:ok, task_run} ->
-        Root.validate_dispatchable(task_run)
+        TaskRunStatus.validate_dispatchable(task_run)
 
       error ->
         error
