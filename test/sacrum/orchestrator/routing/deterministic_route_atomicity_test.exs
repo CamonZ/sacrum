@@ -1,6 +1,15 @@
 defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
   use Sacrum.DataCase, async: false
 
+  import Sacrum.OrchestratorFixtures,
+    only: [
+      create_transition: 4,
+      create_workflow: 3,
+      create_user: 0,
+      create_project: 1,
+      create_task_run: 2
+    ]
+
   import Ecto.Query
 
   alias Sacrum.Accounts
@@ -483,7 +492,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
     test "rejects saving a template that reads an undeclared predecessor value" do
       user = create_user()
       project = create_project(user)
-      workflow = create_workflow(user, project, "Undeclared handoff workflow")
+      workflow = create_workflow(user, project, %{name: "Undeclared handoff workflow"})
 
       source =
         create_step(user, workflow, %{
@@ -508,7 +517,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
           }
         })
 
-      create_step_transition(user, route, destination)
+      create_transition(user, route, destination, nil)
 
       assert {:error, changeset} =
                Accounts.StepTransitions.insert(user.id, %{
@@ -526,7 +535,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
   defp configured_intra_fixture(handoff_template \\ route_handoff_template(), session \\ nil) do
     user = create_user()
     project = create_project(user)
-    workflow = create_workflow(user, project, "Intra route workflow")
+    workflow = create_workflow(user, project, %{name: "Intra route workflow"})
 
     source =
       create_step(user, workflow, %{
@@ -552,8 +561,8 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
         }
       })
 
-    create_step_transition(user, route, destination)
-    create_step_transition(user, source, route)
+    create_transition(user, route, destination, nil)
+    create_transition(user, source, route, nil)
 
     {:ok, _workflow} = Accounts.Workflows.update(workflow, %{initial_step_id: source.id})
     task = create_task(user, project, workflow)
@@ -586,7 +595,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
   defp structured_route_fixture(choice, probability) do
     user = create_user()
     project = create_project(user)
-    workflow = create_workflow(user, project, "Structured route workflow")
+    workflow = create_workflow(user, project, %{name: "Structured route workflow"})
 
     source =
       create_step(user, workflow, %{
@@ -664,10 +673,10 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
         "config" => %{"route_config" => config}
       })
 
-    create_step_transition(user, source, route)
-    create_step_transition(user, route, accept)
-    create_step_transition(user, route, reject)
-    create_step_transition(user, route, human)
+    create_transition(user, source, route, nil)
+    create_transition(user, route, accept, nil)
+    create_transition(user, route, reject, nil)
+    create_transition(user, route, human, nil)
     {:ok, _workflow} = Accounts.Workflows.update(workflow, %{initial_step_id: source.id})
 
     task = create_task(user, project, workflow)
@@ -711,7 +720,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
   defp explain_route_fixture(verdict, explanation) do
     user = create_user()
     project = create_project(user)
-    workflow = create_workflow(user, project, "Explain route workflow")
+    workflow = create_workflow(user, project, %{name: "Explain route workflow"})
 
     source =
       create_step(user, workflow, %{
@@ -770,9 +779,9 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
         "config" => %{"route_config" => config}
       })
 
-    create_step_transition(user, route, implementer)
-    create_step_transition(user, route, done)
-    create_step_transition(user, source, route)
+    create_transition(user, route, implementer, nil)
+    create_transition(user, route, done, nil)
+    create_transition(user, source, route, nil)
     {:ok, _workflow} = Accounts.Workflows.update(workflow, %{initial_step_id: source.id})
 
     task = create_task(user, project, workflow)
@@ -831,8 +840,8 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
   defp configured_inter_fixture(opts \\ []) do
     user = create_user()
     project = create_project(user)
-    workflow = create_workflow(user, project, "Source route workflow")
-    destination_workflow = create_workflow(user, project, "Destination route workflow")
+    workflow = create_workflow(user, project, %{name: "Source route workflow"})
+    destination_workflow = create_workflow(user, project, %{name: "Destination route workflow"})
 
     source =
       create_step(user, workflow, %{
@@ -865,7 +874,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
         }
       })
 
-    create_step_transition(user, source, route)
+    create_transition(user, source, route, nil)
 
     {:ok, _workflow} = Accounts.Workflows.update(workflow, %{initial_step_id: source.id})
     task = create_task(user, project, workflow)
@@ -1092,13 +1101,6 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
     }
   end
 
-  defp create_task_run(user, task) do
-    {:ok, task_run} =
-      Accounts.TaskRuns.insert(user.id, task.project_id, task.id, %{status: :executing})
-
-    task_run
-  end
-
   defp create_task(user, project, workflow) do
     {:ok, task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Deterministic route task"})
     task = assign_workspace(task, user.id)
@@ -1107,38 +1109,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
   end
 
   defp create_step(user, workflow, attrs) do
-    step_type = Map.get(attrs, "step_type", "llm_inference")
-
-    step_attrs =
-      %{
-        "name" => Map.fetch!(attrs, "name"),
-        "step_order" => Map.get(attrs, "step_order", 1),
-        "step_type" => step_type,
-        "workflow_id" => workflow.id,
-        "project_id" => workflow.project_id
-      }
-      |> Map.merge(Map.take(attrs, ["config", "harness"]))
-      |> put_default_config(step_type)
-
-    {:ok, step} = Accounts.WorkflowSteps.insert(user.id, workflow_step_attrs(step_attrs))
-    Repo.preload(step, :workflow)
-  end
-
-  # llm_inference steps get a default prompt under any config the caller supplies.
-  defp put_default_config(attrs, "llm_inference") do
-    default = %{"prompt" => "Run this step"}
-    Map.update(attrs, "config", default, &Map.merge(default, &1))
-  end
-
-  defp put_default_config(attrs, _step_type), do: attrs
-
-  defp create_step_transition(user, source, destination) do
-    {:ok, _transition} =
-      Accounts.StepTransitions.insert(user.id, %{
-        "from_step_id" => source.id,
-        "to_step_id" => destination.id,
-        "project_id" => source.project_id
-      })
+    user |> Sacrum.OrchestratorFixtures.create_step(workflow, attrs) |> Repo.preload(:workflow)
   end
 
   defp create_workflow_transition(user, source, destination, target_step) do
@@ -1149,28 +1120,5 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
         "project_id" => source.project_id,
         "target_step_id" => target_step.id
       })
-  end
-
-  defp create_workflow(user, project, name) do
-    {:ok, workflow} = Accounts.Workflows.insert(user.id, project.id, %{name: name})
-    workflow
-  end
-
-  defp create_project(user) do
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "Deterministic route project"})
-    project
-  end
-
-  defp create_user do
-    suffix = System.unique_integer([:positive])
-
-    {:ok, user} =
-      Repo.Users.insert(%{
-        email: "deterministic-route-#{suffix}@example.com",
-        username: "deterministicroute#{suffix}",
-        password: "password123"
-      })
-
-    user
   end
 end

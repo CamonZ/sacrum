@@ -1,11 +1,12 @@
 defmodule Sacrum.Orchestrator.Routing.WaitChildren.ChildRunsTest do
   use Sacrum.DataCase, async: true
 
+  import Sacrum.OrchestratorFixtures, only: [create_user: 0]
+
   alias Sacrum.Accounts.{Projects, StepExecutions, TaskRuns, Tasks, Workflows}
   alias Sacrum.Orchestrator.Routing.WaitChildren.ChildRuns
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.TaskRun
-  alias Sacrum.Repo.Users
 
   test "get_or_create creates a queued child run with parent lineage" do
     user = create_user()
@@ -17,28 +18,11 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren.ChildRunsTest do
     assert {:ok, child_run} =
              ChildRuns.get_or_create(child_task, parent_run, trigger_execution.id)
 
+    assert child_run.task_id == child_task.id
     assert child_run.status == :queued
     assert child_run.parent_task_run_id == parent_run.id
     assert child_run.root_task_run_id == parent_run.id
     assert child_run.triggered_by_step_execution_id == trigger_execution.id
-  end
-
-  test "get_or_create persists child run start step position" do
-    user = create_user()
-    {project, parent_task, workflow} = create_task_with_workflow(user)
-    {:ok, child_task} = Tasks.insert(user.id, project.id, %{title: "Child Task"})
-    {:ok, parent_run} = TaskRuns.insert(user.id, project.id, parent_task.id)
-    {:ok, trigger_execution} = waiting_execution(user, project, workflow, parent_task, parent_run)
-
-    assert is_binary(child_task.current_step_id)
-
-    assert {:ok, child_run} =
-             ChildRuns.get_or_create(child_task, parent_run, trigger_execution.id)
-
-    assert child_run.id
-    assert child_run.task_id == child_task.id
-    assert child_run.status == :queued
-    assert child_task.current_step_id
   end
 
   test "get_or_create stores the entry session on a new run and a reconciled run keeps its own" do
@@ -101,19 +85,6 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren.ChildRunsTest do
              ChildRuns.get_or_create(child_task, parent_run, current_trigger.id)
 
     assert stale_child_run_id == stale_child_run.id
-  end
-
-  defp create_user do
-    suffix = System.unique_integer([:positive])
-
-    {:ok, user} =
-      Users.insert(%{
-        email: "child-runs-#{suffix}@example.com",
-        username: "childruns#{suffix}",
-        password: "password123"
-      })
-
-    user
   end
 
   defp create_task_with_workflow(user) do

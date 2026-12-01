@@ -11,6 +11,19 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
   use Sacrum.DataCase, async: false
 
+  import Sacrum.OrchestratorFixtures,
+    only: [
+      await_exit: 1,
+      await_dispatch: 2,
+      await_dispatch_payload: 2,
+      subscribe_to_dispatch: 1,
+      create_step: 3,
+      create_transition: 3,
+      create_user: 0,
+      create_project: 1,
+      create_workflow: 2
+    ]
+
   import Ecto.Query
 
   alias Sacrum.Accounts
@@ -42,73 +55,6 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
     "required" => ["decision", "notes"]
   }
 
-  @default_config %{
-    "agents" => ["test"],
-    "skills" => ["test_skill"],
-    "agent_config" => %{"model" => "test-model"},
-    "prompt" => "Run step for task {task_id}"
-  }
-
-  defp create_user do
-    {:ok, user} =
-      Repo.Users.insert(%{
-        email: "integration_test@example.com",
-        username: "integration_test",
-        password: "password123"
-      })
-
-    user
-  end
-
-  defp create_project(user) do
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "Integration Project"})
-    project
-  end
-
-  defp create_workflow(user, project) do
-    {:ok, workflow} =
-      Accounts.Workflows.insert(user.id, project.id, %{
-        name: "Integration Workflow"
-      })
-
-    workflow
-  end
-
-  defp create_step(user, workflow, attrs) do
-    default_attrs = %{
-      "name" => "step",
-      "step_order" => 1,
-      "workflow_id" => workflow.id,
-      "project_id" => workflow.project_id
-    }
-
-    merged =
-      default_attrs
-      |> Map.merge(Map.new(attrs, fn {k, v} -> {to_string(k), v} end))
-      |> put_default_config()
-
-    {:ok, step} = Accounts.WorkflowSteps.insert(user.id, workflow_step_attrs(merged))
-    step
-  end
-
-  # llm_inference steps get the default agent settings under any config the
-  # caller supplies.
-  defp put_default_config(attrs) do
-    if to_string(attrs["step_type"] || "llm_inference") == "llm_inference",
-      do: Map.update(attrs, "config", @default_config, &Map.merge(@default_config, &1)),
-      else: attrs
-  end
-
-  defp create_transition(user, from_step, to_step) do
-    {:ok, _} =
-      Accounts.StepTransitions.insert(user.id, %{
-        "from_step_id" => from_step.id,
-        "to_step_id" => to_step.id,
-        "project_id" => from_step.project_id,
-        "label" => "next"
-      })
-  end
-
   defp create_task(user, project) do
     {:ok, task} =
       Accounts.Tasks.insert(user.id, project.id, %{
@@ -128,27 +74,18 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
     first_prompt = Keyword.get(opts, :first_prompt, "Run step for task {task_id}")
     user = create_user()
     project = create_project(user)
-    workflow = create_workflow(user, project)
 
-    steps =
+    step_attrs =
       for i <- 1..step_count do
         if i == step_count and finish_last_step do
-          create_step(user, workflow, %{name: "step_#{i}", step_order: i, step_type: "finish"})
+          %{"name" => "step_#{i}", "step_type" => "finish"}
         else
-          create_step(user, workflow, %{
-            name: "step_#{i}",
-            step_order: i,
-            config: %{"prompt" => first_prompt}
-          })
+          %{"name" => "step_#{i}", "config" => %{"prompt" => first_prompt}}
         end
       end
 
-    steps
-    |> Enum.chunk_every(2, 1, :discard)
-    |> Enum.each(fn [from, to] -> create_transition(user, from, to) end)
-
-    [first_step | _] = steps
-    {:ok, _} = Accounts.Workflows.update(workflow, %{initial_step_id: first_step.id})
+    {workflow, steps} =
+      Sacrum.OrchestratorFixtures.linear_workflow_fixture(user, project, step_attrs)
 
     task = create_task(user, project)
     {:ok, task} = Sacrum.Repo.TaskWorkflows.assign_workflow(task, workflow)
@@ -308,11 +245,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
   # ===== Orchestration helpers =====
 
-  defp subscribe_daemon(task) do
-    daemon_id = Sacrum.Repo.Schemas.Task.workspace_daemon(task)
-    :ok = Phoenix.PubSub.subscribe(Sacrum.PubSub, "daemon:#{daemon_id}")
-  end
-
+  # The public stop API terminates children of this application supervisor.
   defp start_orchestrator(task, user, opts \\ []) do
     child_spec = {TaskOrchestrator, [task_id: task.id, user_id: user.id] ++ opts}
     {:ok, pid} = TaskFSMSupervisor.start_child(child_spec)
@@ -321,94 +254,18 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
   end
 
   defp ensure_terminated(pid) do
-    if Process.alive?(pid) do
-      ref = Process.monitor(pid)
-      _ = TaskFSMSupervisor.terminate_child(pid)
-
-      receive do
-        {:DOWN, ^ref, :process, ^pid, _} -> :ok
-      after
-        500 -> :ok
-      end
-    end
+    _ = TaskFSMSupervisor.terminate_child(pid)
+    await_exit(pid)
   end
 
-  defp wait_for_state(pid, expected, timeout \\ 2000) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    do_wait_for_state(pid, expected, deadline)
+  defp wait_for_state(pid, expected) do
+    assert {^expected, _} = :sys.get_state(pid)
   end
 
-  defp do_wait_for_state(pid, expected, deadline) do
-    cond do
-      not Process.alive?(pid) ->
-        if expected in [:completed, :failed],
-          do: :ok,
-          else: flunk("Process exited while waiting for #{inspect(expected)}")
-
-      System.monotonic_time(:millisecond) > deadline ->
-        {state, _} = :sys.get_state(pid)
-        flunk("Timed out waiting for #{inspect(expected)}, FSM is in #{inspect(state)}")
-
-      true ->
-        case :sys.get_state(pid) do
-          {^expected, _} ->
-            :ok
-
-          _ ->
-            Process.sleep(10)
-            do_wait_for_state(pid, expected, deadline)
-        end
-    end
-  end
-
-  defp wait_for_orchestrator(task_id, timeout \\ 2000) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    do_wait_for_orchestrator(task_id, deadline)
-  end
-
-  defp do_wait_for_orchestrator(task_id, deadline) do
-    case Registry.lookup(TaskRegistry, task_id) do
-      [{pid, _}] ->
-        pid
-
-      [] ->
-        if System.monotonic_time(:millisecond) > deadline do
-          flunk("Timed out waiting for orchestrator for task #{task_id}")
-        end
-
-        Process.sleep(10)
-        do_wait_for_orchestrator(task_id, deadline)
-    end
-  end
-
-  defp wait_for_registry_clear(task_id, timeout \\ 1000) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-
-    Stream.repeatedly(fn -> Registry.lookup(TaskRegistry, task_id) end)
-    |> Enum.find(fn
-      [] ->
-        true
-
-      _ ->
-        if System.monotonic_time(:millisecond) > deadline do
-          flunk("Timed out waiting for registry to clear for task #{task_id}")
-        end
-
-        Process.sleep(10)
-        false
-    end)
-
-    :ok
-  end
-
-  defp wait_for_exit(pid, timeout \\ 2000) do
-    ref = Process.monitor(pid)
-
-    receive do
-      {:DOWN, ^ref, :process, ^pid, _} -> :ok
-    after
-      timeout -> flunk("Process did not exit in #{timeout}ms")
-    end
+  defp wait_for_registry_clear(task_id) do
+    name = {:via, Registry, {TaskRegistry, task_id}}
+    if pid = GenServer.whereis(name), do: await_exit(pid)
+    assert GenServer.whereis(name) == nil
   end
 
   defp simulate_daemon_completion(task_id, _project_id, output) do
@@ -437,52 +294,14 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
     updated
   end
 
-  defp wait_for_execution_count(task_id, expected, timeout \\ 2000) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    do_wait_for_execution_count(task_id, expected, deadline)
-  end
-
-  defp wait_until(fun, description, timeout \\ 2000) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    do_wait_until(fun, description, deadline)
-  end
-
-  defp wait_for_queue_length(expected, timeout \\ 2000) do
-    wait_until(
-      fn -> ExecutionPool.pool_status().queue_length == expected end,
-      "execution pool queue length #{expected}",
-      timeout
-    )
-  end
-
-  defp do_wait_for_execution_count(task_id, expected, deadline) do
-    actual = length(executions_for_task(task_id))
-
-    cond do
-      actual >= expected ->
-        :ok
-
-      System.monotonic_time(:millisecond) > deadline ->
-        flunk("Timed out waiting for #{expected} executions, have #{actual}")
-
-      true ->
-        Process.sleep(10)
-        do_wait_for_execution_count(task_id, expected, deadline)
-    end
-  end
-
-  defp do_wait_until(fun, description, deadline) do
-    cond do
-      fun.() ->
-        :ok
-
-      System.monotonic_time(:millisecond) > deadline ->
-        flunk("Timed out waiting for #{description}")
-
-      true ->
-        Process.sleep(10)
-        do_wait_until(fun, description, deadline)
-    end
+  defp await_next_execution(task, expected_count) do
+    [{pid, _}] = Registry.lookup(TaskRegistry, task.id)
+    payload = await_dispatch_payload(task, pid)
+    executions = executions_for_task(task.id)
+    assert length(executions) == expected_count
+    latest = List.last(executions)
+    assert latest.id == payload.id
+    {latest, payload}
   end
 
   defp latest_started_execution(task_id) do
@@ -528,7 +347,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
         setup_linear_workflow(step_count: 3)
 
       assert executions_for_task(task.id) == []
-      subscribe_daemon(task)
+      subscribe_to_dispatch(task)
 
       pid = start_orchestrator(task, user)
       wait_for_state(pid, :executing)
@@ -550,10 +369,10 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
         setup_human_input_workflow(next_final?: true)
 
       in_use_before = ExecutionPool.pool_status().in_use_count
-      subscribe_daemon(task)
+      subscribe_to_dispatch(task)
 
       pid = start_orchestrator(task, user)
-      wait_for_exit(pid)
+      await_exit(pid)
 
       assert ExecutionPool.pool_status().in_use_count == in_use_before
 
@@ -586,10 +405,10 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       } =
         setup_human_input_workflow(next_prompt: "Received: {{ execution.previous_output }}")
 
-      subscribe_daemon(task)
+      subscribe_to_dispatch(task)
 
       pid = start_orchestrator(task, user)
-      wait_for_exit(pid)
+      await_exit(pid)
       [waiting_execution] = executions_for_task(task.id)
       task_run = Repo.one!(from(run in TaskRun, where: run.task_id == ^task.id))
       drain_run_step_broadcasts()
@@ -598,7 +417,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
                HumanInput.resume(user.id, waiting_execution.id, %{approved: true})
 
       assert resumed_id == waiting_execution.id
-      wait_for_execution_count(task.id, 2)
+      {_, dispatch} = await_next_execution(task, 2)
 
       [completed_human, next_execution] = executions_for_task(task.id)
       assert completed_human.id == waiting_execution.id
@@ -615,13 +434,8 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       assert same_run.status == :executing
       assert same_run.latest_step_execution_id == next_execution.id
 
-      assert_receive %Phoenix.Socket.Broadcast{
-                       event: "run_step",
-                       payload: %{id: next_execution_id, prompt: ~s(Received: {"approved":true})}
-                     },
-                     1500
-
-      assert next_execution_id == next_execution.id
+      assert dispatch.id == next_execution.id
+      assert dispatch.prompt == ~s(Received: {"approved":true})
 
       assert {:ok, :stopped} = Orchestrator.stop(task.id)
       wait_for_registry_clear(task.id)
@@ -640,7 +454,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
         )
 
       pid = start_orchestrator(task, user)
-      wait_for_exit(pid)
+      await_exit(pid)
 
       assert [%StepExecution{status: "waiting", config: config}] = executions_for_task(task.id)
 
@@ -691,7 +505,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       pid = start_orchestrator(task, user)
       wait_for_state(pid, :executing)
       simulate_daemon_completion(task.id, project.id, ~s({"open_question": "Ship v2?"}))
-      wait_for_exit(pid)
+      await_exit(pid)
 
       assert [_plan, %StepExecution{step_id: step_id, status: "waiting", config: config}] =
                executions_for_task(task.id)
@@ -709,7 +523,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
         )
 
       pid = start_orchestrator(task, user)
-      wait_for_exit(pid)
+      await_exit(pid)
       [waiting_execution] = executions_for_task(task.id)
 
       assert {:error, {:invalid_human_input, _reason}} =
@@ -728,7 +542,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       %{user: user, task: task, human_step: human_step} = setup_human_input_review_loop()
 
       pid = start_orchestrator(task, user)
-      wait_for_exit(pid)
+      await_exit(pid)
       [first_gate] = executions_for_task(task.id)
       assert first_gate.config.question == "Visit 1: "
 
@@ -738,7 +552,6 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
                  "notes" => "tighten the scope"
                })
 
-      wait_for_execution_count(task.id, 3)
       wait_for_registry_clear(task.id)
 
       assert [_first_gate, _route, second_gate] = executions_for_task(task.id)
@@ -761,7 +574,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
         })
 
       pid = start_orchestrator(task, user)
-      wait_for_exit(pid)
+      await_exit(pid)
       [waiting_execution] = executions_for_task(task.id)
 
       assert {:error, :not_found} =
@@ -773,7 +586,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
       task_run = Repo.one!(from(run in TaskRun, where: run.task_id == ^task.id))
       assert task_run.status == :waiting
-      assert Registry.lookup(TaskRegistry, task.id) == []
+      wait_for_registry_clear(task.id)
     end
 
     test "valid human output can complete the workflow when the next step is final" do
@@ -781,19 +594,14 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
         setup_human_input_workflow(next_final?: true)
 
       pid = start_orchestrator(task, user)
-      wait_for_exit(pid)
+      await_exit(pid)
       [waiting_execution] = executions_for_task(task.id)
 
       assert {:ok, _completed} =
                HumanInput.resume(user.id, waiting_execution.id, %{"approved" => true})
 
-      resumed_pid = wait_for_orchestrator(task.id)
-      assert is_pid(resumed_pid)
-
-      wait_until(
-        fn -> Repo.get!(Sacrum.Repo.Schemas.Task, task.id).completed_at != nil end,
-        "task completion after human_input resume"
-      )
+      wait_for_registry_clear(task.id)
+      assert Repo.get!(Sacrum.Repo.Schemas.Task, task.id).completed_at
 
       assert [task_run] = Repo.all(from(run in TaskRun, where: run.task_id == ^task.id))
       assert task_run.status == :completed
@@ -815,7 +623,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
     defp park_at_gate(%{user: user, task: task}) do
       pid = start_orchestrator(task, user)
-      wait_for_exit(pid)
+      await_exit(pid)
       [waiting_execution] = executions_for_task(task.id)
       waiting_execution
     end
@@ -847,7 +655,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       %{user: user, project: project, task: task, next_step: next_step} =
         context = setup_artifact_gate()
 
-      subscribe_daemon(task)
+      subscribe_to_dispatch(task)
       waiting_execution = park_at_gate(context)
       assert %HumanInputConfig{role: nil, question: nil} = waiting_execution.config
       task_run = Repo.one!(from(run in TaskRun, where: run.task_id == ^task.id))
@@ -865,7 +673,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       assert artifact.logical_name == "resolution"
       assert link.subject_id == waiting_execution.id
 
-      wait_for_execution_count(task.id, 2)
+      await_next_execution(task, 2)
       [completed_gate, next_execution] = executions_for_task(task.id)
       assert completed_gate.id == waiting_execution.id
       assert completed_gate.status == "completed"
@@ -873,8 +681,6 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
       assert next_execution.step_id == next_step.id
       assert next_execution.task_run_id == task_run.id
-
-      assert_run_step_for(next_execution.id, "after_human_input")
 
       assert {:ok, :stopped} = Orchestrator.stop(task.id)
       wait_for_registry_clear(task.id)
@@ -928,10 +734,8 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       assert {:ok, _completed} =
                HumanInput.resume(user.id, waiting_execution.id, %{"approved" => true})
 
-      wait_until(
-        fn -> Repo.get!(Sacrum.Repo.Schemas.Task, task.id).completed_at != nil end,
-        "task completion after human_input resume"
-      )
+      wait_for_registry_clear(task.id)
+      assert Repo.get!(Sacrum.Repo.Schemas.Task, task.id).completed_at
 
       count_before = artifact_count()
 
@@ -972,7 +776,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
       project = Repo.get!(Sacrum.Repo.Schemas.Project, task.project_id)
       pid = start_orchestrator(task, user)
-      wait_for_exit(pid)
+      await_exit(pid)
       [first_gate] = executions_for_task(task.id)
 
       assert {:ok, _} =
@@ -985,7 +789,6 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
                  ~s({"decision": "revise", "notes": "tighten the scope"})
                )
 
-      wait_for_execution_count(task.id, 3)
       wait_for_registry_clear(task.id)
       [_first_gate, _route, second_gate] = executions_for_task(task.id)
       assert second_gate.status == "waiting"
@@ -1001,10 +804,8 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
                  ~s({"decision": "done", "notes": "looks good"})
                )
 
-      wait_until(
-        fn -> Repo.get!(Sacrum.Repo.Schemas.Task, task.id).completed_at != nil end,
-        "task completion after the second gate"
-      )
+      wait_for_registry_clear(task.id)
+      assert Repo.get!(Sacrum.Repo.Schemas.Task, task.id).completed_at
 
       gates =
         task.id
@@ -1042,7 +843,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
                )
 
       assert_still_waiting(task, waiting_execution)
-      assert Registry.lookup(TaskRegistry, task.id) == []
+      wait_for_registry_clear(task.id)
     end
   end
 
@@ -1051,7 +852,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       %{user: user, project: project, steps: [_s1, s2, _s3], task: task} =
         setup_linear_workflow(step_count: 3)
 
-      subscribe_daemon(task)
+      subscribe_to_dispatch(task)
 
       pid = start_orchestrator(task, user)
       wait_for_state(pid, :executing)
@@ -1082,7 +883,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       daemon_id = Sacrum.Repo.Schemas.Task.workspace_daemon(task)
       {:ok, _daemon} = Accounts.Daemons.set_max_concurrency(user.id, daemon_id, 2)
 
-      subscribe_daemon(task)
+      subscribe_to_dispatch(task)
       pid = start_orchestrator(task, user)
       wait_for_state(pid, :executing)
       first_exec = latest_started_execution(task.id)
@@ -1101,8 +902,24 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       {:ok, _daemon} = Accounts.Daemons.set_max_concurrency(user.id, daemon_id, 1)
       assert ExecutionPool.pool_status().per_daemon[daemon_id].configured == 1
 
+      test_pid = self()
+
+      observer = fn state, event, _extra ->
+        case event do
+          {:in, {:"$gen_call", _, {:request_slot, ^pid, _}}} ->
+            send(test_pid, {:requested_slot, pid})
+            :done
+
+          _ ->
+            state
+        end
+      end
+
+      :ok = :sys.install(ExecutionPool, {observer, nil})
+      on_exit(fn -> :sys.remove(ExecutionPool, observer) end)
       simulate_daemon_completion(task.id, project.id, "step 1 output")
-      wait_for_queue_length(1)
+      assert_receive {:requested_slot, ^pid}, 2000
+      assert ExecutionPool.pool_status().queue_length == 1
 
       assert Repo.get!(Sacrum.Repo.Schemas.Task, task.id).current_step_id == s2.id
       assert ExecutionPool.pool_status().per_daemon[daemon_id].in_use == 1
@@ -1117,6 +934,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       assert ExecutionPool.pool_status().per_daemon[daemon_id].in_use == 1
 
       simulate_daemon_completion(task.id, project.id, "step 2 output")
+      await_exit(pid)
     end
   end
 
@@ -1131,7 +949,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
         task: task
       } = setup_stop_boundary_workflow()
 
-      subscribe_daemon(task)
+      subscribe_to_dispatch(task)
 
       first_pid = start_orchestrator(task, user)
       wait_for_state(first_pid, :executing)
@@ -1141,7 +959,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       assert_run_step_for(first_execution.id, "work")
 
       simulate_daemon_completion(task.id, project.id, "iteration complete")
-      wait_for_exit(first_pid)
+      await_exit(first_pid)
       wait_for_registry_clear(task.id)
 
       first_run = Repo.get!(TaskRun, first_execution.task_run_id)
@@ -1170,7 +988,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       assert_run_step_for(second_execution.id, "loop_start")
 
       simulate_daemon_completion(task.id, project.id, "second iteration complete")
-      wait_for_exit(second_pid)
+      await_exit(second_pid)
       wait_for_registry_clear(task.id)
 
       second_run = Repo.get!(TaskRun, second_execution.task_run_id)
@@ -1192,7 +1010,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       %{user: user, project: _project, steps: [s1 | _], task: task} =
         setup_linear_workflow(step_count: 3)
 
-      subscribe_daemon(task)
+      subscribe_to_dispatch(task)
 
       pid = start_orchestrator(task, user)
       wait_for_state(pid, :executing)
@@ -1200,7 +1018,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       assert_run_step_for(first_exec.id, "step_1")
 
       assert {:ok, :stopped} = Orchestrator.stop(task.id)
-      wait_for_exit(pid)
+      await_exit(pid)
       wait_for_registry_clear(task.id)
 
       cancelled = Repo.get!(StepExecution, first_exec.id)
@@ -1226,22 +1044,6 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
       assert_run_step_for(second.id, "step_1")
     end
-
-    test "stop is idempotent and terminates the FSM" do
-      %{user: user, project: _project, task: task} =
-        setup_linear_workflow(step_count: 1, finish_last_step: false)
-
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
-
-      # First stop terminates the FSM and cancels the in-flight execution
-      assert {:ok, :stopped} = Orchestrator.stop(task.id)
-      wait_for_exit(pid)
-      wait_for_registry_clear(task.id)
-
-      # Second stop hits the not-running branch
-      assert {:ok, :not_running} = Orchestrator.stop(task.id)
-    end
   end
 
   describe "execution failure retry" do
@@ -1265,19 +1067,13 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
         )
 
       first_expected = "Retry task=#{artifact.id} previous= older="
-      subscribe_daemon(task)
+      subscribe_to_dispatch(task)
 
       pid = start_orchestrator(task, user, task_run_id: task_run.id)
-      wait_for_state(pid, :executing)
+      first = await_dispatch_payload(task, pid)
       first_exec = latest_started_execution(task.id)
-
-      assert_receive %Phoenix.Socket.Broadcast{
-                       event: "run_step",
-                       payload: %{id: first_id, prompt: ^first_expected}
-                     },
-                     1500
-
-      assert first_id == first_exec.id
+      assert first.prompt == first_expected
+      assert first.id == first_exec.id
       assert first_exec.config.prompt == first_expected
 
       {:ok, %{artifact: first_artifact}} =
@@ -1293,19 +1089,12 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
         )
 
       simulate_daemon_failure(task.id, project.id)
-      wait_for_execution_count(task.id, 2)
-
-      [_failed, retry] = executions_for_task(task.id)
+      {retry, dispatch} = await_next_execution(task, 2)
       retry_expected = "Retry task=#{artifact.id} previous=#{first_artifact.id} older="
       assert retry.config.prompt == retry_expected
 
-      assert_receive %Phoenix.Socket.Broadcast{
-                       event: "run_step",
-                       payload: %{id: retry_id, prompt: ^retry_expected}
-                     },
-                     1500
-
-      assert retry_id == retry.id
+      assert dispatch.prompt == retry_expected
+      assert dispatch.id == retry.id
 
       {:ok, %{artifact: retry_artifact}} =
         Accounts.Artifacts.create_and_link(
@@ -1320,25 +1109,15 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
         )
 
       simulate_daemon_failure(task.id, project.id)
-      wait_for_execution_count(task.id, 3)
-
-      [_first_failed, _second_failed, second_retry] = executions_for_task(task.id)
+      {second_retry, dispatch} = await_next_execution(task, 3)
 
       second_retry_expected =
         "Retry task=#{artifact.id} previous=#{retry_artifact.id} older=#{first_artifact.id}"
 
       assert second_retry.config.prompt == second_retry_expected
 
-      assert_receive %Phoenix.Socket.Broadcast{
-                       event: "run_step",
-                       payload: %{
-                         id: second_retry_id,
-                         prompt: ^second_retry_expected
-                       }
-                     },
-                     1500
-
-      assert second_retry_id == second_retry.id
+      assert dispatch.prompt == second_retry_expected
+      assert dispatch.id == second_retry.id
       refute second_retry.config.prompt =~ "private first execution body"
       refute second_retry.config.prompt =~ "private retry execution body"
     end
@@ -1347,15 +1126,15 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       %{user: user, project: project, steps: [s1 | _], task: task} =
         setup_linear_workflow(step_count: 1, finish_last_step: false)
 
-      subscribe_daemon(task)
+      subscribe_to_dispatch(task)
 
       pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      first_id = await_dispatch(task, pid)
       first_exec = latest_started_execution(task.id)
-      assert_run_step_for(first_exec.id, "step_1")
+      assert first_id == first_exec.id
 
       simulate_daemon_failure(task.id, project.id)
-      wait_for_execution_count(task.id, 2)
+      await_next_execution(task, 2)
 
       assert {:executing, _} = :sys.get_state(pid)
 
@@ -1376,25 +1155,22 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       assert task_run.latest_step_execution_id == retry.id
       assert task_run.outcome_kind == nil
       assert task_run.outcome_context == %{}
-
-      assert_run_step_for(retry.id, "step_1")
     end
 
     test "five consecutive failures exhaust retries: FSM goes :failed and no further run_step fires" do
       %{user: user, project: project, task: task} =
         setup_linear_workflow(step_count: 1, finish_last_step: false)
 
-      subscribe_daemon(task)
-
+      subscribe_to_dispatch(task)
       pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      await_dispatch(task, pid)
 
       for n <- 1..5 do
         simulate_daemon_failure(task.id, project.id)
-        if n < 5, do: wait_for_execution_count(task.id, n + 1)
+        if n < 5, do: await_next_execution(task, n + 1)
       end
 
-      wait_for_exit(pid)
+      await_exit(pid)
 
       executions = executions_for_task(task.id)
       assert length(executions) == 5
@@ -1417,7 +1193,6 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
       assert Repo.get!(Sacrum.Repo.Schemas.Task, task.id).completed_at == nil
 
-      drain_run_step_broadcasts()
       refute_receive %Phoenix.Socket.Broadcast{event: "run_step"}, 50
     end
 
@@ -1425,29 +1200,30 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       %{user: user, project: project, steps: [s1, s2, s3], task: task} =
         setup_linear_workflow(step_count: 3)
 
+      subscribe_to_dispatch(task)
       pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      await_dispatch(task, pid)
       assert Repo.get!(Sacrum.Repo.Schemas.Task, task.id).current_step_id == s1.id
 
       # 4 failures on step_1 then a completion (5 executions for step_1)
       for n <- 1..4 do
         simulate_daemon_failure(task.id, project.id)
-        wait_for_execution_count(task.id, n + 1)
+        await_next_execution(task, n + 1)
       end
 
       simulate_daemon_completion(task.id, project.id, "step_1 recovered")
 
-      wait_for_state(pid, :executing)
+      await_dispatch(task, pid)
       assert Repo.get!(Sacrum.Repo.Schemas.Task, task.id).current_step_id == s2.id
 
       # If the counter didn't reset, even a single failure here would push to :failed
       # because run_retry_attempt would already be 4 from the prior step.
       simulate_daemon_failure(task.id, project.id)
-      wait_for_execution_count(task.id, 7)
+      await_next_execution(task, 7)
       assert {:executing, _} = :sys.get_state(pid)
 
       simulate_daemon_completion(task.id, project.id, "step_2 done")
-      wait_for_exit(pid)
+      await_exit(pid)
 
       completed_task = Repo.get!(Sacrum.Repo.Schemas.Task, task.id)
       assert completed_task.completed_at != nil
@@ -1461,23 +1237,14 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
       pid = start_orchestrator(task, user)
       first = complete_first_turn(pid, task, "native-a")
-      second = second_execution(task.id)
+      {second, dispatch} = await_next_execution(task, 2)
 
       assert first.conversation_root_execution_id == first.id
       assert second.resume_session_id == "native-a"
       assert second.conversation_root_execution_id == first.id
       assert second.forked_from_execution_id == nil
 
-      second_id = second.id
-
-      assert_receive %Phoenix.Socket.Broadcast{
-                       event: "run_step",
-                       payload: %{
-                         id: ^second_id,
-                         session: %{mode: "resume", resume_id: "native-a"}
-                       }
-                     },
-                     1500
+      assert dispatch.session == %{mode: "resume", resume_id: "native-a"}
     end
 
     test "fork records the forked turn and roots a new conversation at the destination" do
@@ -1485,7 +1252,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
       pid = start_orchestrator(task, user)
       first = complete_first_turn(pid, task, "native-a")
-      second = second_execution(task.id)
+      {second, _} = await_next_execution(task, 2)
 
       assert second.resume_session_id == "native-a"
       assert second.forked_from_execution_id == first.id
@@ -1507,7 +1274,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
       pid = start_orchestrator(task, user)
       complete_first_turn(pid, task, "native-a")
-      wait_for_exit(pid)
+      await_exit(pid)
 
       assert [%{status: "completed"}] = executions_for_task(task.id)
       refute_receive %Phoenix.Socket.Broadcast{event: "run_step"}, 100
@@ -1525,7 +1292,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       |> Repo.update!()
 
       simulate_daemon_completion(task.id, task.project_id, "step 1 output")
-      wait_for_exit(pid)
+      await_exit(pid)
 
       assert [%{status: "completed"}] = executions_for_task(task.id)
     end
@@ -1567,14 +1334,14 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
       pid = start_orchestrator(task, user, task_run_id: task_run.id)
       wait_for_state(pid, :executing)
-      second = second_execution(task.id)
+      {second, _} = await_next_execution(task, 2)
 
       assert second.step_id == s2.id
       assert second.resume_session_id == "native-a"
       assert second.conversation_root_execution_id == first.id
 
       simulate_daemon_failure(task.id, project.id)
-      wait_for_execution_count(task.id, 3)
+      await_next_execution(task, 3)
       [_first, _failed, retry] = executions_for_task(task.id)
 
       assert retry.step_id == s2.id
@@ -1676,7 +1443,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
       _first = run_to_boundary(fixture, "native-a")
       second_pid = start_orchestrator(Repo.get!(Sacrum.Repo.Schemas.Task, task.id), user)
-      wait_for_exit(second_pid)
+      await_exit(second_pid)
 
       assert [%{status: "completed"}] = executions_for_task(task.id)
 
@@ -1707,7 +1474,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
         %{to_step_id: s2.id, session: session_for.(s1)}
       ])
 
-    subscribe_daemon(fixture.task)
+    subscribe_to_dispatch(fixture.task)
     fixture
   end
 
@@ -1724,7 +1491,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
         %{to_step_id: fixture.loop_step.id, session: session}
       ])
 
-    subscribe_daemon(fixture.task)
+    subscribe_to_dispatch(fixture.task)
     fixture
   end
 
@@ -1736,7 +1503,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
     first = latest_started_execution(task.id)
     {:ok, _first} = Accounts.StepExecutions.update(first, %{native_session_id: native_session_id})
     simulate_daemon_completion(task.id, task.project_id, "iteration complete")
-    wait_for_exit(pid)
+    await_exit(pid)
     wait_for_registry_clear(task.id)
     drain_run_step_broadcasts()
     Repo.get!(StepExecution, first.id)
@@ -1895,7 +1662,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
     test "a loop-back seeds the draft from the previous attempt, keeping valid keys" do
       %{user: user, task: task} = setup_human_input_review_loop()
       pid = start_orchestrator(task, user)
-      wait_for_exit(pid)
+      await_exit(pid)
       [first_gate] = executions_for_task(task.id)
       assert first_gate.draft == %{}
 
@@ -1906,7 +1673,6 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
                  "extra" => 1
                })
 
-      wait_for_execution_count(task.id, 3)
       wait_for_registry_clear(task.id)
 
       assert [_first, _route, second_gate] = executions_for_task(task.id)
@@ -1916,27 +1682,15 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
     end
   end
 
-  defp second_execution(task_id) do
-    wait_for_execution_count(task_id, 2)
-    [_first, second] = executions_for_task(task_id)
-    second
-  end
-
   defp assert_new_conversation(%{user: user, task: task}) do
     pid = start_orchestrator(task, user)
     complete_first_turn(pid, task, "native-a")
-    second = second_execution(task.id)
+    {second, dispatch} = await_next_execution(task, 2)
 
     assert second.resume_session_id == nil
     assert second.forked_from_execution_id == nil
     assert second.conversation_root_execution_id == second.id
 
-    second_id = second.id
-
-    assert_receive %Phoenix.Socket.Broadcast{
-                     event: "run_step",
-                     payload: %{id: ^second_id, session: %{mode: "new"}}
-                   },
-                   1500
+    assert dispatch.session == %{mode: "new"}
   end
 end

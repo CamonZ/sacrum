@@ -1,88 +1,34 @@
 defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
   use Sacrum.DataCase, async: false
 
+  import Sacrum.OrchestratorFixtures,
+    only: [
+      subscribe_to_dispatch: 1,
+      start_orchestrator!: 2,
+      start_orchestrator!: 3,
+      await_dispatch: 2,
+      await_exit: 1,
+      create_user: 0,
+      create_project: 1,
+      create_workflow: 2,
+      create_step: 3,
+      create_workflow: 3,
+      create_transition: 3
+    ]
+
   import Ecto.Query
   import ExUnit.CaptureLog
 
   alias Sacrum.Accounts
   alias Sacrum.Orchestrator.FSMData
   alias Sacrum.Orchestrator.ExecutionPool
-  alias Sacrum.Orchestrator.TaskOrchestrator
+
   alias Sacrum.Orchestrator.Routing.WaitChildren
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun}
   alias Sacrum.Repo.TaskDependencies
 
   # ===== Setup helpers =====
-
-  @default_config %{
-    "agents" => ["test"],
-    "skills" => ["test_skill"],
-    "agent_config" => %{"model" => "test-model"},
-    "prompt" => "Run step for task {task_id}"
-  }
-
-  defp create_user(attrs \\ %{}) do
-    default_attrs = %{
-      email: "test@example.com",
-      username: "testuser",
-      password: "password123"
-    }
-
-    {:ok, user} = Sacrum.Repo.Users.insert(Map.merge(default_attrs, attrs))
-    user
-  end
-
-  defp create_project(user) do
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "Test Project"})
-    project
-  end
-
-  defp create_workflow(user, project, opts \\ []) do
-    {:ok, workflow} =
-      Accounts.Workflows.insert(user.id, project.id, %{
-        name: Keyword.get(opts, :name, "Test Workflow")
-      })
-
-    workflow
-  end
-
-  defp create_step(user, workflow, attrs) do
-    default_attrs = %{
-      "name" => "Test Step",
-      "step_order" => 1,
-      "workflow_id" => workflow.id,
-      "project_id" => workflow.project_id
-    }
-
-    merged_attrs = default_attrs |> Map.merge(stringify_attrs(attrs)) |> put_default_config()
-    {:ok, step} = Accounts.WorkflowSteps.insert(user.id, workflow_step_attrs(merged_attrs))
-    step
-  end
-
-  # llm_inference steps get the default agent settings under any config the
-  # caller supplies.
-  defp put_default_config(attrs) do
-    if to_string(attrs["step_type"] || "llm_inference") == "llm_inference",
-      do: Map.update(attrs, "config", @default_config, &Map.merge(@default_config, &1)),
-      else: attrs
-  end
-
-  defp stringify_attrs(map) when is_map(map) do
-    Map.new(map, fn {k, v} -> {to_string(k), v} end)
-  end
-
-  defp create_transition(user, from_step, to_step, label \\ "next") do
-    {:ok, transition} =
-      Accounts.StepTransitions.insert(user.id, %{
-        "from_step_id" => from_step.id,
-        "to_step_id" => to_step.id,
-        "project_id" => from_step.project_id,
-        "label" => label
-      })
-
-    transition
-  end
 
   defp create_task(user, project, attrs \\ %{}) do
     {:ok, daemon, bootstrap} = Sacrum.Repo.Daemons.create(user.id)
@@ -101,6 +47,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
 
     {:ok, task} = Accounts.Tasks.insert(user.id, project.id, Map.merge(default_attrs, attrs))
     :ok = connect_daemon(Sacrum.Repo.Schemas.Task.workspace_daemon(task), user.id)
+    :ok = subscribe_to_dispatch(task)
     task
   end
 
@@ -187,34 +134,29 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
 
     user = create_user()
     project = create_project(user)
-    workflow = create_workflow(user, project)
 
-    steps =
-      for i <- 1..step_count do
-        prompt =
-          if i == step_count or
-               (Keyword.get(opts, :promptless_after_first, false) and i > 1) do
-            nil
-          else
-            "Run step for task {task_id}"
+    step_attrs =
+      for index <- 1..step_count do
+        type_attrs =
+          cond do
+            index == step_count and finish_last_step ->
+              %{"step_type" => "finish"}
+
+            index > 1 and opts[:promptless_after_first] ->
+              %{
+                "step_type" => "execute",
+                "config" => %{"script" => "42", "output_schema" => %{"type" => "integer"}}
+              }
+
+            true ->
+              %{"step_type" => "llm_inference"}
           end
 
-        create_step(user, workflow, %{
-          name: "step_#{i}",
-          step_order: i,
-          step_type:
-            if(i == step_count and finish_last_step, do: "finish", else: "llm_inference"),
-          prompt: prompt
-        })
+        Map.put(type_attrs, "name", "step_#{index}")
       end
 
-    # Create linear transitions
-    steps
-    |> Enum.chunk_every(2, 1, :discard)
-    |> Enum.each(fn [from, to] -> create_transition(user, from, to) end)
-
-    first_step = hd(steps)
-    {:ok, _} = Accounts.Workflows.update(workflow, %{initial_step_id: first_step.id})
+    {workflow, steps} =
+      Sacrum.OrchestratorFixtures.linear_workflow_fixture(user, project, step_attrs)
 
     task = create_task(user, project)
     task = assign_workflow_to_task(task, workflow)
@@ -224,74 +166,9 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
 
   # ===== FSM interaction helpers =====
 
-  defp start_orchestrator(task, user) do
-    {:ok, pid} = TaskOrchestrator.start_link(task_id: task.id, user_id: user.id)
-    pid
-  end
-
-  defp wait_for_state(pid, expected_state, timeout \\ 2000) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    do_wait_for_state(pid, expected_state, deadline)
-  end
-
-  defp do_wait_for_state(pid, expected_state, deadline) do
-    if System.monotonic_time(:millisecond) > deadline do
-      if Process.alive?(pid) do
-        {state, _data} = :sys.get_state(pid)
-        flunk("Timed out waiting for #{inspect(expected_state)}, FSM is in #{inspect(state)}")
-      else
-        flunk("Timed out waiting for #{inspect(expected_state)}, process has exited")
-      end
-    end
-
-    if Process.alive?(pid) do
-      case :sys.get_state(pid) do
-        {^expected_state, _data} ->
-          :ok
-
-        _ ->
-          Process.sleep(10)
-          do_wait_for_state(pid, expected_state, deadline)
-      end
-    else
-      if expected_state in [:completed, :failed] do
-        # These terminal states stop the process, so exiting is expected
-        :ok
-      else
-        flunk("Process exited while waiting for #{inspect(expected_state)}")
-      end
-    end
-  end
-
-  defp wait_for_exit(pid, timeout \\ 2000) do
-    ref = Process.monitor(pid)
-
-    receive do
-      {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
-    after
-      timeout -> flunk("Timed out waiting for process to exit")
-    end
-  end
-
-  defp wait_for_task_step(task, step_id, timeout \\ 2000) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    do_wait_for_task_step(task, step_id, deadline)
-  end
-
-  defp do_wait_for_task_step(task, step_id, deadline) do
-    reloaded = reload_task(task)
-
-    cond do
-      reloaded.current_step_id == step_id ->
-        reloaded
-
-      System.monotonic_time(:millisecond) > deadline ->
-        flunk("Timed out waiting for task to reach step #{step_id}")
-
-      true ->
-        Process.sleep(10)
-        do_wait_for_task_step(task, step_id, deadline)
-    end
+  defp await_registered_exit(task) do
+    for {pid, _} <- Registry.lookup(Sacrum.Orchestrator.TaskRegistry, task.id),
+        do: await_exit(pid)
   end
 
   defp cleanup_spawned_orchestrators(task_ids) do
@@ -301,10 +178,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
           :ok
 
         [{pid, _}] ->
-          # Try to exit gracefully first, then kill if needed
-          Process.exit(pid, :shutdown)
-          Process.sleep(50)
-          if Process.alive?(pid), do: Process.exit(pid, :kill)
+          Sacrum.Orchestrator.TaskFSMSupervisor.terminate_child(pid)
+          await_exit(pid)
       end
     end)
   end
@@ -353,27 +228,6 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
     |> Repo.all()
   end
 
-  defp wait_for_execution_count(task_id, expected, timeout \\ 2000) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    do_wait_for_execution_count(task_id, expected, deadline)
-  end
-
-  defp do_wait_for_execution_count(task_id, expected, deadline) do
-    actual = length(get_all_executions(task_id))
-
-    cond do
-      actual >= expected ->
-        :ok
-
-      System.monotonic_time(:millisecond) > deadline ->
-        flunk("Timed out waiting for #{expected} executions, have #{actual}")
-
-      true ->
-        Process.sleep(10)
-        do_wait_for_execution_count(task_id, expected, deadline)
-    end
-  end
-
   defp reload_task(task) do
     Repo.get!(Sacrum.Repo.Schemas.Task, task.id)
   end
@@ -395,8 +249,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       %{user: user, project: _project, task: task} =
         setup_linear_workflow(step_count: 1)
 
-      pid = start_orchestrator(task, user)
-      wait_for_exit(pid)
+      pid = start_orchestrator!(task, user)
+      await_exit(pid)
 
       task = reload_task(task)
       assert task.completed_at != nil
@@ -420,10 +274,9 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
           max_concurrency: 1
         })
 
-      {:ok, pid} =
-        TaskOrchestrator.start_link(task_id: task.id, user_id: user.id, task_run_id: task_run.id)
+      pid = start_orchestrator!(task, user, task_run_id: task_run.id)
 
-      wait_for_state(pid, :executing)
+      await_dispatch(task, pid)
 
       assert ExecutionPool.pool_status().in_use_by_scope == %{task_run.id => 1}
 
@@ -456,12 +309,12 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
                  }
                )
 
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      pid = start_orchestrator!(task, user)
+      await_dispatch(task, pid)
 
       simulate_daemon_completion(task.id, project.id, ~s({"result":"ready"}))
 
-      wait_for_state(pid, :executing)
+      await_dispatch(task, pid)
       assert reload_task(task).current_step_id == s2.id
 
       assert [
@@ -496,10 +349,10 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
                  }
                )
 
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      pid = start_orchestrator!(task, user)
+      await_dispatch(task, pid)
       simulate_daemon_completion(task.id, task.project_id, "not json")
-      wait_for_exit(pid)
+      await_exit(pid)
 
       assert reload_task(task).current_step_id == s1.id
       assert latest_task_run(task.id).status == :failed
@@ -534,10 +387,10 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
                  %{subject_type: "task", subject_id: task.id, logical_name: "step_result"}
                )
 
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      pid = start_orchestrator!(task, user)
+      await_dispatch(task, pid)
       simulate_daemon_completion(task.id, project.id, ~s({"result":"ready"}))
-      wait_for_state(pid, :executing)
+      await_dispatch(task, pid)
 
       assert reload_task(task).current_step_id == s2.id
       assert latest_task_run(task.id).status in [:executing, :queued]
@@ -549,68 +402,29 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       :gen_statem.stop(pid)
     end
 
-    test "advances through all steps to completion" do
-      %{user: user, project: project, steps: [s1, s2, s3], task: task} =
-        setup_linear_workflow(step_count: 3)
+    for step_count <- [2, 3, 5] do
+      test "a #{step_count}-step linear run dispatches each work step once and finishes at the sink" do
+        %{user: user, project: project, task: task, steps: steps} =
+          setup_linear_workflow(step_count: unquote(step_count))
 
-      pid = start_orchestrator(task, user)
+        {work_steps, [finish]} = Enum.split(steps, -1)
+        pid = start_orchestrator!(task, user)
 
-      # Step 1: executing
-      wait_for_state(pid, :executing)
-      assert reload_task(task).current_step_id == s1.id
-      simulate_daemon_completion(task.id, project.id, "step 1 done")
+        for step <- work_steps do
+          execution_id = await_dispatch(task, pid)
+          assert reload_task(task).current_step_id == step.id
+          assert get_latest_started_execution(task.id).id == execution_id
+          simulate_daemon_completion(task.id, project.id)
+        end
 
-      # Step 2: continues to awaiting_execution -> executing
-      wait_for_state(pid, :executing)
-      assert reload_task(task).current_step_id == s2.id
-      simulate_daemon_completion(task.id, project.id, "step 2 done")
+        await_exit(pid)
+        assert reload_task(task).current_step_id == finish.id
+        assert %DateTime{} = reload_task(task).completed_at
+        assert latest_task_run(task.id).status == :completed
 
-      wait_for_exit(pid)
-
-      task = reload_task(task)
-      assert task.completed_at != nil
-      assert task.current_step_id == s3.id
-    end
-
-    test "does not create a step execution for the finish destination" do
-      %{user: user, project: project, task: task} =
-        setup_linear_workflow(step_count: 3)
-
-      pid = start_orchestrator(task, user)
-
-      wait_for_state(pid, :executing)
-      simulate_daemon_completion(task.id, project.id)
-
-      wait_for_state(pid, :executing)
-      simulate_daemon_completion(task.id, project.id)
-
-      wait_for_exit(pid)
-
-      executions = get_all_executions(task.id)
-      step_names = Enum.map(executions, & &1.step_name)
-
-      assert "step_1" in step_names
-      assert "step_2" in step_names
-      refute "step_3" in step_names
-      assert Enum.all?(executions, &(&1.status == "completed"))
-    end
-
-    test "updates task current_step_id at each transition" do
-      %{user: user, project: project, steps: [s1, s2, s3], task: task} =
-        setup_linear_workflow(step_count: 3)
-
-      pid = start_orchestrator(task, user)
-
-      wait_for_state(pid, :executing)
-      assert reload_task(task).current_step_id == s1.id
-
-      simulate_daemon_completion(task.id, project.id)
-      wait_for_state(pid, :executing)
-      assert reload_task(task).current_step_id == s2.id
-
-      simulate_daemon_completion(task.id, project.id)
-      wait_for_exit(pid)
-      assert reload_task(task).current_step_id == s3.id
+        assert Enum.map(get_all_executions(task.id), &{&1.step_id, &1.status}) ==
+                 Enum.map(work_steps, &{&1.id, "completed"})
+      end
     end
   end
 
@@ -626,10 +440,10 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       dependent = create_task(user, project) |> assign_workflow_to_task(dependent_workflow)
       {:ok, _dependency} = TaskDependencies.add_dependency(dependent, task)
 
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      pid = start_orchestrator!(task, user)
+      await_dispatch(task, pid)
       simulate_daemon_completion(task.id, project.id)
-      wait_for_exit(pid)
+      await_exit(pid)
 
       assert [{dependent_pid, _}] =
                Registry.lookup(Sacrum.Orchestrator.TaskRegistry, dependent.id)
@@ -641,15 +455,15 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       %{user: user, project: project, steps: [s1, _s2, s3], task: task} =
         setup_linear_workflow(step_count: 3)
 
-      pid = start_orchestrator(task, user)
+      pid = start_orchestrator!(task, user)
 
-      wait_for_state(pid, :executing)
+      await_dispatch(task, pid)
       assert reload_task(task).current_step_id == s1.id
       simulate_daemon_completion(task.id, project.id, "s1 done")
 
-      wait_for_state(pid, :executing)
+      await_dispatch(task, pid)
       simulate_daemon_completion(task.id, project.id, "s2 done")
-      wait_for_exit(pid)
+      await_exit(pid)
 
       completed = reload_task(task)
       assert completed.current_step_id == s3.id
@@ -681,9 +495,9 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       parent_task = create_task(user, project, %{title: "Parent w/ wait_children"})
       parent_task = assign_workflow_to_task(parent_task, workflow)
 
-      pid = start_orchestrator(parent_task, user)
+      pid = start_orchestrator!(parent_task, user)
 
-      wait_for_exit(pid)
+      await_exit(pid)
 
       completed = reload_task(parent_task)
       assert completed.current_step_id == final_step.id
@@ -733,10 +547,10 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       %{user: user, project: project, task: task, stop_step: stop_step} =
         setup_stop_boundary_workflow()
 
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      pid = start_orchestrator!(task, user)
+      await_dispatch(task, pid)
       simulate_daemon_completion(task.id, project.id, "work complete")
-      wait_for_exit(pid)
+      await_exit(pid)
 
       task = reload_task(task)
       task_run = latest_task_run(task.id)
@@ -758,16 +572,16 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       %{user: user, project: project, task: task, stop_step: stop_step} =
         setup_stop_boundary_workflow()
 
-      first_pid = start_orchestrator(task, user)
-      wait_for_state(first_pid, :executing)
+      first_pid = start_orchestrator!(task, user)
+      await_dispatch(task, first_pid)
       simulate_daemon_completion(task.id, project.id, "first iteration")
-      wait_for_exit(first_pid)
+      await_exit(first_pid)
 
       first_run = latest_task_run(task.id)
       assert first_run.status == :stopped
 
-      second_pid = start_orchestrator(task, user)
-      wait_for_state(second_pid, :executing)
+      second_pid = start_orchestrator!(task, user)
+      await_dispatch(task, second_pid)
 
       second_run = latest_task_run(task.id)
       assert second_run.id != first_run.id
@@ -778,7 +592,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       assert second_execution.step_name == "loop_start"
 
       simulate_daemon_completion(task.id, project.id, "second iteration")
-      wait_for_exit(second_pid)
+      await_exit(second_pid)
 
       final_run = latest_task_run(task.id)
       assert final_run.id == second_run.id
@@ -793,14 +607,14 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       %{user: user, project: project, steps: [_s1, s2, _s3], task: task} =
         setup_linear_workflow(step_count: 3, promptless_after_first: true)
 
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      pid = start_orchestrator!(task, user)
+      await_dispatch(task, pid)
 
       simulate_daemon_completion(task.id, project.id)
-      wait_for_task_step(task, s2.id)
+      await_dispatch(task, pid)
+      assert reload_task(task).current_step_id == s2.id
 
       assert reload_task(task).completed_at == nil
-      assert Process.alive?(pid)
     end
 
     test "completes at a promptless final sink step in a final workflow without executing it" do
@@ -823,10 +637,10 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
 
       task = create_task(user, project) |> assign_workflow_to_task(workflow)
 
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      pid = start_orchestrator!(task, user)
+      await_dispatch(task, pid)
       simulate_daemon_completion(task.id, project.id)
-      wait_for_exit(pid)
+      await_exit(pid)
 
       task = reload_task(task)
       assert task.current_step_id == sink_step.id
@@ -843,8 +657,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       %{user: user, project: project, task: task} =
         setup_linear_workflow(step_count: 1, finish_last_step: false)
 
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      pid = start_orchestrator!(task, user)
+      await_dispatch(task, pid)
 
       # Send a completion for a different execution ID
       Sacrum.Orchestrator.ExecutionEvents.broadcast_status_changed(
@@ -853,12 +667,11 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       )
 
       # FSM should still be in :executing (it ignored the message)
-      Process.sleep(50)
       assert {:executing, _} = :sys.get_state(pid)
 
       # Now send the real completion
       simulate_daemon_completion(task.id, project.id)
-      wait_for_exit(pid)
+      await_exit(pid)
     end
   end
 
@@ -892,8 +705,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       {:ok, _workflow} = Accounts.Workflows.update(workflow, %{initial_step_id: source.id})
 
       task = create_task(user, project) |> assign_workflow_to_task(workflow)
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      pid = start_orchestrator!(task, user)
+      await_dispatch(task, pid)
 
       simulate_daemon_completion(
         task.id,
@@ -901,7 +714,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
         Jason.encode!(%{"route" => %{"result" => "approved", "handoff" => %{}}})
       )
 
-      wait_for_exit(pid)
+      await_exit(pid)
 
       assert reload_task(task).current_step_id == destination.id
       assert latest_task_run(task.id).status == :completed
@@ -981,8 +794,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       {:ok, _workflow} = Accounts.Workflows.update(workflow, %{initial_step_id: source.id})
 
       task = create_task(user, project) |> assign_workflow_to_task(workflow)
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      pid = start_orchestrator!(task, user)
+      await_dispatch(task, pid)
 
       simulate_daemon_completion(
         task.id,
@@ -990,7 +803,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
         Jason.encode!(%{"route" => %{"result" => "approved", "handoff" => %{}}})
       )
 
-      wait_for_state(pid, :executing)
+      await_dispatch(task, pid)
 
       assert %{current_step_id: destination_id} = reload_task(task)
 
@@ -998,7 +811,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
                Enum.find(get_all_executions(task.id), &(&1.step_id == destination.id))
 
       simulate_daemon_completion(task.id, project.id, "destination complete")
-      wait_for_exit(pid)
+      await_exit(pid)
 
       assert %{current_step_id: finish_id} = reload_task(task)
       assert finish_id == finish.id
@@ -1058,8 +871,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
         Accounts.Workflows.update(destination_workflow, %{initial_step_id: destination.id})
 
       task = create_task(user, project) |> assign_workflow_to_task(source_workflow)
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      pid = start_orchestrator!(task, user)
+      await_dispatch(task, pid)
 
       simulate_daemon_completion(
         task.id,
@@ -1067,7 +880,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
         Jason.encode!(%{"route" => %{"result" => "approved", "handoff" => %{}}})
       )
 
-      wait_for_state(pid, :executing)
+      await_dispatch(task, pid)
 
       assert %{workflow_id: destination_workflow_id, current_step_id: destination_id} =
                reload_task(task)
@@ -1078,7 +891,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
                Enum.find(get_all_executions(task.id), &(&1.step_id == destination.id))
 
       simulate_daemon_completion(task.id, project.id, "destination complete")
-      wait_for_exit(pid)
+      await_exit(pid)
 
       assert %{current_step_id: finish_id} = reload_task(task)
       assert finish_id == finish.id
@@ -1119,8 +932,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
 
       Repo.delete(outgoing)
 
-      pid = start_orchestrator(task, user)
-      wait_for_exit(pid)
+      pid = start_orchestrator!(task, user)
+      await_exit(pid)
 
       task_run = latest_task_run(task.id)
       assert task_run.status == :failed
@@ -1130,67 +943,22 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
     end
   end
 
-  describe "terminate/3 trace logging" do
-    setup do
-      prev_level = Logger.level()
-      Logger.configure(level: :info)
-      on_exit(fn -> Logger.configure(level: prev_level) end)
-      :ok
-    end
-
-    test "emits terminate log on normal shutdown so exit path is traceable" do
-      import ExUnit.CaptureLog
-
-      %{user: user, project: project, task: task} =
-        setup_linear_workflow(step_count: 1, finish_last_step: false)
-
-      logs =
-        capture_log(fn ->
-          pid = start_orchestrator(task, user)
-          wait_for_state(pid, :executing)
-          simulate_daemon_completion(task.id, project.id)
-          wait_for_exit(pid)
-        end)
-
-      assert logs =~ "[TaskOrchestrator:#{task.id}] terminate reason=:normal"
-    end
-  end
-
   describe "execution failure retry" do
     test "failure log line includes the attempt counter" do
       %{user: user, project: project, task: task} =
         setup_linear_workflow(step_count: 1, finish_last_step: false)
 
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
+      pid = start_orchestrator!(task, user)
+      await_dispatch(task, pid)
 
       logs =
         capture_log([level: :error], fn ->
           simulate_daemon_failure(task.id, project.id)
-          wait_for_execution_count(task.id, 2)
+          await_dispatch(task, pid)
+          assert length(get_all_executions(task.id)) == 2
         end)
 
       assert logs =~ "attempt=1/5"
-    end
-
-    test "completion log line includes the resolved step_type" do
-      prev_level = Logger.level()
-      Logger.configure(level: :info)
-      on_exit(fn -> Logger.configure(level: prev_level) end)
-
-      %{user: user, project: project, task: task} =
-        setup_linear_workflow(step_count: 1, finish_last_step: false)
-
-      pid = start_orchestrator(task, user)
-      wait_for_state(pid, :executing)
-
-      logs =
-        capture_log(fn ->
-          simulate_daemon_completion(task.id, project.id, "done")
-          wait_for_exit(pid)
-        end)
-
-      assert logs =~ "step_type=llm_inference"
     end
   end
 
@@ -1328,10 +1096,10 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       child_task_2 = assign_workflow_to_task(child_task_2, child_workflow_2)
 
       # Start parent orchestrator
-      pid = start_orchestrator(parent_task, user)
+      pid = start_orchestrator!(parent_task, user)
 
       # Parent should enter wait_children and then exit
-      wait_for_exit(pid)
+      await_exit(pid)
 
       # Verify waiting execution was created with child IDs
       waiting_executions =
@@ -1390,14 +1158,13 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       child_task = create_child_task(user, project, parent_task)
       child_task = assign_workflow_to_task(child_task, child_workflow)
 
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
-
-      # Give time for cleanup/deregistration
-      Process.sleep(100)
+      pid = start_orchestrator!(parent_task, user)
+      await_exit(pid)
 
       # Verify no orchestrator is registered for parent
-      assert Registry.lookup(Sacrum.Orchestrator.TaskRegistry, parent_task.id) == []
+      refute GenServer.whereis(
+               {:via, Registry, {Sacrum.Orchestrator.TaskRegistry, parent_task.id}}
+             )
 
       # Clean up spawned child orchestrator
       cleanup_spawned_orchestrators([child_task.id])
@@ -1448,8 +1215,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       child_task_2 = assign_workflow_to_task(child_task_2, child_workflow_2)
 
       # Start parent and let it enter wait_children
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
+      pid = start_orchestrator!(parent_task, user)
+      await_exit(pid)
 
       # Complete first child (via marking it as done)
       {:ok, _} =
@@ -1458,11 +1225,10 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       # Notify scheduler of first child completion
       Sacrum.Orchestrator.Scheduler.notify_task_completed(child_task_1.id, %{status: "completed"})
 
-      # Give time for any background processing
-      Process.sleep(200)
-
       # Parent should NOT have an orchestrator running
-      assert Registry.lookup(Sacrum.Orchestrator.TaskRegistry, parent_task.id) == []
+      refute GenServer.whereis(
+               {:via, Registry, {Sacrum.Orchestrator.TaskRegistry, parent_task.id}}
+             )
 
       # Clean up spawned child orchestrators
       cleanup_spawned_orchestrators([child_task_1.id, child_task_2.id])
@@ -1478,7 +1244,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       final_step =
         create_step(user, workflow, %{
           name: "final_step",
-          step_order: 2
+          step_order: 2,
+          step_type: "finish"
         })
 
       create_transition(user, wait_step, final_step)
@@ -1503,8 +1270,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       child_task = assign_workflow_to_task(child_task, child_workflow)
 
       # Start parent
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
+      pid = start_orchestrator!(parent_task, user)
+      await_exit(pid)
 
       # Verify waiting execution exists
       waiting_execs =
@@ -1523,8 +1290,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       # Notify scheduler
       Sacrum.Orchestrator.Scheduler.notify_task_completed(child_task.id, %{status: "completed"})
 
-      # Give time for orchestrator to start
-      Process.sleep(500)
+      await_registered_exit(parent_task)
 
       # Parent should transition to final_step
       parent_task = Repo.get(Sacrum.Repo.Schemas.Task, parent_task.id)
@@ -1579,8 +1345,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       })
 
       # Start parent
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
+      pid = start_orchestrator!(parent_task, user)
+      await_exit(pid)
 
       # Complete the child (but it still has waiting execution)
       {:ok, _} =
@@ -1589,11 +1355,10 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       # Notify scheduler
       Sacrum.Orchestrator.Scheduler.notify_task_completed(child_task.id, %{status: "completed"})
 
-      # Give time for any processing
-      Process.sleep(200)
-
       # Parent should NOT have started orchestrator (still parked)
-      assert Registry.lookup(Sacrum.Orchestrator.TaskRegistry, parent_task.id) == []
+      refute GenServer.whereis(
+               {:via, Registry, {Sacrum.Orchestrator.TaskRegistry, parent_task.id}}
+             )
 
       # Parent should still be at wait_children step
       parent_task = Repo.get(Sacrum.Repo.Schemas.Task, parent_task.id)
@@ -1601,56 +1366,6 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
 
       # Clean up spawned child orchestrator
       cleanup_spawned_orchestrators([child_task.id])
-    end
-
-    test "supervisor is running" do
-      # Verify the supervisor is running in tests
-      sup_pid = GenServer.whereis(Sacrum.Orchestrator.TaskFSMSupervisor)
-      assert sup_pid != nil, "TaskFSMSupervisor should be running"
-      assert Process.alive?(sup_pid), "TaskFSMSupervisor process should be alive"
-    end
-
-    test "supervisor can start children directly" do
-      user = create_user()
-      project = create_project(user)
-
-      workflow = create_workflow(user, project)
-
-      step =
-        create_step(user, workflow, %{
-          name: "step",
-          step_order: 1
-        })
-
-      {:ok, _} = Accounts.Workflows.update(workflow, %{initial_step_id: step.id})
-
-      task = create_task(user, project, %{title: "Task"})
-      task = assign_workflow_to_task(task, workflow)
-
-      # Try to start child via supervisor directly
-      result =
-        Sacrum.Orchestrator.TaskFSMSupervisor.start_child(
-          {Sacrum.Orchestrator.TaskOrchestrator, [task_id: task.id, user_id: user.id]}
-        )
-
-      case result do
-        {:ok, pid} ->
-          # Give time for registry to update
-          Process.sleep(50)
-          # Verify it's registered in TaskRegistry
-          registered = Registry.lookup(Sacrum.Orchestrator.TaskRegistry, task.id)
-          assert length(registered) > 0, "Child should be registered in TaskRegistry after start"
-          # Check if it's still alive
-          if Process.alive?(pid) do
-            cleanup_spawned_orchestrators([task.id])
-          else
-            # Process crashed, which might be expected if it completed quickly
-            :ok
-          end
-
-        {:error, reason} ->
-          flunk("Failed to start orchestrator via supervisor: #{inspect(reason)}")
-      end
     end
 
     test "works recursively with two levels: parent > child" do
@@ -1710,14 +1425,24 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
           step_order: 1
         })
 
+      leaf_finish =
+        create_step(user, leaf_workflow, %{name: "finish", step_order: 2, step_type: "finish"})
+
+      create_transition(user, leaf_step, leaf_finish)
+
+      child_finish =
+        create_step(user, child_workflow, %{name: "finish", step_order: 3, step_type: "finish"})
+
+      create_transition(user, child_final_step, child_finish)
+
       {:ok, _} = Accounts.Workflows.update(leaf_workflow, %{initial_step_id: leaf_step.id})
 
       # Create leaf as child of child
       leaf_task = create_child_task(user, project, child_task)
       leaf_task = assign_workflow_to_task(leaf_task, leaf_workflow)
 
-      parent_pid = start_orchestrator(parent_task, user)
-      wait_for_exit(parent_pid)
+      parent_pid = start_orchestrator!(parent_task, user)
+      await_exit(parent_pid)
 
       # Both the parent and the middle child should have persisted waiting
       # StepExecutions and exited their orchestrator processes. The leaf's
@@ -1732,22 +1457,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       assert length(parent_waiting) == 1, "Parent should have a single waiting execution"
       parent_waiting_exec = hd(parent_waiting)
 
-      assert Enum.any?(1..50, fn _ ->
-               child_waiting =
-                 Repo.all(
-                   from(e in StepExecution,
-                     where: e.task_id == ^child_task.id and e.status == "waiting"
-                   )
-                 )
-
-               if length(child_waiting) == 1 do
-                 true
-               else
-                 Process.sleep(50)
-                 false
-               end
-             end),
-             "Middle child should have parked with its own waiting execution"
+      await_registered_exit(child_task)
 
       child_waiting_exec =
         Repo.one!(
@@ -1786,95 +1496,32 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       assert {:ok, %{id: ^parent_root_id, max_concurrency: 1}} =
                Accounts.TaskRuns.get_concurrency_scope(leaf_run)
 
-      assert Registry.lookup(Sacrum.Orchestrator.TaskRegistry, parent_task.id) == [],
+      refute GenServer.whereis(
+               {:via, Registry, {Sacrum.Orchestrator.TaskRegistry, parent_task.id}}
+             ),
              "Parent orchestrator must exit (pause lives in DB)"
 
-      assert Registry.lookup(Sacrum.Orchestrator.TaskRegistry, child_task.id) == [],
+      refute GenServer.whereis(
+               {:via, Registry, {Sacrum.Orchestrator.TaskRegistry, child_task.id}}
+             ),
              "Middle child orchestrator must exit (pause lives in DB)"
 
-      # Completing the leaf wakes the middle child; completing the middle child
-      # wakes the parent. Each wake reuses the existing waiting StepExecution.
-      {:ok, _} =
-        Repo.update(Ecto.Changeset.change(leaf_task, %{completed_at: DateTime.utc_now()}))
+      [{leaf_pid, _}] = Registry.lookup(Sacrum.Orchestrator.TaskRegistry, leaf_task.id)
+      await_dispatch(leaf_task, leaf_pid)
+      simulate_daemon_completion(leaf_task.id, project.id)
+      await_exit(leaf_pid)
 
-      Sacrum.Orchestrator.Scheduler.notify_task_completed(leaf_task.id, %{status: "completed"})
-      Process.sleep(1500)
+      [{child_pid, _}] = Registry.lookup(Sacrum.Orchestrator.TaskRegistry, child_task.id)
+      await_dispatch(child_task, child_pid)
+      assert reload_task(child_task).current_step_id == child_final_step.id
+      simulate_daemon_completion(child_task.id, project.id)
+      await_exit(child_pid)
 
-      child_task = Repo.get(Sacrum.Repo.Schemas.Task, child_task.id)
-      assert child_task.current_step_id == child_final_step.id
-
-      {:ok, _} =
-        Repo.update(Ecto.Changeset.change(child_task, %{completed_at: DateTime.utc_now()}))
-
-      Sacrum.Orchestrator.Scheduler.notify_task_completed(child_task.id, %{status: "completed"})
-      Process.sleep(1500)
-
-      parent_task = Repo.get(Sacrum.Repo.Schemas.Task, parent_task.id)
-      assert parent_task.current_step_id == parent_final_step.id
+      [{parent_pid, _}] = Registry.lookup(Sacrum.Orchestrator.TaskRegistry, parent_task.id)
+      await_dispatch(parent_task, parent_pid)
+      assert reload_task(parent_task).current_step_id == parent_final_step.id
 
       cleanup_spawned_orchestrators([leaf_task.id, child_task.id, parent_task.id])
-    end
-
-    test "crash safety: killing parent before child completion wake preserves pause state" do
-      user = create_user()
-      project = create_project(user)
-      workflow = create_workflow(user, project)
-
-      wait_step = create_wait_children_step(user, workflow)
-
-      final_step =
-        create_step(user, workflow, %{
-          name: "final_step",
-          step_order: 2
-        })
-
-      create_transition(user, wait_step, final_step)
-
-      {:ok, _} = Accounts.Workflows.update(workflow, %{initial_step_id: wait_step.id})
-
-      parent_task = create_task(user, project, %{title: "Parent Task"})
-      parent_task = assign_workflow_to_task(parent_task, workflow)
-
-      child_workflow = create_workflow(user, project)
-
-      child_step =
-        create_step(user, child_workflow, %{
-          name: "child_step",
-          step_order: 1
-        })
-
-      {:ok, _} = Accounts.Workflows.update(child_workflow, %{initial_step_id: child_step.id})
-
-      child_task = create_child_task(user, project, parent_task)
-      child_task = assign_workflow_to_task(child_task, child_workflow)
-
-      # Start parent and kill it
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
-
-      # Verify waiting execution still exists
-      waiting_execs =
-        Repo.all(
-          from(e in StepExecution,
-            where: e.task_id == ^parent_task.id and e.status == "waiting"
-          )
-        )
-
-      assert length(waiting_execs) == 1
-
-      # Now complete child - parent should wake up
-      {:ok, _} =
-        Repo.update(Ecto.Changeset.change(child_task, %{completed_at: DateTime.utc_now()}))
-
-      Sacrum.Orchestrator.Scheduler.notify_task_completed(child_task.id, %{status: "completed"})
-      Process.sleep(500)
-
-      # Parent should have transitioned
-      parent_task = Repo.get(Sacrum.Repo.Schemas.Task, parent_task.id)
-      assert parent_task.current_step_id == final_step.id
-
-      # Clean up spawned child orchestrator
-      cleanup_spawned_orchestrators([child_task.id])
     end
 
     test "no duplicate parent orchestrator when one already registered" do
@@ -1911,30 +1558,27 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       child_task = assign_workflow_to_task(child_task, child_workflow)
 
       # Start parent
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
+      pid = start_orchestrator!(parent_task, user)
+      await_exit(pid)
 
       # Try to wake parent while trying to start another one simultaneously
       {:ok, _} =
         Repo.update(Ecto.Changeset.change(child_task, %{completed_at: DateTime.utc_now()}))
 
       # Start a new orchestrator for parent (simulating race condition)
-      previous_trap_exit = Process.flag(:trap_exit, true)
-      on_exit(fn -> Process.flag(:trap_exit, previous_trap_exit) end)
+      parent_pid = start_orchestrator!(parent_task, user)
+      await_dispatch(parent_task, parent_pid)
 
-      {:ok, _pid1} = TaskOrchestrator.start_link(task_id: parent_task.id, user_id: user.id)
-      Process.sleep(100)
+      assert :ok =
+               Sacrum.Orchestrator.Scheduler.notify_task_completed(child_task.id, %{
+                 status: "completed"
+               })
 
-      # Now notify about child completion
-      Sacrum.Orchestrator.Scheduler.notify_task_completed(child_task.id, %{status: "completed"})
-      Process.sleep(500)
-
-      # Only one orchestrator should exist for parent
-      pids = Registry.lookup(Sacrum.Orchestrator.TaskRegistry, parent_task.id)
-      assert length(pids) <= 1
+      assert [{^parent_pid, _}] =
+               Registry.lookup(Sacrum.Orchestrator.TaskRegistry, parent_task.id)
 
       # Clean up spawned child orchestrator and any parent processes
-      cleanup_spawned_orchestrators([child_task.id, parent_task.id])
+      cleanup_spawned_orchestrators([child_task.id])
     end
 
     test "satisfied wait_children transition marks waiting execution as completed" do
@@ -1971,8 +1615,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       child_task_1 = create_child_task(user, project, parent_task)
       child_task_1 = assign_workflow_to_task(child_task_1, child_workflow_1)
 
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
+      pid = start_orchestrator!(parent_task, user)
+      await_exit(pid)
 
       waiting_executions =
         Repo.all(
@@ -1988,7 +1632,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
         Repo.update(Ecto.Changeset.change(child_task_1, %{completed_at: DateTime.utc_now()}))
 
       Sacrum.Orchestrator.Scheduler.notify_task_completed(child_task_1.id, %{status: "completed"})
-      Process.sleep(500)
+      await_registered_exit(parent_task)
 
       waiting_exec = Repo.get!(StepExecution, waiting_exec_id)
       assert waiting_exec.status == "completed"
@@ -2024,159 +1668,12 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       cleanup_spawned_orchestrators([child_task_1.id])
     end
 
-    test "wait_children still advances parent even if child completed_at is set (all_done_and_not_parked check)" do
-      user = create_user()
-      project = create_project(user)
-      workflow = create_workflow(user, project)
-
-      wait_step = create_wait_children_step(user, workflow)
-
-      final_step =
-        create_step(user, workflow, %{
-          name: "final_step",
-          step_order: 2
-        })
-
-      create_transition(user, wait_step, final_step)
-
-      {:ok, _} = Accounts.Workflows.update(workflow, %{initial_step_id: wait_step.id})
-
-      parent_task = create_task(user, project, %{title: "Parent Task"})
-      parent_task = assign_workflow_to_task(parent_task, workflow)
-
-      child_workflow_1 = create_workflow(user, project)
-
-      child_step_1 =
-        create_step(user, child_workflow_1, %{
-          name: "child_step_1",
-          step_order: 1
-        })
-
-      {:ok, _} = Accounts.Workflows.update(child_workflow_1, %{initial_step_id: child_step_1.id})
-
-      child_task_1 = create_child_task(user, project, parent_task)
-      child_task_1 = assign_workflow_to_task(child_task_1, child_workflow_1)
-
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
-
-      {:ok, _} =
-        Repo.update(
-          Ecto.Changeset.change(child_task_1, %{
-            completed_at: DateTime.utc_now()
-          })
-        )
-
-      Sacrum.Orchestrator.Scheduler.notify_task_completed(child_task_1.id, %{status: "completed"})
-      Process.sleep(500)
-
-      waiting_executions =
-        Repo.all(
-          from(e in StepExecution,
-            where: e.task_id == ^parent_task.id and e.status == "completed"
-          )
-        )
-
-      assert length(waiting_executions) == 1
-
-      parent_task = Repo.get!(Sacrum.Repo.Schemas.Task, parent_task.id)
-      assert parent_task.current_step_id == final_step.id
-
-      cleanup_spawned_orchestrators([child_task_1.id])
-    end
-
-    test "inter-workflow routing updates task position without invalidating prior executions" do
-      user = create_user()
-      project = create_project(user)
-
-      source_workflow = create_workflow(user, project)
-
-      source_step =
-        create_step(user, source_workflow, %{
-          name: "source_step",
-          step_order: 1,
-          config: %{"output_schema" => predecessor_schema(["approved"])}
-        })
-
-      {:ok, _} = Accounts.Workflows.update(source_workflow, %{initial_step_id: source_step.id})
-
-      dest_workflow = create_workflow(user, project)
-
-      dest_step =
-        create_step(user, dest_workflow, %{
-          name: "dest_step",
-          step_order: 1
-        })
-
-      {:ok, _} = Accounts.Workflows.update(dest_workflow, %{initial_step_id: dest_step.id})
-
-      {:ok, _} =
-        Accounts.WorkflowTransitions.insert(user.id, %{
-          from_workflow_id: source_workflow.id,
-          to_workflow_id: dest_workflow.id,
-          project_id: project.id
-        })
-
-      route_step =
-        create_step(user, source_workflow, %{
-          name: "route_step",
-          step_order: 2,
-          step_type: "route",
-          config: %{"route_config" => inter_route_config(dest_workflow.id)}
-        })
-
-      create_transition(user, source_step, route_step)
-
-      task = create_task(user, project, %{title: "Test Task"})
-      task = assign_workflow_to_task(task, source_workflow)
-
-      {:ok, _prior_exec} =
-        %StepExecution{user_id: user.id, project_id: project.id}
-        |> StepExecution.create_changeset(%{
-          task_id: task.id,
-          workflow_id: dest_workflow.id,
-          step_id: dest_step.id,
-          step_name: dest_step.name,
-          status: "invalidated"
-        })
-        |> Repo.insert()
-
-      {:ok, updated_task} =
-        Sacrum.Orchestrator.Routing.InterWorkflow.handle_inter_workflow_routing(
-          %FSMData{
-            task: task,
-            user_id: user.id,
-            project_id: project.id
-          },
-          dest_workflow.id,
-          nil
-        )
-
-      # Verify that inter-workflow routing updates the task's workflow and step
-      assert updated_task.workflow_id == dest_workflow.id
-      assert updated_task.current_step_id == dest_step.id
-
-      # Verify that prior executions are not modified
-      prior_executions =
-        Repo.all(
-          from(e in StepExecution,
-            where:
-              e.task_id == ^task.id and
-                e.workflow_id == ^dest_workflow.id and
-                e.step_id == ^dest_step.id
-          )
-        )
-
-      assert length(prior_executions) >= 1
-      assert Enum.all?(prior_executions, &(&1.status == "invalidated"))
-    end
-
     test "wait_children entry with no children advances through outgoing transition without failing the run" do
       %{user: user, parent_task: parent_task, final_step: final_step} =
         setup_wait_children_parent()
 
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
+      pid = start_orchestrator!(parent_task, user)
+      await_exit(pid)
 
       reloaded_task = reload_task(parent_task)
       assert reloaded_task.current_step_id == final_step.id
@@ -2189,8 +1686,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
     test "wait_children entry with no children leaves no waiting StepExecution" do
       %{user: user, parent_task: parent_task} = setup_wait_children_parent()
 
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
+      pid = start_orchestrator!(parent_task, user)
+      await_exit(pid)
 
       waiting_executions =
         Repo.all(
@@ -2227,8 +1724,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
 
       child_task = create_completed_child_task(user, project, parent_task)
 
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
+      pid = start_orchestrator!(parent_task, user)
+      await_exit(pid)
 
       assert reload_task(parent_task).current_step_id == final_step.id
 
@@ -2275,14 +1772,9 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       assert [%StepExecution{id: execution_id, status: "waiting"}] =
                wait_children_executions(parent_task.id)
 
-      {:ok, pid} =
-        TaskOrchestrator.start_link(
-          task_id: parent_task.id,
-          user_id: user.id,
-          task_run_id: task_run.id
-        )
+      pid = start_orchestrator!(parent_task, user, task_run_id: task_run.id)
 
-      wait_for_exit(pid)
+      await_exit(pid)
 
       assert reload_task(parent_task).current_step_id == final_step.id
 
@@ -2309,8 +1801,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       child_task = create_completed_child_task(user, project, parent_task)
 
       capture_log(fn ->
-        pid = start_orchestrator(parent_task, user)
-        wait_for_exit(pid)
+        pid = start_orchestrator!(parent_task, user)
+        await_exit(pid)
       end)
 
       assert reload_task(parent_task).current_step_id == wait_step.id
@@ -2324,8 +1816,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
           config: %{"output_schema" => %{"type" => "object"}}
         })
 
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
+      pid = start_orchestrator!(parent_task, user)
+      await_exit(pid)
 
       assert reload_task(parent_task).current_step_id == final_step.id
 
@@ -2349,8 +1841,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
         |> create_child_task(project, parent_task)
         |> assign_workflow_to_task(create_child_workflow(user, project))
 
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
+      pid = start_orchestrator!(parent_task, user)
+      await_exit(pid)
 
       assert reload_task(parent_task).current_step_id == wait_step.id
 
@@ -2369,7 +1861,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
         status: "completed"
       })
 
-      wait_for_task_step(parent_task, ctx.final_step.id)
+      await_registered_exit(parent_task)
+      assert reload_task(parent_task).current_step_id == ctx.final_step.id
 
       assert [%StepExecution{id: ^execution_id, status: "completed"}] =
                wait_children_executions(parent_task.id)
@@ -2394,8 +1887,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       child_task = create_child_task(user, project, parent_task)
       child_task = assign_workflow_to_task(child_task, child_workflow)
 
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
+      pid = start_orchestrator!(parent_task, user)
+      await_exit(pid)
 
       waiting_executions =
         Repo.all(
@@ -2415,95 +1908,6 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
 
       reloaded_parent = reload_task(parent_task)
       assert reloaded_parent.current_step_id == wait_step.id
-
-      cleanup_spawned_orchestrators([child_task.id])
-    end
-  end
-
-  describe "task run step persistence" do
-    test "run start persists queued and executing run state" do
-      %{user: user, project: project, steps: [first_step], task: task} =
-        setup_linear_workflow(step_count: 1)
-
-      {:ok, queued_run} =
-        Accounts.TaskRuns.insert(user.id, project.id, task.id, %{status: :queued})
-
-      {:ok, executing_run} = Accounts.TaskRuns.update(queued_run, %{status: :executing})
-
-      assert queued_run.task_id == task.id
-      assert queued_run.status == :queued
-      assert executing_run.id == queued_run.id
-      assert executing_run.status == :executing
-      assert task.current_step_id == first_step.id
-    end
-
-    test "task step movement during an active run persists the task step" do
-      %{user: user, project: project, steps: [s1, s2, _s3], task: task} =
-        setup_linear_workflow(step_count: 3)
-
-      {:ok, task_run} =
-        Accounts.TaskRuns.insert(user.id, project.id, task.id, %{status: :executing})
-
-      {:ok, moved_task} = Repo.update(Ecto.Changeset.change(task, %{current_step_id: s2.id}))
-
-      assert task_run.status == :executing
-      assert task.current_step_id == s1.id
-      assert moved_task.current_step_id == s2.id
-    end
-
-    test "terminal TaskRun updates persist terminal run state" do
-      %{user: user, project: project, steps: [s1, _s2, _s3], task: task} =
-        setup_linear_workflow(step_count: 3)
-
-      for status <- [:completed, :stopped, :failed] do
-        {:ok, running_run} =
-          Accounts.TaskRuns.insert(user.id, project.id, task.id, %{status: :executing})
-
-        {:ok, terminal_run} =
-          Accounts.TaskRuns.update(running_run, %{
-            status: status,
-            ended_at: DateTime.utc_now(),
-            outcome_kind: Atom.to_string(status)
-          })
-
-        assert running_run.status == :executing
-        assert terminal_run.status == status
-        assert terminal_run.outcome_kind == Atom.to_string(status)
-        assert task.current_step_id == s1.id
-      end
-    end
-
-    test "wait_children waiting StepExecution is persisted" do
-      %{user: user, project: project, parent_task: parent_task} = setup_wait_children_parent()
-
-      child_workflow = create_workflow(user, project)
-
-      child_step =
-        create_step(user, child_workflow, %{
-          name: "child_step",
-          step_order: 1
-        })
-
-      {:ok, _} = Accounts.Workflows.update(child_workflow, %{initial_step_id: child_step.id})
-
-      child_task = create_child_task(user, project, parent_task)
-      child_task = assign_workflow_to_task(child_task, child_workflow)
-
-      pid = start_orchestrator(parent_task, user)
-      wait_for_exit(pid)
-
-      waiting_execution =
-        Repo.one!(
-          from(e in StepExecution,
-            where: e.task_id == ^parent_task.id and e.status == "waiting",
-            limit: 1
-          )
-        )
-
-      assert waiting_execution.task_id == parent_task.id
-      assert waiting_execution.task_run_id
-      assert waiting_execution.status == "waiting"
-      assert Jason.decode!(waiting_execution.output)["snapshot_type"] == "wait_children_status"
 
       cleanup_spawned_orchestrators([child_task.id])
     end

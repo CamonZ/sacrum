@@ -1,56 +1,31 @@
 defmodule Sacrum.Orchestrator.SupervisorTest do
-  use Sacrum.DataCase
+  use ExUnit.Case
 
-  alias Sacrum.Orchestrator.ExecutionPool
-  alias Sacrum.Orchestrator.Scheduler
-  alias Sacrum.Orchestrator.TaskFSMSupervisor
+  alias Sacrum.Orchestrator.{ExecutionPool, Scheduler, TaskFSMSupervisor}
 
-  describe "initialization" do
-    test "starts all three child processes" do
-      # Verify ExecutionPool is running
-      pool_pid = GenServer.whereis(ExecutionPool)
-      assert is_pid(pool_pid)
-      assert Process.alive?(pool_pid)
+  test "an ExecutionPool crash restarts the scheduler and FSM supervisor" do
+    children = [ExecutionPool, Scheduler, TaskFSMSupervisor]
 
-      # Verify Scheduler is running
-      scheduler_pid = GenServer.whereis(Scheduler)
-      assert is_pid(scheduler_pid)
-      assert Process.alive?(scheduler_pid)
+    monitors =
+      for child <- children do
+        pid = Process.whereis(child)
+        assert is_pid(pid)
+        {child, pid, Process.monitor(pid)}
+      end
 
-      # Verify TaskFSMSupervisor is running
-      fsm_sup_pid = GenServer.whereis(TaskFSMSupervisor)
-      assert is_pid(fsm_sup_pid)
-      assert Process.alive?(fsm_sup_pid)
+    Process.exit(Process.whereis(ExecutionPool), :kill)
+
+    for {_, pid, ref} <- monitors do
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2000
     end
-  end
 
-  describe "rest_for_one strategy" do
-    test "restarting ExecutionPool also restarts Scheduler and TaskFSMSupervisor" do
-      # Get initial PIDs
-      initial_pool_pid = GenServer.whereis(ExecutionPool)
-      initial_scheduler_pid = GenServer.whereis(Scheduler)
-      initial_fsm_sup_pid = GenServer.whereis(TaskFSMSupervisor)
+    # The supervisor answers after completing the rest_for_one restart.
+    restarted = Supervisor.which_children(Sacrum.Orchestrator.Supervisor)
 
-      # Kill the ExecutionPool
-      Process.exit(initial_pool_pid, :kill)
-
-      # Give the supervisor time to restart children
-      Process.sleep(100)
-
-      # New pool should have restarted (different PID or same but restarted)
-      # The scheduler and FSM supervisor should also be restarted
-      new_pool_pid = GenServer.whereis(ExecutionPool)
-      new_scheduler_pid = GenServer.whereis(Scheduler)
-      new_fsm_sup_pid = GenServer.whereis(TaskFSMSupervisor)
-
-      # All should be alive
-      assert Process.alive?(new_pool_pid)
-      assert Process.alive?(new_scheduler_pid)
-      assert Process.alive?(new_fsm_sup_pid)
-
-      # Scheduler and FSM supervisor should have restarted (possibly different PIDs)
-      assert new_scheduler_pid != initial_scheduler_pid or
-               new_fsm_sup_pid != initial_fsm_sup_pid
+    for {child, original, _} <- monitors do
+      assert {^child, replacement, _, _} = List.keyfind(restarted, child, 0)
+      assert is_pid(replacement) and replacement != original
+      assert Process.whereis(child) == replacement
     end
   end
 end

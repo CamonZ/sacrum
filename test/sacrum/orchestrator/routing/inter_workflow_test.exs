@@ -1,5 +1,15 @@
 defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
-  use Sacrum.DataCase
+  use Sacrum.DataCase, async: true
+
+  import Sacrum.OrchestratorFixtures,
+    only: [
+      create_user: 0,
+      create_project: 1,
+      create_workflow: 2,
+      create_step: 3,
+      create_workflow: 3,
+      create_task: 3
+    ]
 
   import Ecto.Query
   import Phoenix.ChannelTest
@@ -12,82 +22,6 @@ defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
   @endpoint SacrumWeb.Endpoint
 
   # ===== Setup helpers =====
-
-  @default_config %{
-    "agents" => ["test"],
-    "skills" => ["test_skill"],
-    "agent_config" => %{"model" => "test-model"},
-    "prompt" => "default prompt"
-  }
-
-  defp create_user do
-    unique_suffix = :erlang.unique_integer([:positive])
-
-    {:ok, user} =
-      Repo.Users.insert(%{
-        email: "inter_workflow_test_#{unique_suffix}@example.com",
-        username: "inter_workflow_test_#{unique_suffix}",
-        password: "password123"
-      })
-
-    user
-  end
-
-  defp create_project(user) do
-    unique_suffix = :erlang.unique_integer([:positive])
-
-    {:ok, project} =
-      Accounts.Projects.insert(user.id, %{name: "EW Test Project #{unique_suffix}"})
-
-    project
-  end
-
-  defp create_workflow(user, project, attrs \\ %{}) do
-    default_attrs = %{"name" => "Test Workflow"}
-
-    {:ok, workflow} =
-      Accounts.Workflows.insert(user.id, project.id, Map.merge(default_attrs, attrs))
-
-    workflow
-  end
-
-  defp create_step(user, workflow, attrs) do
-    default_attrs = %{
-      "name" => "Test Step",
-      "step_order" => 1,
-      "workflow_id" => workflow.id,
-      "project_id" => workflow.project_id
-    }
-
-    {:ok, step} =
-      Accounts.WorkflowSteps.insert(
-        user.id,
-        workflow_step_attrs(default_attrs |> Map.merge(attrs) |> put_default_config())
-      )
-
-    step
-  end
-
-  # llm_inference steps get the default agent settings under any config the
-  # caller supplies.
-  defp put_default_config(attrs) do
-    if to_string(attrs["step_type"] || "llm_inference") == "llm_inference",
-      do: Map.update(attrs, "config", @default_config, &Map.merge(@default_config, &1)),
-      else: attrs
-  end
-
-  defp create_task(user, project, workflow) do
-    {:ok, task} =
-      Accounts.Tasks.insert(user.id, project.id, %{
-        title: "Test Task",
-        description: "A test task description",
-        level: "ticket",
-        tags: ["test"]
-      })
-
-    {:ok, task} = Repo.TaskWorkflows.assign_workflow(task, workflow)
-    task
-  end
 
   defp create_workflow_transition(user, from_workflow, to_workflow, attrs \\ %{}) do
     default_attrs = %{
@@ -430,6 +364,16 @@ defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
       {:ok, task} =
         Repo.update(Ecto.Changeset.change(task, %{current_step_id: from_step.id}))
 
+      {:ok, prior} =
+        Accounts.StepExecutions.insert(user.id, %{
+          task_id: task.id,
+          workflow_id: to_workflow.id,
+          project_id: project.id,
+          step_id: to_step.id,
+          step_name: to_step.name,
+          status: "invalidated"
+        })
+
       data = %{
         task: task,
         project_id: project.id,
@@ -441,6 +385,7 @@ defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
       assert {:ok, updated_task} = result
       assert updated_task.workflow_id == to_workflow.id
       assert updated_task.current_step_id == to_step.id
+      assert Repo.reload!(prior) == prior
     end
 
     test "returns error when destination workflow validation fails" do

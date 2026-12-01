@@ -1,6 +1,19 @@
 defmodule Sacrum.Orchestrator.Routing.RouteAuditTest do
   use Sacrum.DataCase, async: true
 
+  import Sacrum.OrchestratorFixtures,
+    only: [
+      create_step_execution: 5,
+      create_task_run: 2,
+      create_task_run: 3,
+      create_task: 3,
+      route_config_fixture: 1,
+      create_step: 3,
+      create_user: 0,
+      create_project: 1,
+      create_workflow: 2
+    ]
+
   alias Sacrum.Accounts
   alias Sacrum.Orchestrator.Routing.RouteAudit
   alias Sacrum.Repo
@@ -34,7 +47,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteAuditTest do
           "name" => "route",
           "step_order" => 1,
           "step_type" => "route",
-          "config" => %{"route_config" => route_config()}
+          "config" => %{"route_config" => route_config_fixture(Ecto.UUID.generate())}
         })
 
       task = create_task(user, project, workflow)
@@ -94,7 +107,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteAuditTest do
           "name" => "route",
           "step_order" => 1,
           "step_type" => "route",
-          "config" => %{"route_config" => route_config()}
+          "config" => %{"route_config" => route_config_fixture(Ecto.UUID.generate())}
         })
 
       task = create_task(user, project, workflow)
@@ -131,105 +144,5 @@ defmodule Sacrum.Orchestrator.Routing.RouteAuditTest do
 
   defp deterministic_route_context do
     %{"route" => %{"mode" => "deterministic", "source_execution_id" => Ecto.UUID.generate()}}
-  end
-
-  defp create_step_execution(user, task, workflow, step, attrs) do
-    default_attrs = %{
-      "task_id" => task.id,
-      "project_id" => task.project_id,
-      "workflow_id" => workflow.id,
-      "step_name" => step.name,
-      "step_id" => step.id,
-      "status" => "completed"
-    }
-
-    {:ok, execution} = Accounts.StepExecutions.insert(user.id, Map.merge(default_attrs, attrs))
-    execution
-  end
-
-  defp create_task_run(user, task, attrs \\ %{}) do
-    {:ok, task_run} =
-      Accounts.TaskRuns.insert(
-        user.id,
-        task.project_id,
-        task.id,
-        Map.merge(%{status: :executing}, attrs)
-      )
-
-    task_run
-  end
-
-  defp create_task(user, project, workflow) do
-    {:ok, task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Route audit task"})
-    {:ok, task} = Repo.TaskWorkflows.assign_workflow(task, workflow)
-    task
-  end
-
-  defp create_step(user, workflow, attrs) do
-    step_type = Map.get(attrs, "step_type", "llm_inference")
-
-    step_attrs =
-      %{
-        "name" => Map.fetch!(attrs, "name"),
-        "step_order" => Map.get(attrs, "step_order", 1),
-        "step_type" => step_type,
-        "workflow_id" => workflow.id,
-        "project_id" => workflow.project_id
-      }
-      |> Map.merge(Map.take(attrs, ["config"]))
-      |> put_default_config(step_type)
-
-    {:ok, step} = Accounts.WorkflowSteps.insert(user.id, workflow_step_attrs(step_attrs))
-    step
-  end
-
-  # llm_inference steps get a default prompt under any config the caller supplies.
-  defp put_default_config(attrs, "llm_inference") do
-    default = %{"prompt" => "Run this step"}
-    Map.update(attrs, "config", default, &Map.merge(default, &1))
-  end
-
-  defp put_default_config(attrs, _step_type), do: attrs
-
-  defp route_config do
-    target_id = Ecto.UUID.generate()
-
-    %{
-      "version" => 1,
-      "match_policy" => "exactly_one",
-      "rules" => [
-        %{
-          "id" => "task-level",
-          "when" => %{"ref" => "task.level", "op" => "eq", "value" => "task"},
-          "transition" => %{"type" => "intra_workflow", "step_id" => target_id}
-        }
-      ],
-      "default" => %{"transition" => %{"type" => "intra_workflow", "step_id" => target_id}}
-    }
-  end
-
-  defp create_workflow(user, project) do
-    {:ok, workflow} =
-      Accounts.Workflows.insert(user.id, project.id, %{name: "Route audit workflow"})
-
-    workflow
-  end
-
-  defp create_project(user) do
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "Route audit project"})
-    project
-  end
-
-  defp create_user do
-    suffix = System.unique_integer([:positive])
-
-    {:ok, user} =
-      Repo.Users.insert(%{
-        email: "route-audit-#{suffix}@example.com",
-        username: "routeaudit#{suffix}",
-        password: "password123"
-      })
-
-    user
   end
 end

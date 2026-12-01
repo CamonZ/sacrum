@@ -1,6 +1,16 @@
 defmodule Sacrum.Orchestrator.Routing.RouteRecoveryTest do
   use Sacrum.DataCase, async: true
 
+  import Sacrum.OrchestratorFixtures,
+    only: [
+      create_step: 3,
+      create_user: 0,
+      create_project: 1,
+      create_workflow: 2,
+      create_task_run: 2,
+      route_config_fixture: 1
+    ]
+
   alias Sacrum.Accounts
   alias Sacrum.Orchestrator.Routing.RouteRecovery
   alias Sacrum.Repo
@@ -197,7 +207,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecoveryTest do
         name: "route",
         step_order: 2,
         step_type: :route,
-        config: %{"route_config" => route_config(destination.id)}
+        config: %{"route_config" => route_config_fixture(destination.id)}
       })
 
     create_step_transition(user, source, route)
@@ -248,23 +258,6 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecoveryTest do
       })
 
     transition
-  end
-
-  defp route_config(destination_id) do
-    %{
-      "version" => 1,
-      "match_policy" => "exactly_one",
-      "rules" => [
-        %{
-          "id" => "task-level",
-          "when" => %{"ref" => "task.level", "op" => "eq", "value" => "task"},
-          "transition" => %{"type" => "intra_workflow", "step_id" => destination_id}
-        }
-      ],
-      "default" => %{
-        "transition" => %{"type" => "intra_workflow", "step_id" => destination_id}
-      }
-    }
   end
 
   defp create_route_execution(user, task, route, task_run, destination_id, handoff, opts \\ %{}) do
@@ -332,68 +325,9 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecoveryTest do
     task_run
   end
 
-  defp create_task_run(user, task) do
-    {:ok, task_run} =
-      Accounts.TaskRuns.insert(user.id, task.project_id, task.id, %{status: :executing})
-
-    task_run
-  end
-
   defp create_task(user, project, workflow) do
     {:ok, task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Route recovery task"})
     {:ok, task} = Repo.TaskWorkflows.assign_workflow(task, workflow)
     task
-  end
-
-  defp create_step(user, workflow, attrs) do
-    step_type = Map.get(attrs, :step_type, :llm_inference)
-
-    step_attrs =
-      %{
-        name: attrs.name,
-        harness: "codex",
-        step_order: attrs.step_order,
-        step_type: step_type,
-        workflow_id: workflow.id,
-        project_id: workflow.project_id
-      }
-      |> Map.merge(Map.take(attrs, [:config]))
-      |> put_default_config(step_type)
-
-    {:ok, step} = Accounts.WorkflowSteps.insert(user.id, workflow_step_attrs(step_attrs))
-    step
-  end
-
-  # llm_inference steps get a default prompt under any config the caller supplies.
-  defp put_default_config(attrs, :llm_inference) do
-    default = %{"prompt" => "Run this step"}
-    Map.update(attrs, :config, default, &Map.merge(default, &1))
-  end
-
-  defp put_default_config(attrs, _step_type), do: attrs
-
-  defp create_workflow(user, project) do
-    {:ok, workflow} =
-      Accounts.Workflows.insert(user.id, project.id, %{name: "Route recovery workflow"})
-
-    workflow
-  end
-
-  defp create_project(user) do
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "Route recovery project"})
-    project
-  end
-
-  defp create_user do
-    suffix = System.unique_integer([:positive])
-
-    {:ok, user} =
-      Repo.Users.insert(%{
-        email: "route-recovery-#{suffix}@example.com",
-        username: "routerecovery#{suffix}",
-        password: "password123"
-      })
-
-    user
   end
 end

@@ -1,98 +1,21 @@
 defmodule Sacrum.Orchestrator.ExecutionHistoryTest do
-  use Sacrum.DataCase
+  use Sacrum.DataCase, async: true
 
-  alias Sacrum.Accounts
+  import Sacrum.OrchestratorFixtures,
+    only: [
+      create_user: 0,
+      create_project: 1,
+      create_workflow: 2,
+      create_step: 3,
+      create_task: 3,
+      create_task_run: 2,
+      create_task_run: 3,
+      create_step_execution: 5
+    ]
+
   alias Sacrum.Orchestrator.ExecutionHistory
-  alias Sacrum.Repo
 
   # ===== Setup helpers =====
-
-  defp create_user do
-    {:ok, user} =
-      Repo.Users.insert(%{
-        email: "execution_history_test@example.com",
-        username: "execution_history_test",
-        password: "password123"
-      })
-
-    user
-  end
-
-  defp create_project(user) do
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "EH Test Project"})
-    project
-  end
-
-  defp create_workflow(user, project) do
-    {:ok, workflow} =
-      Accounts.Workflows.insert(user.id, project.id, %{
-        name: "Test Workflow"
-      })
-
-    workflow
-  end
-
-  defp create_step(user, workflow, attrs) do
-    default_attrs = %{
-      "name" => "Test Step",
-      "step_order" => 1,
-      "workflow_id" => workflow.id,
-      "project_id" => workflow.project_id,
-      "config" => %{
-        "agents" => ["test"],
-        "skills" => ["test_skill"],
-        "agent_config" => %{"model" => "test-model"},
-        "prompt" => "default prompt",
-        "output_schema" => nil
-      }
-    }
-
-    {:ok, step} =
-      Accounts.WorkflowSteps.insert(user.id, workflow_step_attrs(Map.merge(default_attrs, attrs)))
-
-    step
-  end
-
-  defp create_task(user, project, workflow) do
-    {:ok, task} =
-      Accounts.Tasks.insert(user.id, project.id, %{
-        title: "Test Task",
-        description: "A test task description",
-        level: "ticket",
-        tags: ["test"]
-      })
-
-    {:ok, task} = Repo.TaskWorkflows.assign_workflow(task, workflow)
-    task
-  end
-
-  defp create_task_run(user, task, attrs \\ %{}) do
-    {:ok, task_run} =
-      Accounts.TaskRuns.insert(
-        user.id,
-        task.project_id,
-        task.id,
-        Map.merge(%{status: :executing}, attrs)
-      )
-
-    task_run
-  end
-
-  defp create_step_execution(user, task, workflow, step, attrs) do
-    default_attrs = %{
-      "task_id" => task.id,
-      "project_id" => task.project_id,
-      "workflow_id" => workflow.id,
-      "step_name" => step.name,
-      "step_id" => step.id,
-      "status" => "completed"
-    }
-
-    {:ok, execution} =
-      Accounts.StepExecutions.insert(user.id, Map.merge(default_attrs, attrs))
-
-    execution
-  end
 
   # ===== Tests =====
 

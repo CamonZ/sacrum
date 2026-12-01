@@ -1,5 +1,5 @@
 defmodule Sacrum.Orchestrator.TaskRuns.CompletionTest do
-  use Sacrum.DataCase, async: true
+  use ExUnit.Case, async: true
 
   alias Sacrum.Orchestrator.TaskRuns.Completion
   alias Sacrum.Repo.Schemas.TaskRun

@@ -1,9 +1,10 @@
 defmodule Sacrum.Orchestrator.TaskRuns.LookupTest do
   use Sacrum.DataCase, async: true
 
+  import Sacrum.OrchestratorFixtures, only: [create_user: 0]
+
   alias Sacrum.Accounts.{Projects, TaskRuns, Tasks}
   alias Sacrum.Orchestrator.TaskRuns.Lookup
-  alias Sacrum.Repo.Users
 
   test "fetch returns an existing task run by id" do
     user = create_user()
@@ -43,19 +44,6 @@ defmodule Sacrum.Orchestrator.TaskRuns.LookupTest do
 
     assert {:error, :task_run_not_found} =
              Lookup.fetch_for_task(other_user.id, project.id, task.id, task_run.id)
-  end
-
-  defp create_user do
-    suffix = System.unique_integer([:positive])
-
-    {:ok, user} =
-      Users.insert(%{
-        email: "task-runs-lookup-#{suffix}@example.com",
-        username: "taskrunslookup#{suffix}",
-        password: "password123"
-      })
-
-    user
   end
 
   defp create_task(user) do

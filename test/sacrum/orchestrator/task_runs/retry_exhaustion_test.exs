@@ -1,9 +1,10 @@
 defmodule Sacrum.Orchestrator.TaskRuns.RetryExhaustionTest do
   use Sacrum.DataCase, async: true
 
+  import Sacrum.OrchestratorFixtures, only: [create_user: 0]
+
   alias Sacrum.Accounts.{Projects, StepExecutions, TaskRuns, Tasks, Workflows}
   alias Sacrum.Orchestrator.TaskRuns.RetryExhaustion
-  alias Sacrum.Repo.Users
 
   test "changeset stores retry outcome metadata without copying execution output" do
     task_run = task_run_struct()
@@ -60,19 +61,6 @@ defmodule Sacrum.Orchestrator.TaskRuns.RetryExhaustionTest do
     assert exhausted.latest_step_execution_id == nil
     assert exhausted.outcome_context["failed_execution_id"] == other_run_attempt.id
     assert exhausted.outcome_context["execution_found"] == false
-  end
-
-  defp create_user do
-    suffix = System.unique_integer([:positive])
-
-    {:ok, user} =
-      Users.insert(%{
-        email: "task-runs-retry-#{suffix}@example.com",
-        username: "taskrunsretry#{suffix}",
-        password: "password123"
-      })
-
-    user
   end
 
   defp create_task_with_workflow(user) do
