@@ -1,11 +1,12 @@
 defmodule Sacrum.Orchestrator.TaskRuns.FailureTest do
   use Sacrum.DataCase, async: true
 
+  import Sacrum.OrchestratorFixtures, only: [create_user: 0]
+
   alias Sacrum.Accounts.{Projects, TaskRuns, Tasks}
   alias Sacrum.Orchestrator.TaskRuns.Failure
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.TaskRun
-  alias Sacrum.Repo.Users
 
   test "mark_if_active marks stoppable runs failed with normalized outcome context" do
     user = create_user()
@@ -35,19 +36,6 @@ defmodule Sacrum.Orchestrator.TaskRuns.FailureTest do
     assert reloaded.status == :stopping
     assert reloaded.outcome_kind == nil
     assert reloaded.outcome_context == %{}
-  end
-
-  defp create_user do
-    suffix = System.unique_integer([:positive])
-
-    {:ok, user} =
-      Users.insert(%{
-        email: "task-runs-failure-#{suffix}@example.com",
-        username: "taskrunsfailure#{suffix}",
-        password: "password123"
-      })
-
-    user
   end
 
   defp create_task(user) do

@@ -1,85 +1,20 @@
 defmodule Sacrum.Orchestrator.Routing.IntraWorkflowTest do
-  use Sacrum.DataCase
+  use Sacrum.DataCase, async: true
 
-  alias Sacrum.Accounts
+  import Sacrum.OrchestratorFixtures,
+    only: [
+      create_user: 0,
+      create_project: 1,
+      create_workflow: 2,
+      create_step: 3,
+      create_task: 3,
+      create_transition: 3
+    ]
+
   alias Sacrum.Orchestrator.Routing.IntraWorkflow
   alias Sacrum.Repo
 
   # ===== Setup helpers =====
-
-  defp create_user do
-    unique_suffix = :erlang.unique_integer([:positive])
-
-    {:ok, user} =
-      Repo.Users.insert(%{
-        email: "intra_workflow_test_#{unique_suffix}@example.com",
-        username: "intra_workflow_test_#{unique_suffix}",
-        password: "password123"
-      })
-
-    user
-  end
-
-  defp create_project(user) do
-    unique_suffix = :erlang.unique_integer([:positive])
-
-    {:ok, project} =
-      Accounts.Projects.insert(user.id, %{name: "IW Test Project #{unique_suffix}"})
-
-    project
-  end
-
-  defp create_workflow(user, project) do
-    {:ok, workflow} =
-      Accounts.Workflows.insert(user.id, project.id, %{
-        name: "Test Workflow"
-      })
-
-    workflow
-  end
-
-  defp create_step(user, workflow, attrs) do
-    default_attrs = %{
-      "name" => "Test Step",
-      "step_order" => 1,
-      "workflow_id" => workflow.id,
-      "project_id" => workflow.project_id,
-      "config" => %{
-        "agents" => ["test"],
-        "skills" => ["test_skill"],
-        "agent_config" => %{"model" => "test-model"},
-        "prompt" => "default prompt"
-      }
-    }
-
-    {:ok, step} =
-      Accounts.WorkflowSteps.insert(user.id, workflow_step_attrs(Map.merge(default_attrs, attrs)))
-
-    step
-  end
-
-  defp create_task(user, project, workflow) do
-    {:ok, task} =
-      Accounts.Tasks.insert(user.id, project.id, %{
-        title: "Test Task",
-        description: "A test task description",
-        level: "ticket",
-        tags: ["test"]
-      })
-
-    {:ok, task} = Repo.TaskWorkflows.assign_workflow(task, workflow)
-    task
-  end
-
-  defp create_transition(user, from_step, to_step) do
-    {:ok, _transition} =
-      Accounts.StepTransitions.insert(user.id, %{
-        "from_step_id" => from_step.id,
-        "to_step_id" => to_step.id,
-        "project_id" => from_step.project_id,
-        "label" => "next"
-      })
-  end
 
   # ===== Tests =====
 

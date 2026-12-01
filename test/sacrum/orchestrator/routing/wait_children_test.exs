@@ -7,8 +7,16 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
 
   use Sacrum.DataCase, async: false
 
+  import Sacrum.OrchestratorFixtures,
+    only: [
+      subscribe_to_dispatch: 1,
+      await_exit: 1,
+      create_user: 0,
+      create_project: 1,
+      create_workflow: 3
+    ]
+
   alias Sacrum.Accounts
-  alias Sacrum.Orchestrator
   alias Sacrum.Orchestrator.TaskCompletion
   alias Sacrum.Orchestrator.{FSMData, TaskRegistry}
   alias Sacrum.Orchestrator.Routing.WaitChildren
@@ -108,8 +116,6 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       data = build_parent_fsm_data(ctx, parent)
       assert {:stop_parent, _} = WaitChildren.handle_wait_children_entry(data)
 
-      Process.sleep(80)
-
       assert Registry.lookup(TaskRegistry, completed_child.id) == [],
              "completed_child must remain in handoff but must not be started"
 
@@ -143,8 +149,6 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
 
       data = build_parent_fsm_data(ctx, parent)
       assert {:stop_parent, _} = WaitChildren.handle_wait_children_entry(data)
-
-      Process.sleep(80)
 
       # child1 has no blockers, so it should be dispatched
       assert Registry.lookup(TaskRegistry, child1.id) != [],
@@ -210,6 +214,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       ctx = setup_workflows()
       parent = create_parent(ctx)
       %{plan: plan, turn: turn} = fork_from_plan(ctx, parent)
+      subscribe_to_dispatch(parent)
       first = create_child(ctx, parent, "First Child")
       second = create_child(ctx, parent, "Second Child")
       track_orchestrator_cleanup([parent.id, first.id, second.id])
@@ -226,7 +231,15 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
                  "task_run_id" => data.task_run_id
                }
 
-        execution = await_execution(child.id)
+        child_id = child.id
+
+        assert_receive %Phoenix.Socket.Broadcast{
+                         event: "run_step",
+                         payload: %{task_id: ^child_id, id: execution_id}
+                       },
+                       2000
+
+        execution = Repo.get!(StepExecution, execution_id)
         assert execution.resume_session_id == "native-plan"
         assert execution.forked_from_execution_id == turn.id
         assert execution.conversation_root_execution_id == execution.id
@@ -249,7 +262,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       parent = create_parent(ctx)
       fork_from_plan(ctx, parent)
 
-      human_workflow = create_workflow(ctx.user, ctx.project, "Human Child Workflow")
+      human_workflow = create_workflow(ctx.user, ctx.project, %{name: "Human Child Workflow"})
 
       {:ok, human_step} =
         Accounts.WorkflowSteps.insert(
@@ -272,7 +285,12 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       assert {:stop_parent, _} =
                WaitChildren.handle_wait_children_entry(build_parent_fsm_data(ctx, parent))
 
-      run = await_run_status(child.id, :failed)
+      for {pid, _} <- Registry.lookup(TaskRegistry, child.id) do
+        await_exit(pid)
+      end
+
+      run = Repo.get_by!(TaskRun, task_id: child.id)
+      assert run.status == :failed
       assert run.outcome_kind == "dispatch_failed"
       assert run.outcome_context["reason"] == human_step.id
       assert Repo.all(from(e in StepExecution, where: e.task_id == ^child.id)) == []
@@ -326,40 +344,12 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
     %{plan: plan, turn: turn}
   end
 
-  defp await_execution(task_id, attempts \\ 50) do
-    case Repo.one(from(e in StepExecution, where: e.task_id == ^task_id, limit: 1)) do
-      %StepExecution{} = execution ->
-        execution
-
-      nil when attempts > 0 ->
-        Process.sleep(20)
-        await_execution(task_id, attempts - 1)
-
-      nil ->
-        flunk("no execution dispatched for task #{task_id}")
-    end
-  end
-
-  defp await_run_status(task_id, status, attempts \\ 50) do
-    case Repo.one(from(r in TaskRun, where: r.task_id == ^task_id, limit: 1)) do
-      %TaskRun{status: ^status} = run ->
-        run
-
-      _run when attempts > 0 ->
-        Process.sleep(20)
-        await_run_status(task_id, status, attempts - 1)
-
-      run ->
-        flunk("task run for #{task_id} did not reach #{status}: #{inspect(run)}")
-    end
-  end
-
   defp setup_workflows do
     user = create_user()
     project = create_project(user)
 
     # Parent workflow: starts with a wait_children step
-    parent_workflow = create_workflow(user, project, "Parent Workflow")
+    parent_workflow = create_workflow(user, project, %{name: "Parent Workflow"})
     parent_step = create_wait_children_step(user, parent_workflow)
 
     {:ok, parent_workflow} =
@@ -367,7 +357,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
 
     # Child workflow: a long-running execute step so child orchestrators
     # remain registered and observable after dispatch.
-    child_workflow = create_workflow(user, project, "Child Workflow")
+    child_workflow = create_workflow(user, project, %{name: "Child Workflow"})
     child_step = create_execute_step(user, child_workflow)
 
     {:ok, child_workflow} =
@@ -426,33 +416,6 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       pending_handoff: nil,
       current_execution_id: nil
     }
-  end
-
-  defp create_user do
-    suffix = System.unique_integer([:positive])
-
-    {:ok, user} =
-      Repo.Users.insert(%{
-        email: "wait-children-#{suffix}@example.com",
-        username: "waitchildren#{suffix}",
-        password: "password123"
-      })
-
-    user
-  end
-
-  defp create_project(user) do
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "WC Project"})
-    project
-  end
-
-  defp create_workflow(user, project, name) do
-    {:ok, workflow} =
-      Accounts.Workflows.insert(user.id, project.id, %{
-        name: name
-      })
-
-    workflow
   end
 
   defp create_wait_children_step(user, workflow) do
@@ -547,13 +510,15 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
 
   defp track_orchestrator_cleanup(task_ids) do
     on_exit(fn ->
-      Enum.each(task_ids, fn id ->
+      for id <- task_ids, {pid, _} <- Registry.lookup(TaskRegistry, id) do
+        # A synchronous stop lets the FSM finish its current database operation.
         try do
-          Orchestrator.stop(id)
+          :gen_statem.stop(pid)
         catch
-          :exit, _ -> :ok
+          :exit, {:noproc, _} -> :ok
+          :exit, {:normal, _} -> :ok
         end
-      end)
+      end
     end)
   end
 end

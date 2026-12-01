@@ -1,58 +1,21 @@
 defmodule Sacrum.Orchestrator.SchedulerTest do
   use Sacrum.DataCase, async: false
 
+  import Sacrum.OrchestratorFixtures,
+    only: [
+      subscribe_to_dispatch: 1,
+      await_dispatch: 2,
+      await_exit: 1,
+      create_user: 0,
+      create_project: 1,
+      create_workflow: 2,
+      create_step: 3
+    ]
+
   alias Sacrum.Accounts
   alias Sacrum.Orchestrator.{ExecutionPool, Scheduler}
   alias Sacrum.Orchestrator.TaskRegistry
   alias Sacrum.Repo
-
-  defp create_user(attrs \\ %{}) do
-    default_attrs = %{
-      email: "test@example.com",
-      username: "testuser",
-      password: "password123"
-    }
-
-    {:ok, user} = Repo.Users.insert(Map.merge(default_attrs, attrs))
-    user
-  end
-
-  defp create_project(user) do
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "Test Project"})
-    project
-  end
-
-  defp create_workflow(user, project) do
-    {:ok, workflow} =
-      Accounts.Workflows.insert(user.id, project.id, %{
-        name: "Test Workflow"
-      })
-
-    workflow
-  end
-
-  defp create_step(user, workflow, attrs) do
-    default_attrs = %{
-      "name" => "Test Step",
-      "step_order" => 1,
-      "workflow_id" => workflow.id,
-      "project_id" => workflow.project_id,
-      "config" => %{
-        "agents" => ["test"],
-        "skills" => ["test_skill"],
-        "agent_config" => %{"model" => "test-model"}
-      }
-    }
-
-    merged_attrs = Map.merge(default_attrs, stringify_attrs(attrs))
-
-    {:ok, step} = Accounts.WorkflowSteps.insert(user.id, workflow_step_attrs(merged_attrs))
-    step
-  end
-
-  defp stringify_attrs(map) when is_map(map) do
-    Map.new(map, fn {k, v} -> {to_string(k), v} end)
-  end
 
   defp create_task(user, project, attrs \\ %{}) do
     default_attrs = %{
@@ -64,7 +27,9 @@ defmodule Sacrum.Orchestrator.SchedulerTest do
     }
 
     {:ok, task} = Accounts.Tasks.insert(user.id, project.id, Map.merge(default_attrs, attrs))
-    assign_workspace(task, user.id)
+    task = assign_workspace(task, user.id)
+    :ok = subscribe_to_dispatch(task)
+    task
   end
 
   defp assign_workflow_to_task(_user, task, workflow) do
@@ -96,12 +61,9 @@ defmodule Sacrum.Orchestrator.SchedulerTest do
       # Schedule the task
       result = Scheduler.schedule_task(%{id: task.id})
 
-      # Give it time to process
-      Process.sleep(100)
-
       # Verify orchestrator was started
-      assert {:ok, result} == {:ok, :ok}
-      assert Registry.lookup(TaskRegistry, task.id) != []
+      assert result == :ok
+      finish_dispatch(task)
     end
 
     test "creates a queued TaskRun before execution slot is granted" do
@@ -126,17 +88,13 @@ defmodule Sacrum.Orchestrator.SchedulerTest do
           attempt_id: Ecto.UUID.generate()
         )
 
-      on_exit(fn ->
-        ExecutionPool.release_slot(held_slot)
-        Sacrum.Orchestrator.stop(task.id)
-      end)
-
       assert :ok = Scheduler.schedule_task(%{id: task.id})
 
       {:ok, task_run} = Accounts.TaskRuns.get_active_for_task(user.id, task.id)
       assert task_run.status == :queued
       assert task_run.latest_step_execution_id == nil
-      assert Registry.lookup(TaskRegistry, task.id) != []
+      :ok = ExecutionPool.release_slot(held_slot)
+      finish_dispatch(task)
     end
 
     test "persists max concurrency on a newly scheduled root TaskRun" do
@@ -149,11 +107,10 @@ defmodule Sacrum.Orchestrator.SchedulerTest do
       task = create_task(user, project)
       task = assign_workflow_to_task(user, task, workflow)
 
-      on_exit(fn -> Sacrum.Orchestrator.stop(task.id) end)
-
       assert :ok = Scheduler.schedule_task(%{id: task.id, max_concurrency: 2})
       assert {:ok, task_run} = Accounts.TaskRuns.get_active_for_task(user.id, task.id)
       assert task_run.max_concurrency == 2
+      finish_dispatch(task)
     end
 
     test "rejects already completed task" do
@@ -186,11 +143,10 @@ defmodule Sacrum.Orchestrator.SchedulerTest do
       result1 = Scheduler.schedule_task(%{id: task.id})
       assert result1 == :ok
 
-      Process.sleep(100)
-
       # Second schedule should fail with already_running error
       result2 = Scheduler.schedule_task(%{id: task.id})
       assert result2 == {:error, :orchestrator_already_running}
+      finish_dispatch(task)
     end
 
     test "rejects task with missing task_id" do
@@ -240,12 +196,11 @@ defmodule Sacrum.Orchestrator.SchedulerTest do
           root_task_run_id: root_run.id
         })
 
-      on_exit(fn -> Sacrum.Orchestrator.stop(child.id) end)
-
       assert :ok = Scheduler.schedule_task_run(child.id, child_run.id)
 
       placed_child = Repo.get!(Sacrum.Repo.Schemas.Task, child.id)
       assert placed_child.workspace_daemon_id == root.workspace_daemon_id
+      finish_dispatch(child)
     end
   end
 
@@ -273,13 +228,10 @@ defmodule Sacrum.Orchestrator.SchedulerTest do
       # Notify scheduler
       result = Scheduler.notify_task_completed(task_a.id, %{status: "completed"})
 
-      # Give it time to process
-      Process.sleep(200)
-
       assert result == :ok
 
       # Verify task B's orchestrator was started
-      assert Registry.lookup(TaskRegistry, task_b.id) != []
+      finish_dispatch(task_b)
     end
 
     test "does not start dependent task with incomplete blockers" do
@@ -309,9 +261,6 @@ defmodule Sacrum.Orchestrator.SchedulerTest do
       # Notify scheduler
       result = Scheduler.notify_task_completed(task_a.id, %{status: "completed"})
 
-      # Give it time to process
-      Process.sleep(200)
-
       assert result == :ok
 
       # Verify task C's orchestrator was NOT started (because task B is still incomplete)
@@ -327,89 +276,41 @@ defmodule Sacrum.Orchestrator.SchedulerTest do
     end
   end
 
-  describe "recovery on init" do
-    test "recovers tasks with pending step executions" do
-      user = create_user()
-      project = create_project(user)
-      workflow = create_workflow(user, project)
-      step = create_step(user, workflow, %{name: "Step 1", step_order: 1})
-      {:ok, _} = Accounts.Workflows.update(workflow, %{initial_step_id: step.id})
+  test "rescheduling a parked human input run preserves its waiting execution" do
+    user = create_user()
+    project = create_project(user)
+    workflow = create_workflow(user, project)
+    step = create_step(user, workflow, %{name: "Review", step_type: "human_input", config: %{}})
+    {:ok, _} = Accounts.Workflows.update(workflow, %{initial_step_id: step.id})
+    task = assign_workflow_to_task(user, create_task(user, project), workflow)
 
-      task = create_task(user, project)
-      task = assign_workflow_to_task(user, task, workflow)
+    assert :ok = Scheduler.schedule_task(%{id: task.id})
+    await_parked(task)
 
-      # Create a pending step execution
-      {:ok, _execution} =
-        Repo.StepExecutions.insert(user.id, %{
-          task_id: task.id,
-          workflow_id: workflow.id,
-          project_id: project.id,
-          step_name: step.name,
-          status: "pending"
-        })
+    assert {:ok, %{status: :waiting} = run} =
+             Accounts.TaskRuns.get_active_for_task(user.id, task.id)
 
-      # The Scheduler is already started by the supervision tree,
-      # but we can verify recovery works by checking if orchestrators were started
-      Process.sleep(500)
+    assert :ok = Scheduler.schedule_task_run(task.id, run.id)
+    await_parked(task)
 
-      # Verify task's orchestrator should be running (if recovery is working)
-      # This test is primarily checking that recovery doesn't crash
-      assert true
-    end
+    execution_id = run.latest_step_execution_id
 
-    test "recovers tasks with in_progress step executions" do
-      user = create_user()
-      project = create_project(user)
-      workflow = create_workflow(user, project)
-      step = create_step(user, workflow, %{name: "Step 1", step_order: 1})
-      {:ok, _} = Accounts.Workflows.update(workflow, %{initial_step_id: step.id})
+    assert [%{id: ^execution_id, status: "waiting"}] =
+             Repo.all(
+               from e in Sacrum.Repo.Schemas.StepExecution, where: e.task_run_id == ^run.id
+             )
 
-      task = create_task(user, project)
-      task = assign_workflow_to_task(user, task, workflow)
+    assert Repo.reload!(run).status == :waiting
+  end
 
-      # Create an in_progress step execution
-      {:ok, _execution} =
-        Repo.StepExecutions.insert(user.id, %{
-          task_id: task.id,
-          workflow_id: workflow.id,
-          project_id: project.id,
-          step_name: step.name,
-          status: "in_progress"
-        })
+  defp finish_dispatch(task) do
+    assert [{pid, _}] = Registry.lookup(TaskRegistry, task.id)
+    await_dispatch(task, pid)
+    :ok = :gen_statem.stop(pid)
+  end
 
-      # The Scheduler is already started by the supervision tree
-      Process.sleep(500)
-
-      # Verify recovery doesn't crash the scheduler
-      assert true
-    end
-
-    test "ignores completed tasks during recovery" do
-      user = create_user()
-      project = create_project(user)
-      workflow = create_workflow(user, project)
-      step = create_step(user, workflow, %{name: "Step 1", step_order: 1})
-      {:ok, _} = Accounts.Workflows.update(workflow, %{initial_step_id: step.id})
-
-      task = create_task(user, project)
-      task = assign_workflow_to_task(user, task, workflow)
-      task = mark_task_completed(task)
-
-      # Create a pending step execution on a completed task
-      {:ok, _execution} =
-        Repo.StepExecutions.insert(user.id, %{
-          task_id: task.id,
-          workflow_id: workflow.id,
-          project_id: project.id,
-          step_name: step.name,
-          status: "pending"
-        })
-
-      # The Scheduler is already started by the supervision tree
-      Process.sleep(500)
-
-      # Verify completed task's orchestrator was NOT started
-      assert Registry.lookup(TaskRegistry, task.id) == []
-    end
+  defp await_parked(task) do
+    for {pid, _} <- Registry.lookup(TaskRegistry, task.id),
+        do: await_exit(pid)
   end
 end

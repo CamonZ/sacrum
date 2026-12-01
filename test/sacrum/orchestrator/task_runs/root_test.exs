@@ -1,12 +1,14 @@
 defmodule Sacrum.Orchestrator.TaskRuns.RootTest do
   use Sacrum.DataCase, async: true
 
+  import Sacrum.OrchestratorFixtures, only: [create_user: 0]
+
   import Ecto.Query
 
   alias Sacrum.Accounts.{Projects, TaskRuns, Tasks, WorkflowSteps, Workflows}
   alias Sacrum.Orchestrator.TaskRuns.Root
   alias Sacrum.Repo
-  alias Sacrum.Repo.{Daemons, StepTransitions, TaskWorkflows, Users}
+  alias Sacrum.Repo.{Daemons, StepTransitions, TaskWorkflows}
   alias Sacrum.Repo.Schemas.{Task, WorkflowStep}
 
   test "get_or_create assigns a connected enrolled daemon to an unassigned task" do
@@ -111,19 +113,6 @@ defmodule Sacrum.Orchestrator.TaskRuns.RootTest do
     # not before the TaskRun row exists.
     assert {:ok, task_run} = Root.get_or_create(task)
     assert task_run.status == :queued
-  end
-
-  defp create_user do
-    suffix = System.unique_integer([:positive])
-
-    {:ok, user} =
-      Users.insert(%{
-        email: "task-runs-root-#{suffix}@example.com",
-        username: "taskrunsroot#{suffix}",
-        password: "password123"
-      })
-
-    user
   end
 
   defp create_task(user) do

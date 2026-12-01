@@ -10,17 +10,17 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
 
   import Ecto.Query
 
+  import Sacrum.OrchestratorFixtures, only: [start_orchestrator!: 2, subscribe_to_dispatch: 1]
+
   alias Sacrum.Accounts
 
   alias Sacrum.Orchestrator.{
     ExecutionDispatcher,
-    StructuredInference,
-    TaskFSMSupervisor,
-    TaskOrchestrator
+    StructuredInference
   }
 
   alias Sacrum.Repo
-  alias Sacrum.Repo.Schemas.{StepExecution, Task, TaskRun}
+  alias Sacrum.Repo.Schemas.{StepExecution, TaskRun}
   alias Sacrum.Repo.Schemas.WorkflowStep.Config
 
   @questions %{
@@ -63,15 +63,9 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
   }
 
   defp setup_workflow(structured_config \\ @structured_config) do
-    {:ok, user} =
-      Repo.Users.insert(%{
-        email: "structured_inference@example.com",
-        username: "structured_inference",
-        password: "password123"
-      })
-
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "Structured Project"})
-    {:ok, workflow} = Accounts.Workflows.insert(user.id, project.id, %{name: "Structured"})
+    user = Sacrum.OrchestratorFixtures.create_user()
+    project = Sacrum.OrchestratorFixtures.create_project(user)
+    workflow = Sacrum.OrchestratorFixtures.create_workflow(user, project, %{name: "Structured"})
 
     judge =
       create_step(user, workflow, %{
@@ -121,7 +115,7 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
 
     task = Sacrum.TestWorkspace.assign_workspace(task, user.id)
     {:ok, task} = Sacrum.Repo.TaskWorkflows.assign_workflow(task, workflow)
-    :ok = Phoenix.PubSub.subscribe(Sacrum.PubSub, "daemon:#{Task.workspace_daemon(task)}")
+    :ok = subscribe_to_dispatch(task)
 
     %{user: user, project: project, task: task, judge: judge, consume: consume}
   end
@@ -138,29 +132,16 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
     step
   end
 
-  defp start_orchestrator(task, user) do
-    {:ok, pid} =
-      TaskFSMSupervisor.start_child({TaskOrchestrator, [task_id: task.id, user_id: user.id]})
+  defp await_dispatch(task_id, pid) do
+    assert_receive %Phoenix.Socket.Broadcast{
+                     event: "run_step",
+                     payload: %{task_id: ^task_id} = payload
+                   },
+                   2000
 
-    on_exit(fn ->
-      if Process.alive?(pid), do: TaskFSMSupervisor.terminate_child(pid)
-    end)
-
-    pid
-  end
-
-  defp wait_until(fun, description, deadline \\ System.monotonic_time(:millisecond) + 2000) do
-    cond do
-      fun.() ->
-        :ok
-
-      System.monotonic_time(:millisecond) > deadline ->
-        flunk("Timed out waiting for #{description}")
-
-      true ->
-        Process.sleep(10)
-        wait_until(fun, description, deadline)
-    end
+    {:executing, data} = :sys.get_state(pid)
+    assert data.current_execution_id == payload.id
+    payload
   end
 
   defp execution_for(task, step) do
@@ -173,6 +154,14 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
     )
   end
 
+  # These contracts exercise persisted provider answers without advancing the workflow.
+  defp dispatch_judge(user, task, judge) do
+    run = Sacrum.OrchestratorFixtures.create_task_run(user, task)
+    step = Repo.preload(judge, :workflow)
+    {:ok, execution} = ExecutionDispatcher.create_and_dispatch(task, step, run)
+    execution
+  end
+
   defp complete_execution(execution, result) do
     Accounts.StepExecutions.update(execution, %{status: "completed", output: result})
   end
@@ -181,8 +170,8 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
     test "dispatches the questions and hands the stored answers to the next step" do
       %{user: user, task: task, judge: judge, consume: consume} = setup_workflow()
 
-      start_orchestrator(task, user)
-      wait_until(fn -> execution_for(task, judge) end, "structured dispatch")
+      pid = start_orchestrator!(task, user)
+      payload = await_dispatch(task.id, pid)
 
       execution = execution_for(task, judge)
       execution_id = execution.id
@@ -203,7 +192,6 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
       assert execution.model == "jev-latest"
       assert execution.model_provider == "typesafe"
 
-      assert_receive %Phoenix.Socket.Broadcast{event: "run_step", payload: payload}, 1500
       assert payload.id == execution_id
       assert payload.state == resolved_state
       assert payload.questions == @questions
@@ -219,7 +207,7 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
       assert completed.context == execution.context
       assert completed.config == execution.config
 
-      wait_until(fn -> execution_for(task, consume) end, "next step dispatch")
+      await_dispatch(task.id, pid)
       consume_execution = execution_for(task, consume)
 
       assert %Config.LlmInference{prompt: "approved=yes p=0.9 blocked=0.2 risk=0.25"} =
@@ -229,9 +217,7 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
     test "stores answers with additive provider fields verbatim" do
       %{user: user, task: task, judge: judge} = setup_workflow()
 
-      start_orchestrator(task, user)
-      wait_until(fn -> execution_for(task, judge) end, "structured dispatch")
-      execution = execution_for(task, judge)
+      execution = dispatch_judge(user, task, judge)
 
       # Laya adds action.act_probability to every answer and confidence to noul.
       laya_answers =
@@ -251,8 +237,9 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
     test "fails the execution when the answers do not satisfy the questions" do
       %{user: user, task: task, judge: judge, consume: consume} = setup_workflow()
 
-      start_orchestrator(task, user)
-      wait_until(fn -> execution_for(task, judge) end, "structured dispatch")
+      pid = start_orchestrator!(task, user)
+      monitor = Process.monitor(pid)
+      await_dispatch(task.id, pid)
       execution = execution_for(task, judge)
 
       assert {:ok, failed} =
@@ -268,13 +255,15 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
 
       # The orchestrator either retries the step or fails the run; the next
       # step never starts.
-      wait_until(
-        fn ->
-          Repo.aggregate(from(e in StepExecution, where: e.step_id == ^judge.id), :count) > 1 or
-            Repo.exists?(from(r in TaskRun, where: r.task_id == ^task.id and r.status == :failed))
-        end,
-        "retry or run failure"
-      )
+      receive do
+        %Phoenix.Socket.Broadcast{event: "run_step", payload: %{id: retry_id}} ->
+          assert Repo.get!(StepExecution, retry_id).step_id == judge.id
+
+        {:DOWN, ^monitor, :process, _, _} ->
+          assert Repo.get!(TaskRun, execution.task_run_id).status == :failed
+      after
+        2000 -> flunk("expected a retry dispatch or a failed run")
+      end
 
       assert execution_for(task, consume) == nil
 
@@ -286,9 +275,7 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
     test "rejects answers that do not match the questions" do
       %{user: user, task: task, judge: judge} = setup_workflow()
 
-      start_orchestrator(task, user)
-      wait_until(fn -> execution_for(task, judge) end, "structured dispatch")
-      execution = execution_for(task, judge)
+      execution = dispatch_judge(user, task, judge)
 
       invalid = [
         Map.delete(@answers, "approved"),
@@ -320,9 +307,7 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
     test "harness updates cannot change the execution config" do
       %{user: user, task: task, judge: judge} = setup_workflow()
 
-      start_orchestrator(task, user)
-      wait_until(fn -> execution_for(task, judge) end, "structured dispatch")
-      execution = execution_for(task, judge)
+      execution = dispatch_judge(user, task, judge)
 
       assert {:ok, updated} =
                Accounts.StepExecutions.update(execution, %{
@@ -341,9 +326,7 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
     test "a duplicate completion acknowledges the committed result and rejects a conflicting report" do
       %{user: user, task: task, judge: judge} = setup_workflow()
 
-      start_orchestrator(task, user)
-      wait_until(fn -> execution_for(task, judge) end, "structured dispatch")
-      execution = execution_for(task, judge)
+      execution = dispatch_judge(user, task, judge)
       result = Jason.encode!(@answers)
 
       assert {:ok, completed} = complete_execution(execution, result)

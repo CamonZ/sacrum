@@ -1,86 +1,21 @@
 defmodule Sacrum.Orchestrator.WorkflowGraphTest do
-  use Sacrum.DataCase
+  use Sacrum.DataCase, async: true
+
+  import Sacrum.OrchestratorFixtures,
+    only: [
+      create_transition: 3,
+      create_user: 0,
+      create_project: 1,
+      create_workflow: 2,
+      create_step: 3,
+      create_task: 3
+    ]
 
   alias Sacrum.Accounts
   alias Sacrum.Orchestrator.WorkflowGraph
   alias Sacrum.Repo
 
   # ===== Setup helpers =====
-
-  @default_config %{
-    "agents" => ["test"],
-    "skills" => ["test_skill"],
-    "agent_config" => %{"model" => "test-model"},
-    "prompt" => "default prompt"
-  }
-
-  defp create_user do
-    unique_suffix = :erlang.unique_integer([:positive])
-
-    {:ok, user} =
-      Repo.Users.insert(%{
-        email: "workflow_graph_test_#{unique_suffix}@example.com",
-        username: "workflow_graph_test_#{unique_suffix}",
-        password: "password123"
-      })
-
-    user
-  end
-
-  defp create_project(user) do
-    unique_suffix = :erlang.unique_integer([:positive])
-
-    {:ok, project} =
-      Accounts.Projects.insert(user.id, %{name: "WG Test Project #{unique_suffix}"})
-
-    project
-  end
-
-  defp create_workflow(user, project) do
-    {:ok, workflow} =
-      Accounts.Workflows.insert(user.id, project.id, %{
-        name: "Test Workflow"
-      })
-
-    workflow
-  end
-
-  defp create_step(user, workflow, attrs) do
-    default_attrs = %{
-      "name" => "Test Step",
-      "step_order" => 1,
-      "workflow_id" => workflow.id,
-      "project_id" => workflow.project_id
-    }
-
-    {:ok, step} =
-      Accounts.WorkflowSteps.insert(
-        user.id,
-        workflow_step_attrs(default_attrs |> Map.merge(attrs) |> put_default_config())
-      )
-
-    step
-  end
-
-  # llm_inference steps get the default agent settings under any config the
-  # caller supplies.
-  defp put_default_config(attrs) do
-    if to_string(attrs["step_type"] || "llm_inference") == "llm_inference",
-      do: Map.update(attrs, "config", @default_config, &Map.merge(@default_config, &1)),
-      else: attrs
-  end
-
-  defp create_transition(user, from_step, to_step) do
-    {:ok, transition} =
-      Accounts.StepTransitions.insert(user.id, %{
-        "from_step_id" => from_step.id,
-        "to_step_id" => to_step.id,
-        "project_id" => from_step.project_id,
-        "label" => "next"
-      })
-
-    transition
-  end
 
   defp create_workflow_transition(user, from_workflow, to_workflow) do
     {:ok, transition} =
@@ -91,19 +26,6 @@ defmodule Sacrum.Orchestrator.WorkflowGraphTest do
       })
 
     transition
-  end
-
-  defp create_task(user, project, workflow) do
-    {:ok, task} =
-      Accounts.Tasks.insert(user.id, project.id, %{
-        title: "Test Task",
-        description: "A test task description",
-        level: "ticket",
-        tags: ["test"]
-      })
-
-    {:ok, task} = Repo.TaskWorkflows.assign_workflow(task, workflow)
-    task
   end
 
   # ===== Tests =====

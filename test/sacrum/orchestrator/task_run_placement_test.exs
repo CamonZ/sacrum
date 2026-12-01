@@ -1,19 +1,13 @@
 defmodule Sacrum.Orchestrator.TaskRunPlacementTest do
-  use Sacrum.DataCase, async: false
+  use Sacrum.DataCase, async: true
 
   alias Sacrum.Accounts
   alias Sacrum.Orchestrator.TaskRunPlacement
   alias Sacrum.Repo.Schemas.{StepExecution, Task}
 
   setup do
-    {:ok, user} =
-      Sacrum.Repo.Users.insert(%{
-        email: "placement-#{System.unique_integer([:positive])}@example.com",
-        username: "placement#{System.unique_integer([:positive])}",
-        password: "password123"
-      })
-
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "Placement Project"})
+    user = Sacrum.OrchestratorFixtures.create_user()
+    project = Sacrum.OrchestratorFixtures.create_project(user)
     {:ok, root_daemon, root_bootstrap} = Sacrum.Repo.Daemons.create(user.id)
     {:ok, other_daemon, other_bootstrap} = Sacrum.Repo.Daemons.create(user.id)
 
@@ -102,27 +96,11 @@ defmodule Sacrum.Orchestrator.TaskRunPlacementTest do
     }
 
     # Cancellation follows the owning tree even when a child's assignment conflicts.
-    query_ref = make_ref()
-    owner = self()
+    {daemon_id, [query]} =
+      Sacrum.QueryCounter.capture(fn -> TaskRunPlacement.daemon_id_for_execution(execution) end)
 
-    :ok =
-      :telemetry.attach(
-        query_ref,
-        [:sacrum, :repo, :query],
-        fn _, _, metadata, _ ->
-          if self() == owner, do: send(owner, {:query, query_ref, metadata.query})
-        end,
-        nil
-      )
-
-    try do
-      assert TaskRunPlacement.daemon_id_for_execution(execution) == ctx.root_daemon.id
-      assert_received {:query, ^query_ref, query}
-      assert query =~ "SELECT"
-      refute_received {:query, ^query_ref, _}
-    after
-      :telemetry.detach(query_ref)
-    end
+    assert daemon_id == ctx.root_daemon.id
+    assert query =~ "SELECT"
 
     assert {:error, :workspace_required} =
              TaskRunPlacement.daemon_id_for_execution(%{

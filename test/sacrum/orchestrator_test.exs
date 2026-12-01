@@ -1,60 +1,15 @@
 defmodule Sacrum.OrchestratorTest do
   use Sacrum.DataCase, async: false
 
+  import Sacrum.OrchestratorFixtures,
+    only: [create_user: 0, create_project: 1, create_workflow: 2, create_step: 3]
+
   alias Sacrum.Accounts
   alias Sacrum.Orchestrator
   alias Sacrum.Orchestrator.TaskFSMSupervisor
   alias Sacrum.Orchestrator.TaskRegistry
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun}
-
-  defp create_user(attrs \\ %{}) do
-    default_attrs = %{
-      email: "test@example.com",
-      username: "testuser",
-      password: "password123"
-    }
-
-    {:ok, user} = Sacrum.Repo.Users.insert(Map.merge(default_attrs, attrs))
-    user
-  end
-
-  defp create_project(user) do
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "Test Project"})
-    project
-  end
-
-  defp create_workflow(user, project, opts \\ []) do
-    {:ok, workflow} =
-      Accounts.Workflows.insert(user.id, project.id, %{
-        name: Keyword.get(opts, :name, "Test Workflow")
-      })
-
-    workflow
-  end
-
-  defp create_step(user, workflow, attrs) do
-    default_attrs = %{
-      "name" => "Test Step",
-      "step_order" => 1,
-      "workflow_id" => workflow.id,
-      "project_id" => workflow.project_id,
-      "config" => %{
-        "agents" => ["test"],
-        "skills" => ["test_skill"],
-        "agent_config" => %{"model" => "test-model"},
-        "prompt" => "Run step for task {task_id}"
-      }
-    }
-
-    merged_attrs = Map.merge(default_attrs, stringify_attrs(attrs))
-    {:ok, step} = Accounts.WorkflowSteps.insert(user.id, workflow_step_attrs(merged_attrs))
-    step
-  end
-
-  defp stringify_attrs(map) when is_map(map) do
-    Map.new(map, fn {k, v} -> {to_string(k), v} end)
-  end
 
   defp create_task(user, project, attrs \\ %{}) do
     default_attrs = %{
@@ -104,14 +59,16 @@ defmodule Sacrum.OrchestratorTest do
       task = create_task(user, project)
       task = assign_workflow_to_task(task, workflow)
 
+      :ok = Sacrum.OrchestratorFixtures.subscribe_to_dispatch(task)
       child_spec = {Sacrum.Orchestrator.TaskOrchestrator, task_id: task.id, user_id: user.id}
       {:ok, pid} = TaskFSMSupervisor.start_child(child_spec)
       assert [{^pid, _}] = Registry.lookup(TaskRegistry, task.id)
 
+      Sacrum.OrchestratorFixtures.await_dispatch(task, pid)
+      ref = Process.monitor(pid)
       assert {:ok, :stopped} = Orchestrator.stop(task.id)
-
-      Process.sleep(50)
-      assert [] = Registry.lookup(TaskRegistry, task.id)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2000
+      refute GenServer.whereis({:via, Registry, {TaskRegistry, task.id}})
     end
 
     test "returns {:ok, :not_running} when no orchestrator is registered" do
@@ -143,7 +100,7 @@ defmodule Sacrum.OrchestratorTest do
 
       assert {:ok, :stopped} = Orchestrator.stop(task.id)
 
-      stopped_run = Repo.get!(Sacrum.Repo.Schemas.TaskRun, task_run.id)
+      stopped_run = Repo.get!(TaskRun, task_run.id)
       assert stopped_run.status == :stopped
       assert %DateTime{} = stopped_run.stop_requested_at
       assert %DateTime{} = stopped_run.ended_at
@@ -171,7 +128,7 @@ defmodule Sacrum.OrchestratorTest do
       receive do: ({^ref, :registered} -> :ok)
 
       on_exit(fn ->
-        if Process.alive?(fake_orchestrator), do: send(fake_orchestrator, {:stop, ref})
+        send(fake_orchestrator, {:stop, ref})
       end)
 
       task_run = create_task_run(task, user.id)
@@ -179,45 +136,30 @@ defmodule Sacrum.OrchestratorTest do
       {:ok, user: user, task: task, task_run: task_run}
     end
 
-    test "cancels when the latest StepExecution status is 'in_progress'", ctx do
-      execution = create_step_execution(ctx.task, ctx.user.id, "in_progress", ctx.task_run.id)
+    for {before_status, after_status} <- [
+          {"queued", "cancelled"},
+          {"started", "cancelled"},
+          {"in_progress", "cancelled"},
+          {"waiting", "cancelled"},
+          {"completed", "completed"},
+          {"failed", "failed"}
+        ] do
+      test "stopping a run maps #{before_status} to #{after_status}", ctx do
+        execution =
+          create_step_execution(ctx.task, ctx.user.id, unquote(before_status), ctx.task_run.id)
 
-      assert {:ok, :stopped} = Orchestrator.stop(ctx.task.id)
+        assert {:ok, :stopped} = Orchestrator.stop(ctx.task.id)
 
-      assert Repo.get!(StepExecution, execution.id).status == "cancelled"
-      stopped_run = Repo.get!(Sacrum.Repo.Schemas.TaskRun, ctx.task_run.id)
-      assert stopped_run.status == :stopped
-      assert %DateTime{} = stopped_run.stop_requested_at
-      assert %DateTime{} = stopped_run.ended_at
-    end
+        assert Repo.reload!(execution).status == unquote(after_status)
 
-    test "cancels when status is 'waiting'", ctx do
-      execution = create_step_execution(ctx.task, ctx.user.id, "waiting", ctx.task_run.id)
-
-      assert {:ok, :stopped} = Orchestrator.stop(ctx.task.id)
-
-      assert Repo.get!(StepExecution, execution.id).status == "cancelled"
-    end
-
-    test "cancels when status is 'started' (existing behavior preserved)", ctx do
-      execution = create_step_execution(ctx.task, ctx.user.id, "started", ctx.task_run.id)
-
-      assert {:ok, :stopped} = Orchestrator.stop(ctx.task.id)
-
-      assert Repo.get!(StepExecution, execution.id).status == "cancelled"
-    end
-
-    test "leaves a 'completed' row unchanged", ctx do
-      execution = create_step_execution(ctx.task, ctx.user.id, "completed")
-
-      assert {:ok, :stopped} = Orchestrator.stop(ctx.task.id)
-
-      assert Repo.get!(StepExecution, execution.id).status == "completed"
+        assert %{status: :stopped, stop_requested_at: %DateTime{}, ended_at: %DateTime{}} =
+                 Repo.reload!(ctx.task_run)
+      end
     end
 
     test "matches the latest in-flight execution by inserted_at desc", ctx do
       older = create_step_execution(ctx.task, ctx.user.id, "started", ctx.task_run.id)
-      Process.sleep(10)
+      Repo.update!(Ecto.Changeset.change(older, inserted_at: DateTime.add(older.inserted_at, -1)))
       newer = create_step_execution(ctx.task, ctx.user.id, "in_progress", ctx.task_run.id)
 
       assert {:ok, :stopped} = Orchestrator.stop(ctx.task.id)
@@ -238,7 +180,7 @@ defmodule Sacrum.OrchestratorTest do
       assert {:ok, :stopped} = Orchestrator.stop(ctx.task.id)
 
       assert Repo.get!(StepExecution, stale.id).status == "in_progress"
-      assert Repo.get!(Sacrum.Repo.Schemas.TaskRun, ctx.task_run.id).status == :stopped
+      assert Repo.get!(TaskRun, ctx.task_run.id).status == :stopped
     end
 
     test "does not re-cancel a row already in 'cancelled' state", ctx do

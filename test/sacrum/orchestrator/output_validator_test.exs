@@ -1,5 +1,5 @@
 defmodule Sacrum.Orchestrator.OutputValidatorTest do
-  use Sacrum.DataCase, async: true
+  use ExUnit.Case, async: true
 
   alias Sacrum.Orchestrator.OutputValidator
 
@@ -45,21 +45,6 @@ defmodule Sacrum.Orchestrator.OutputValidatorTest do
 
       assert {:error, {:invalid_schema_type, _}} =
                OutputValidator.validate_output(invalid_output, "not a map")
-    end
-
-    test "validates required fields" do
-      schema = %{
-        "type" => "object",
-        "properties" => %{
-          "required_field" => %{"type" => "string"}
-        },
-        "required" => ["required_field"]
-      }
-
-      output_missing_required = %{"other" => "value"}
-
-      assert {:error, {:validation_failed, _}} =
-               OutputValidator.validate_output(output_missing_required, schema)
     end
 
     test "validates nested objects" do

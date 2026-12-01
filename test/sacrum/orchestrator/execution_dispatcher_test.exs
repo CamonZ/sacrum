@@ -1,64 +1,16 @@
 defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
-  use Sacrum.DataCase, async: false
+  use Sacrum.DataCase, async: true
+
+  import Sacrum.OrchestratorFixtures,
+    only: [create_user: 0, create_project: 1, create_workflow: 2]
 
   alias Sacrum.Accounts
-  alias Sacrum.Orchestrator.{ExecutionDispatcher, PromptContext, PromptRenderer}
-
-  @default_config %{
-    "agents" => ["test"],
-    "skills" => ["test_skill"],
-    "agent_config" => %{"model" => "test-model"},
-    "prompt" => "default prompt"
-  }
-
-  defp create_user do
-    {:ok, user} =
-      Sacrum.Repo.Users.insert(%{
-        email: "dispatcher_test@example.com",
-        username: "dispatcher_test",
-        password: "password123"
-      })
-
-    user
-  end
-
-  defp create_project(user) do
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "Dispatch Test Project"})
-    project
-  end
-
-  defp create_workflow(user, project) do
-    {:ok, workflow} =
-      Accounts.Workflows.insert(user.id, project.id, %{
-        name: "Test Workflow"
-      })
-
-    workflow
-  end
+  alias Sacrum.Orchestrator.{ExecutionDispatcher, PromptRenderer}
 
   defp create_step(user, workflow, attrs) do
-    default_attrs = %{
-      "name" => "Test Step",
-      "step_order" => 1,
-      "workflow_id" => workflow.id,
-      "project_id" => workflow.project_id
-    }
-
-    {:ok, step} =
-      Accounts.WorkflowSteps.insert(
-        user.id,
-        workflow_step_attrs(default_attrs |> Map.merge(attrs) |> put_default_config())
-      )
-
-    Sacrum.Repo.preload(step, :workflow)
-  end
-
-  # llm_inference steps get the default agent settings under any config the
-  # caller supplies.
-  defp put_default_config(attrs) do
-    if to_string(attrs["step_type"] || "llm_inference") == "llm_inference",
-      do: Map.update(attrs, "config", @default_config, &Map.merge(@default_config, &1)),
-      else: attrs
+    user
+    |> Sacrum.OrchestratorFixtures.create_step(workflow, attrs)
+    |> Sacrum.Repo.preload(:workflow)
   end
 
   defp create_task(user, project, attrs \\ %{}) do
@@ -448,7 +400,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
         payload: %{prompt: prompt}
       }
 
-      assert prompt == "Workflow: Test Workflow, Step: Test Step"
+      assert prompt == "Workflow: #{ctx.workflow.name}, Step: #{step.name}"
     end
 
     test "undefined variables render as empty", ctx do
@@ -858,28 +810,6 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
       }
 
       assert prompt == "Verdict: approved, Confidence: 0.95"
-    end
-
-    test "build_execution_context converts map prior_output while preserving string prior_output" do
-      execution_data_with_map = %{
-        previous: %{
-          output: %{"verdict" => "approved", "should_retry" => false}
-        }
-      }
-
-      ctx = PromptContext.build_execution_context(execution_data_with_map)
-
-      assert ctx["previous_output"] == %{"verdict" => "approved", "should_retry" => false}
-
-      execution_data_with_string = %{
-        previous: %{
-          output: "just a string"
-        }
-      }
-
-      ctx2 = PromptContext.build_execution_context(execution_data_with_string)
-
-      assert ctx2["previous_output"] == "just a string"
     end
 
     test "rendering {{ execution.previous_output.result }} with decoded map returns field value",

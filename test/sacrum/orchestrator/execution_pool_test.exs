@@ -1,14 +1,32 @@
 defmodule Sacrum.Orchestrator.ExecutionPoolTest do
-  use Sacrum.DataCase
+  use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Sacrum.Orchestrator.ExecutionPool
 
   setup do
-    # Start an isolated pool instance so tests don't conflict with the global pool
-    pool = :"pool_#{System.unique_integer([:positive])}"
-    {:ok, pid} = ExecutionPool.start_link(name: pool)
-    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    pool = start_supervised!({ExecutionPool, name: nil})
+    # A queued GenServer call has no reply until a slot is available. Observe its
+    # arrival, then use a synchronous public status call as the processing barrier.
+    :ok = :sys.install(pool, {&notify_pool_event/3, self()})
     %{pool: pool}
+  end
+
+  defp notify_pool_event(test, {:in, {:"$gen_call", _, {:request_slot, _, _}}}, _state) do
+    send(test, :pool_changed)
+    test
+  end
+
+  defp notify_pool_event(test, {:in, {:DOWN, _, :process, _, _}}, _state) do
+    send(test, :pool_changed)
+    test
+  end
+
+  defp notify_pool_event(test, _event, _state), do: test
+
+  defp start_worker(fun) do
+    spec = Supervisor.child_spec({Task, fun}, id: make_ref())
+    start_supervised(spec)
   end
 
   defp request_slot(pool, pid, timeout, opts \\ []) do
@@ -20,18 +38,16 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
     )
   end
 
-  defp wait_for_queue(pool, expected, attempts \\ 100)
+  defp wait_for_queue(pool, expected) do
+    if ExecutionPool.pool_status(pool).queue_length != expected do
+      assert_receive :pool_changed, 1000
+      wait_for_queue(pool, expected)
+    end
+  end
 
-  defp wait_for_queue(_pool, _expected, 0), do: flunk("pool queue did not reach expected length")
-
-  defp wait_for_queue(pool, expected, attempts) do
-    if :queue.len(:sys.get_state(pool).queue) == expected do
-      :ok
-    else
-      receive do
-      after
-        1 -> wait_for_queue(pool, expected, attempts - 1)
-      end
+  defp hold_slot do
+    receive do
+      :release -> :ok
     end
   end
 
@@ -62,13 +78,13 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
         end)
 
       {:ok, _waiter_pid} =
-        Task.start(fn ->
+        start_worker(fn ->
           {:ok, slot} = request_slot(pool, self(), 5000)
           send(parent, {:slot_received, slot})
-          Process.sleep(100)
+          hold_slot()
         end)
 
-      Process.sleep(50)
+      wait_for_queue(pool, 1)
 
       status = ExecutionPool.pool_status(pool)
       assert status.queue_length == 1
@@ -89,7 +105,7 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
         end)
 
       {:ok, waiter} =
-        Task.start(fn ->
+        start_worker(fn ->
           result = request_slot(pool, self(), :infinity)
           send(parent, {:cancelled_request, result})
         end)
@@ -116,7 +132,7 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
         end)
 
       {:ok, waiter} =
-        Task.start(fn ->
+        start_worker(fn ->
           _ = request_slot(pool, self(), :infinity)
         end)
 
@@ -141,20 +157,22 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
       parent = self()
 
       {:ok, _waiter1_pid} =
-        Task.start(fn ->
+        start_worker(fn ->
           {:ok, slot} = request_slot(pool, self(), 5000)
           send(parent, {:waiter1_received, slot})
-          Process.sleep(200)
+          hold_slot()
         end)
+
+      wait_for_queue(pool, 1)
 
       {:ok, _waiter2_pid} =
-        Task.start(fn ->
+        start_worker(fn ->
           {:ok, slot} = request_slot(pool, self(), 5000)
           send(parent, {:waiter2_received, slot})
-          Process.sleep(200)
+          hold_slot()
         end)
 
-      Process.sleep(50)
+      wait_for_queue(pool, 2)
 
       status = ExecutionPool.pool_status(pool)
       assert status.queue_length == 2
@@ -180,23 +198,23 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
       parent = self()
 
       {:ok, holder_pid} =
-        Task.start(fn ->
+        start_worker(fn ->
           {:ok, slot} = request_slot(pool, self(), 5000)
           send(parent, {:holder_got_slot, slot})
-          Process.sleep(5000)
+          hold_slot()
         end)
 
       assert_receive {:holder_got_slot, _slot}, 1000
       assert ExecutionPool.pool_status(pool).in_use_count == 5
 
       {:ok, _waiter_pid} =
-        Task.start(fn ->
+        start_worker(fn ->
           {:ok, slot} = request_slot(pool, self(), 5000)
           send(parent, {:waiter_received, slot})
-          Process.sleep(200)
+          hold_slot()
         end)
 
-      Process.sleep(50)
+      wait_for_queue(pool, 1)
       assert ExecutionPool.pool_status(pool).queue_length == 1
 
       Process.exit(holder_pid, :kill)
@@ -205,26 +223,42 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
       Enum.each(slots, &ExecutionPool.release_slot(pool, &1))
     end
 
-    test "handles multiple slot releases correctly", %{pool: pool} do
-      slots =
-        Enum.map(1..3, fn _i ->
-          {:ok, slot} = request_slot(pool, self(), :infinity)
-          slot
-        end)
+    property "active slots and available capacity follow acquisitions and idempotent releases", %{
+      pool: pool
+    } do
+      check all(
+              commands <- list_of(member_of([:acquire, :release, :release_twice]), min_length: 1)
+            ) do
+        active =
+          Enum.reduce(commands, [], fn command, slots ->
+            slots =
+              case {command, slots} do
+                {:acquire, slots} when length(slots) < 5 ->
+                  {:ok, slot} = request_slot(pool, self(), 1000)
+                  refute slot in slots
+                  [slot | slots]
 
-      Enum.each(slots, &ExecutionPool.release_slot(pool, &1))
+                {release, [slot | rest]} when release in [:release, :release_twice] ->
+                  :ok = ExecutionPool.release_slot(pool, slot)
+                  if release == :release_twice, do: ExecutionPool.release_slot(pool, slot)
+                  rest
 
-      status = ExecutionPool.pool_status(pool)
-      assert status.in_use_count == 0
-    end
+                _ ->
+                  slots
+              end
 
-    test "handles release of already-released slot gracefully", %{pool: pool} do
-      {:ok, slot} = request_slot(pool, self(), :infinity)
-      :ok = ExecutionPool.release_slot(pool, slot)
-      :ok = ExecutionPool.release_slot(pool, slot)
+            status = ExecutionPool.pool_status(pool)
+            assert status.in_use_count == length(slots)
+            assert status.queue_length == 0
 
-      {:ok, slot2} = request_slot(pool, self(), :infinity)
-      ExecutionPool.release_slot(pool, slot2)
+            if daemon = status.per_daemon["test-daemon"],
+              do: assert(daemon.available == 5 - length(slots))
+
+            slots
+          end)
+
+        Enum.each(active, &ExecutionPool.release_slot(pool, &1))
+      end
     end
 
     test "ignores release of a missing slot", %{pool: pool} do
@@ -294,7 +328,7 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
 
       Enum.each([nil, 3], fn stale_limit ->
         {:ok, _waiter} =
-          Task.start(fn ->
+          start_worker(fn ->
             result =
               request_slot(pool, self(), :infinity,
                 daemon_max_concurrency: stale_limit,
@@ -344,7 +378,7 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
       {:ok, first_slot} = request_slot(pool, self(), :infinity, opts)
 
       {:ok, waiter} =
-        Task.start(fn ->
+        start_worker(fn ->
           result = request_slot(pool, self(), :infinity, opts)
           send(parent, {:scoped_slot, result})
 
@@ -362,8 +396,8 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
       assert_receive {:scoped_slot, {:ok, _second_slot}}, 1000
       assert ExecutionPool.pool_status(pool).in_use_by_scope == %{root_id => 1}
 
-      send(waiter, :release)
       waiter_ref = Process.monitor(waiter)
+      send(waiter, :release)
       assert_receive {:DOWN, ^waiter_ref, :process, ^waiter, :normal}, 1000
       assert ExecutionPool.pool_status(pool).in_use_by_scope == %{}
     end
@@ -384,13 +418,15 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
         end)
 
       {:ok, waiter_a} =
-        Task.start(fn ->
+        start_worker(fn ->
           result = request_slot(pool, self(), :infinity, opts_a)
           send(parent, {:root_a_slot, result})
         end)
 
+      wait_for_queue(pool, 1)
+
       {:ok, waiter_b} =
-        Task.start(fn ->
+        start_worker(fn ->
           result = request_slot(pool, self(), :infinity, opts_b)
           send(parent, {:root_b_slot, result})
 
@@ -407,8 +443,8 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
       assert_receive {:root_b_slot, {:ok, _slot}}, 1000
       refute_receive {:root_a_slot, _}, 50
 
-      send(waiter_b, :release)
       waiter_b_ref = Process.monitor(waiter_b)
+      send(waiter_b, :release)
       assert_receive {:DOWN, ^waiter_b_ref, :process, ^waiter_b, :normal}, 1000
 
       Process.exit(waiter_a, :kill)
@@ -421,7 +457,7 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
       opts = [root_task_run_id: root_id, max_concurrency: 1]
 
       {:ok, holder} =
-        Task.start(fn ->
+        start_worker(fn ->
           {:ok, slot} = request_slot(pool, self(), :infinity, opts)
           send(parent, {:holder_slot, slot})
 
@@ -433,7 +469,7 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
       assert_receive {:holder_slot, _slot}, 1000
 
       {:ok, waiter} =
-        Task.start(fn ->
+        start_worker(fn ->
           result = request_slot(pool, self(), :infinity, opts)
           send(parent, {:waiter_slot, result})
 
@@ -450,8 +486,8 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
       assert_receive {:waiter_slot, {:ok, _slot}}, 1000
       assert ExecutionPool.pool_status(pool).in_use_by_scope == %{root_id => 1}
 
-      send(waiter, :release)
       waiter_ref = Process.monitor(waiter)
+      send(waiter, :release)
       assert_receive {:DOWN, ^waiter_ref, :process, ^waiter, :normal}, 1000
       assert ExecutionPool.pool_status(pool).in_use_by_scope == %{}
     end
@@ -483,7 +519,6 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
         Enum.map(1..10, fn _i ->
           Task.async(fn ->
             {:ok, slot} = request_slot(pool, self(), :infinity)
-            Process.sleep(50)
             ExecutionPool.release_slot(pool, slot)
             :ok
           end)

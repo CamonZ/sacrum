@@ -1,88 +1,20 @@
 defmodule Sacrum.Orchestrator.TaskCompletionTest do
-  use Sacrum.DataCase
+  use Sacrum.DataCase, async: true
 
-  alias Sacrum.Accounts
+  import Sacrum.OrchestratorFixtures,
+    only: [
+      create_workflow: 2,
+      create_task_run: 2,
+      create_user: 0,
+      create_project: 1,
+      create_step: 3,
+      create_task: 3
+    ]
+
   alias Sacrum.Orchestrator.{FSMData, TaskCompletion}
   alias Sacrum.Repo
 
   # ===== Setup helpers =====
-
-  @default_config %{
-    "agents" => ["test"],
-    "skills" => ["test_skill"],
-    "agent_config" => %{"model" => "test-model"},
-    "prompt" => "default prompt"
-  }
-
-  defp create_user do
-    {:ok, user} =
-      Repo.Users.insert(%{
-        email: "task_completion_test@example.com",
-        username: "task_completion_test",
-        password: "password123"
-      })
-
-    user
-  end
-
-  defp create_project(user) do
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "TC Test Project"})
-    project
-  end
-
-  defp create_workflow(user, project, attrs \\ %{}) do
-    {:ok, workflow} =
-      Accounts.Workflows.insert(
-        user.id,
-        project.id,
-        Map.merge(%{name: "Test Workflow"}, attrs)
-      )
-
-    workflow
-  end
-
-  defp create_step(user, workflow, attrs) do
-    default_attrs = %{
-      "name" => "Test Step",
-      "step_order" => 1,
-      "workflow_id" => workflow.id,
-      "project_id" => workflow.project_id
-    }
-
-    {:ok, step} =
-      Accounts.WorkflowSteps.insert(
-        user.id,
-        workflow_step_attrs(default_attrs |> Map.merge(attrs) |> put_default_config())
-      )
-
-    step
-  end
-
-  # llm_inference steps get the default agent settings under any config the
-  # caller supplies.
-  defp put_default_config(attrs) do
-    if to_string(attrs["step_type"] || "llm_inference") == "llm_inference",
-      do: Map.update(attrs, "config", @default_config, &Map.merge(@default_config, &1)),
-      else: attrs
-  end
-
-  defp create_task(user, project, workflow) do
-    {:ok, task} =
-      Accounts.Tasks.insert(user.id, project.id, %{
-        title: "Test Task",
-        description: "A test task description",
-        level: "ticket",
-        tags: ["test"]
-      })
-
-    {:ok, task} = Repo.TaskWorkflows.assign_workflow(task, workflow)
-    task
-  end
-
-  defp create_task_run(user, project, task, attrs \\ %{status: :executing}) do
-    {:ok, task_run} = Accounts.TaskRuns.insert(user.id, project.id, task.id, attrs)
-    task_run
-  end
 
   # ===== Tests =====
 
@@ -197,13 +129,13 @@ defmodule Sacrum.Orchestrator.TaskCompletionTest do
     test "stops normally for a promptless finish step" do
       user = create_user()
       project = create_project(user)
-      workflow = create_workflow(user, project, %{})
+      workflow = create_workflow(user, project)
 
       final_step =
         create_step(user, workflow, %{"step_type" => "finish"})
 
       task = create_task(user, project, workflow)
-      task_run = create_task_run(user, project, task)
+      task_run = create_task_run(user, task)
 
       data = %{
         task: task,
@@ -228,7 +160,7 @@ defmodule Sacrum.Orchestrator.TaskCompletionTest do
         create_step(user, workflow, %{"step_type" => "stop"})
 
       task = create_task(user, project, workflow)
-      task_run = create_task_run(user, project, task)
+      task_run = create_task_run(user, task)
 
       data = %{
         task: task,
@@ -295,7 +227,7 @@ defmodule Sacrum.Orchestrator.TaskCompletionTest do
       workflow = create_workflow(user, project)
       next_step = create_step(user, workflow, %{"config" => %{"prompt" => " \n\t "}})
       task = create_task(user, project, workflow)
-      task_run = create_task_run(user, project, task)
+      task_run = create_task_run(user, task)
 
       data = %{
         task: task,

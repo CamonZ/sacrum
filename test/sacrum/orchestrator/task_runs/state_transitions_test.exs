@@ -1,5 +1,5 @@
 defmodule Sacrum.Orchestrator.TaskRuns.StateTransitionsTest do
-  use Sacrum.DataCase, async: true
+  use ExUnit.Case, async: true
 
   alias Sacrum.Orchestrator.TaskRuns.StateTransitions
   alias Sacrum.Repo.Schemas.TaskRun

@@ -1,5 +1,5 @@
 defmodule Sacrum.Orchestrator.SessionBindingTest do
-  use Sacrum.DataCase, async: false
+  use Sacrum.DataCase, async: true
 
   alias Sacrum.Accounts
   alias Sacrum.Orchestrator.{ExecutionDispatcher, PromptRenderer}
@@ -296,14 +296,8 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
   defp fork(step), do: %{"mode" => "fork", "step_id" => step.id}
 
   defp setup_context(_) do
-    {:ok, user} =
-      Sacrum.Repo.Users.insert(%{
-        email: "session_binding_test@example.com",
-        username: "session_binding_test",
-        password: "password123"
-      })
-
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "Session Binding Project"})
+    user = Sacrum.OrchestratorFixtures.create_user()
+    project = Sacrum.OrchestratorFixtures.create_project(user)
     {:ok, workflow} = Accounts.Workflows.insert(user.id, project.id, %{name: "Sessions"})
     {:ok, daemon, bootstrap} = Sacrum.Repo.Daemons.create(user.id)
 

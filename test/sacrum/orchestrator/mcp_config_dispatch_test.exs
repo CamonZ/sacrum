@@ -6,7 +6,7 @@ defmodule Sacrum.Orchestrator.McpConfigDispatchTest do
   execution or command exists, without logging credential values.
   """
 
-  use Sacrum.DataCase, async: false
+  use Sacrum.DataCase, async: true
 
   import ExUnit.CaptureLog
 
@@ -36,14 +36,8 @@ defmodule Sacrum.Orchestrator.McpConfigDispatchTest do
   }
 
   setup do
-    {:ok, user} =
-      Repo.Users.insert(%{
-        email: "mcp-config@example.com",
-        username: "mcp_config",
-        password: "password123"
-      })
-
-    {:ok, project} = Accounts.Projects.insert(user.id, %{name: "MCP Config"})
+    user = Sacrum.OrchestratorFixtures.create_user()
+    project = Sacrum.OrchestratorFixtures.create_project(user)
     {:ok, workflow} = Accounts.Workflows.insert(user.id, project.id, %{name: "MCP Config"})
 
     {:ok, step} =
