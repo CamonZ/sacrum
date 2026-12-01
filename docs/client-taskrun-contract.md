@@ -586,6 +586,29 @@ token to the owning account and uses the normal account GraphQL context,
 so the same token can be used by the daemon's CLI during execution. Bootstrap
 credentials remain exchange-only.
 
+### Dispatch receipts and terminal acknowledgments
+
+Sacrum commits a `started` execution and its TaskRun cursor together before
+sending `run_step`. Delivery is at least once. After an authenticated join on
+`daemon:<id>`, the daemon can receive the same execution ID and rendered
+config again while the attempt awaits a receipt. A new execution ID identifies
+a new attempt, including an intentional retry.
+
+The daemon must durably record the execution ID before launching work, then
+report `in_progress` with `updateStepExecution`. This status is Sacrum's
+receipt. If it is lost, the daemon can acknowledge a repeated command using
+its existing record. A daemon with a saved result should resend that result.
+An external effect whose outcome is unknown requires reconciliation before
+the daemon can safely repeat it.
+
+Persist the terminal mutation until GraphQL acknowledges its execution ID
+and disposition. If the response is lost, retry the same mutation, including
+the original output. An identical result returns the committed execution.
+A different terminal status or output returns a conflict and preserves the
+first result. A structured result rejected by server validation is
+acknowledged with the stored failed disposition. Replaying a result does
+not advance the workflow a second time.
+
 `task_run_created` and `task_run_updated` payloads include:
 
 ```ts

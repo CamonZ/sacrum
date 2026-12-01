@@ -19,7 +19,7 @@ defmodule Sacrum.Repo.StepExecutions do
 
   import Ecto.Query
   alias Sacrum.Repo
-  alias Sacrum.Repo.Schemas.StepExecution
+  alias Sacrum.Repo.Schemas.{StepExecution, TaskRun}
 
   @doc """
   Insert a new step execution with user_id.
@@ -36,4 +36,25 @@ defmodule Sacrum.Repo.StepExecutions do
   end
 
   defoverridable insert: 2
+
+  @doc "Commands still awaiting a durable receipt on this daemon's active run cursors."
+  @spec pending_run_steps(Ecto.UUID.t(), Ecto.UUID.t()) :: [map()]
+  def pending_run_steps(user_id, daemon_id) do
+    query =
+      from(e in StepExecution,
+        join: r in TaskRun,
+        on: r.latest_step_execution_id == e.id and r.id == e.task_run_id,
+        join: t in assoc(e, :task),
+        join: s in assoc(e, :step),
+        where: r.status == :executing and r.user_id == ^user_id and r.task_id == t.id,
+        where:
+          e.user_id == ^user_id and t.user_id == ^user_id and t.workspace_daemon_id == ^daemon_id,
+        where:
+          e.status == "started" and
+            e.step_type in [:llm_inference, :execute, :structured_inference],
+        select: %{execution: e, task: t, step: s}
+      )
+
+    Repo.all(query)
+  end
 end

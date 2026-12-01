@@ -64,7 +64,26 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
       Sandbox.stop_owner(owner)
     end)
 
-    :ok
+    await_slot(slot, System.monotonic_time(:millisecond) + 10_000)
+  end
+
+  # Supervisor startup precedes logical slot creation. Earlier commits would
+  # fall outside the temporary slot's WAL history.
+  defp await_slot(slot, deadline) do
+    %{rows: [[ready?]]} =
+      Repo.query!(
+        "SELECT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = $1 AND active AND confirmed_flush_lsn IS NOT NULL)",
+        [slot]
+      )
+
+    if ready? do
+      :ok
+    else
+      assert System.monotonic_time(:millisecond) < deadline,
+             "replication slot #{slot} never became ready"
+
+      await_slot(slot, deadline)
+    end
   end
 
   defp shut_down_walex(walex) do

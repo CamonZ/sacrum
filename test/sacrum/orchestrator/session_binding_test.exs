@@ -155,15 +155,17 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
     test "resume and fork fail without a completed execution and start nothing", ctx do
       a = create_step(ctx, "A")
       b = create_step(ctx, "B")
-      _started = dispatch!(ctx, a)
-      flush_broadcasts()
 
       for directive <- [resume(a), fork(a)] do
-        assert {:error, {:session_not_found, id}} = dispatch(ctx, b, directive)
+        run = create_task_run(ctx)
+        _entry = dispatch!(ctx, a, nil, run)
+        flush_broadcasts()
+
+        assert {:error, {:session_not_found, id}} = dispatch(ctx, b, directive, run)
         assert id == a.id
       end
 
-      assert Repo.aggregate(StepExecution, :count) == 1
+      assert Repo.aggregate(StepExecution, :count) == 2
       refute_receive %Phoenix.Socket.Broadcast{event: "run_step"}
     end
 
@@ -251,17 +253,20 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
     test "resume or fork into a step outside llm_inference fails and starts nothing", ctx do
       a = create_step(ctx, "A")
       transform = create_step(ctx, "Transform", step_type: "execute")
-      complete(dispatch!(ctx, a), "native-a")
-      flush_broadcasts()
 
       for directive <- [resume(a), fork(a)] do
+        run = create_task_run(ctx)
+        entry = dispatch!(ctx, a, nil, run)
+        complete(entry, "native-a")
+        flush_broadcasts()
+
         assert {:error, {:session_requires_llm_inference, id}} =
-                 dispatch(ctx, transform, directive)
+                 dispatch(ctx, transform, directive, run)
 
         assert id == transform.id
       end
 
-      assert Repo.aggregate(StepExecution, :count) == 1
+      assert Repo.aggregate(StepExecution, :count) == 2
       refute_receive %Phoenix.Socket.Broadcast{event: "run_step"}
     end
 

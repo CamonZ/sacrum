@@ -20,8 +20,6 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
 
   import Ecto.Query, only: [from: 2]
 
-  alias Ecto.Multi
-
   alias Sacrum.Accounts.StepExecutions
 
   alias Sacrum.Orchestrator.{ExecutionConfig, ExecutionHistory, PromptContext, SessionBinding}
@@ -69,36 +67,77 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
     with :ok <- validate_dispatch_context(task, step, task_run),
          :ok <- validate_dispatchable_step(step),
          :ok <- validate_workflow(task),
-         {:ok, _task_run} <- validate_task_run(task_run, task) do
-      case Keyword.get(opts, :reuse_active, false) &&
-             reusable_active_execution(Keyword.get(opts, :active_execution), task_run, step) do
-        %StepExecution{} = execution ->
-          {:ok, execution}
-
-        _ ->
-          dispatch_new_execution(task, step, task_run, handoff, Keyword.get(opts, :session))
+         {:ok, result} <-
+           Repo.transaction(fn -> reserve_execution(task, step, task_run, handoff, opts) end) do
+      case result do
+        {:dispatch, execution} -> deliver(task, step, execution, task_run)
+        {:replay, execution} -> broadcast_dispatch(task, step, execution, task_run)
+        other -> other
       end
     else
       {:error, reason} = err ->
         Logger.error("[ExecutionDispatcher] create_and_dispatch failed: #{inspect(reason)}")
-        mark_dispatch_failure(task_run, reason)
+        mark_dispatch_failure(task_run.id, reason)
         err
     end
   end
 
-  defp reusable_active_execution(
-         %StepExecution{
-           task_run_id: task_run_id,
-           step_id: step_id,
-           status: status
-         } = execution,
-         %TaskRun{id: task_run_id},
-         %WorkflowStep{id: step_id}
-       )
-       when status in ["queued", "started", "in_progress"],
-       do: execution
+  # Normal orchestration reconciles under the same row lock as cursor stamping.
+  # Explicit dispatch callers may request a new visit to the same step.
+  defp reserve_execution(task, step, snapshot, handoff, opts) do
+    run = Repo.one!(from r in TaskRun, where: r.id == ^snapshot.id, lock: "FOR UPDATE")
 
-  defp reusable_active_execution(_execution, _task_run, _step), do: nil
+    case validate_task_run(run, task) do
+      {:error, reason} -> Repo.rollback(reason)
+      {:ok, _run} -> :ok
+    end
+
+    cursor =
+      run.latest_step_execution_id && Repo.get(StepExecution, run.latest_step_execution_id)
+
+    case dispatch_action(cursor, step.id, snapshot, opts) do
+      :dispatch ->
+        with :ok <- validate_current_visit(task, step, opts) do
+          dispatch_new_execution(task, step, run, handoff, opts[:session], cursor)
+        end
+
+      action ->
+        {action, cursor}
+    end
+  end
+
+  defp validate_current_visit(task, step, opts) do
+    if opts[:reuse_active] && Repo.get!(Task, task.id).current_step_id != step.id,
+      do: {:error, :stale_dispatch},
+      else: :ok
+  end
+
+  defp dispatch_action(cursor, step_id, snapshot, opts) do
+    reconcile? = Keyword.get(opts, :reuse_active, false)
+
+    case cursor do
+      %{step_id: ^step_id, status: "started"} ->
+        :replay
+
+      %{step_id: ^step_id, status: status}
+      when status in ["queued", "in_progress", "cancelling"] ->
+        :ok
+
+      %{step_id: ^step_id, status: status}
+      when reconcile? and status in ["cancelled", "stopped", "invalidated"] ->
+        :ok
+
+      %{step_id: ^step_id, status: "completed", advanced_at: nil} when reconcile? ->
+        :ok
+
+      %{step_id: ^step_id, status: "failed", id: id}
+      when reconcile? and id != snapshot.latest_step_execution_id ->
+        :ok
+
+      _ ->
+        :dispatch
+    end
+  end
 
   defp validate_dispatchable_step(%WorkflowStep{step_type: :stop}),
     do: {:error, :stop_step_not_dispatchable}
@@ -136,14 +175,14 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
   # conversation is rooted at the execution itself. A retry is recognised from
   # the persisted cursor rather than FSM state so a restart retries the same
   # way.
-  defp dispatch_new_execution(task, step, task_run, handoff, directive) do
+  defp dispatch_new_execution(task, step, task_run, handoff, directive, cursor) do
     execution_id = Ecto.UUID.generate()
-    failed = failed_attempt(task_run, step)
+    failed = failed_attempt(cursor, step.id)
     handoff = if failed, do: failed.handoff, else: handoff
 
     with {:ok, config} <- render_config(task, step, task_run, handoff),
          {:ok, session} <- entry_session(task_run, step, failed, directive, execution_id) do
-      commit_and_broadcast_dispatch(
+      commit_dispatch(
         task,
         step,
         task_run,
@@ -154,16 +193,10 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
     end
   end
 
-  @spec failed_attempt(TaskRun.t(), WorkflowStep.t()) :: StepExecution.t() | nil
-  defp failed_attempt(task_run, step) do
-    Repo.one(
-      from(e in StepExecution,
-        join: run in TaskRun,
-        on: run.latest_step_execution_id == e.id,
-        where: run.id == ^task_run.id and e.step_id == ^step.id and e.status == "failed"
-      )
-    )
-  end
+  defp failed_attempt(%StepExecution{step_id: id, status: "failed"} = execution, id),
+    do: execution
+
+  defp failed_attempt(_, _), do: nil
 
   defp entry_session(_task_run, step, %StepExecution{} = failed, _directive, execution_id),
     do: {:ok, SessionBinding.retry(step, failed, execution_id)}
@@ -199,7 +232,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
     end
   end
 
-  @spec commit_and_broadcast_dispatch(
+  @spec commit_dispatch(
           Task.t(),
           WorkflowStep.t(),
           TaskRun.t(),
@@ -207,61 +240,39 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
           Config.t(),
           session()
         ) ::
-          {:ok, StepExecution.t()} | {:error, term()}
-  defp commit_and_broadcast_dispatch(task, step, task_run, handoff, config, session) do
-    case insert_and_stamp(task, step, task_run, handoff, config, session) do
-      {:ok, %{execution: execution, task: task, task_run: updated_task_run}} ->
-        case broadcast_dispatch(task, step, execution, updated_task_run) do
-          {:ok, _execution} = result ->
-            result
-
-          {:error, reason} ->
-            StepExecutions.update(execution, %{
-              status: "failed",
-              output: "dispatch failed: #{inspect(reason)}"
-            })
-
-            mark_dispatch_failure(updated_task_run, reason)
-            {:error, reason}
-        end
-
-      {:error, _op, reason, _changes} ->
-        Logger.error("[ExecutionDispatcher] create_and_dispatch failed: #{inspect(reason)}")
-        mark_dispatch_failure(task_run, reason)
-        {:error, reason}
-    end
-  end
-
-  # Inserts the started StepExecution with its rendered config, advances the
-  # TaskRun cursor/status, and updates task timestamps/derived status in one
-  # transaction. The task changeset is built after the execution insert so
-  # derive/1 sees the new execution.
-  @spec insert_and_stamp(
-          Task.t(),
-          WorkflowStep.t(),
-          TaskRun.t(),
-          handoff(),
-          Config.t(),
-          session()
-        ) ::
-          {:ok, map()} | {:error, atom(), term(), map()}
-  defp insert_and_stamp(task, step, task_run, handoff, config, session) do
-    Multi.new()
-    |> Multi.insert(
-      :execution,
+          {:dispatch, StepExecution.t()} | {:error, term()}
+  defp commit_dispatch(task, step, task_run, handoff, config, session) do
+    changeset =
       task
       |> execution_changeset(step, task_run, handoff, model_attrs(config))
       |> StepExecution.put_config(config)
       |> StepExecution.put_session(session)
-    )
-    |> Multi.update(:task_run, fn %{execution: execution} ->
-      TaskRun.update_changeset(task_run, %{
-        status: :executing,
-        latest_step_execution_id: execution.id
+
+    with {:ok, execution} <- Repo.insert(changeset),
+         {:ok, _run} <-
+           task_run
+           |> TaskRun.update_changeset(%{
+             status: :executing,
+             latest_step_execution_id: execution.id
+           })
+           |> Repo.update(),
+         {:ok, _task} <- task |> task_dispatch_changeset() |> Repo.update() do
+      {:dispatch, execution}
+    else
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp deliver(task, step, execution, task_run) do
+    with {:error, reason} <- broadcast_dispatch(task, step, execution, task_run) do
+      StepExecutions.update(execution, %{
+        status: "failed",
+        output: "dispatch failed: #{inspect(reason)}"
       })
-    end)
-    |> Multi.update(:task, fn _changes -> task_dispatch_changeset(task) end)
-    |> Repo.transaction()
+
+      mark_dispatch_failure(task_run, reason)
+      {:error, reason}
+    end
   end
 
   defp model_attrs(%Config.StructuredInference{provider: provider, model: model}),
@@ -382,7 +393,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
 
   defp mark_dispatch_failure(_task_run_or_id, :route_config_required), do: :ok
 
-  defp mark_dispatch_failure(%TaskRun{} = task_run, reason) do
+  defp mark_dispatch_failure(task_run, reason) do
     Failure.mark_if_active(task_run, {:dispatch_failed, reason})
   end
 end

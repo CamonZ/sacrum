@@ -187,6 +187,10 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       data = build_parent_fsm_data(ctx, parent)
       assert {:stop_parent, _} = WaitChildren.handle_wait_children_entry(data)
 
+      scheduler = Sacrum.Orchestrator.Scheduler
+      send(scheduler, :recover_runs)
+      :sys.get_state(scheduler)
+
       assert Registry.lookup(TaskRegistry, independent_a.id) != [],
              "independent_a should be dispatched at fan-out"
 

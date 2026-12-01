@@ -5,7 +5,6 @@ defmodule Sacrum.Orchestrator.ExecuteDispatchTest do
   alias Sacrum.Orchestrator.{ExecutionDispatcher, ExecutionHistory, PromptContext, PromptRenderer}
   alias Sacrum.Repo.Schemas.{StepExecution, Task, WorkflowStep}
   alias Sacrum.Repo.Schemas.WorkflowStep.Config
-  alias Sacrum.Realtime.CommandBroadcaster
 
   @script "transform(execution.previous_output)"
   @output %{"name" => "example", "quantity" => 3, "unit_price" => 12}
@@ -204,7 +203,7 @@ defmodule Sacrum.Orchestrator.ExecuteDispatchTest do
         logical_name: "renamed"
       })
 
-    {:ok, _} = Accounts.StepExecutions.update(prior, %{output: ~s({"changed":true})})
+    assert {:error, _} = Accounts.StepExecutions.update(prior, %{output: ~s({"changed":true})})
     changed_task = Repo.get!(Task, task.id) |> PromptRenderer.preload_for_rendering()
     persisted = Repo.get!(StepExecution, execution.id)
     assert persisted.config == execution.config
@@ -224,14 +223,6 @@ defmodule Sacrum.Orchestrator.ExecuteDispatchTest do
 
     assert Repo.aggregate(from(e in StepExecution, where: e.step_id == ^ctx.transform.id), :count) ==
              1
-
-    refute_receive %Phoenix.Socket.Broadcast{event: "run_step"}
-
-    assert :ok =
-             CommandBroadcaster.broadcast_run_step(
-               %{task: changed_task, step: changed_step, execution: persisted},
-               Task.workspace_daemon(task)
-             )
 
     assert_receive %Phoenix.Socket.Broadcast{event: "run_step", payload: ^payload}
 

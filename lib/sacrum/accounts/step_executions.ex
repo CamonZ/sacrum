@@ -22,6 +22,8 @@ defmodule Sacrum.Accounts.StepExecutions do
   defguardp human_input_resume_args(user_id, execution_id, encoded_output)
             when is_binary(user_id) and is_binary(execution_id) and is_binary(encoded_output)
 
+  require Sacrum.Repo.Schemas.StepExecution, as: Execution
+
   @doc """
   Insert a new step execution for a user.
   Extracts task_id and project_id from attrs. An execution that references a
@@ -114,58 +116,71 @@ defmodule Sacrum.Accounts.StepExecutions do
           {:ok, StepExecution.t()}
           | {:error, Ecto.Changeset.t() | :not_found | :session_logs_pending}
   def update(%StepExecution{} = execution, attrs) do
-    require Logger
-
-    Logger.info(
-      "[StepExecutions.update] exec=#{execution.id} current_status=#{execution.status} new_attrs=#{inspect(Map.keys(attrs))}"
-    )
-
-    result =
-      with :ok <- prevent_human_input_resume_bypass(execution, attrs),
-           {:ok, execution} <- flush_session_logs(execution, attrs) do
-        execution
-        |> StepExecution.update_changeset(StructuredInference.prepare_update(execution, attrs))
-        |> Repo.update()
-      end
-
-    case result do
-      {:ok, updated} ->
-        if updated.status != execution.status do
-          ExecutionEvents.broadcast_status_changed(updated)
-        end
-
-        Logger.info(
-          "[StepExecutions.update] Success: exec=#{updated.id} new_status=#{updated.status}"
-        )
-
-        {:ok, updated}
-
-      {:error, reason} ->
-        Logger.error("[StepExecutions.update] Failed: #{inspect(reason)}")
-        {:error, reason}
+    with :ok <- flush_session_logs(execution, attrs),
+         {:ok, {updated, previous_status}} <-
+           Repo.transaction(fn -> update_locked(execution, attrs) end) do
+      if updated.status != previous_status, do: ExecutionEvents.broadcast_status_changed(updated)
+      {:ok, updated}
     end
   end
+
+  defp update_locked(execution, attrs) do
+    current =
+      Repo.one(from e in StepExecution, where: e.id == ^execution.id, lock: "FOR UPDATE") ||
+        Repo.rollback(:not_found)
+
+    with :ok <- prevent_human_input_resume_bypass(current, attrs),
+         prepared = StructuredInference.prepare_update(current, attrs),
+         changeset = StepExecution.update_changeset(current, prepared),
+         {:ok, updated} <- persist_result(current, changeset, attrs) do
+      {updated, current.status}
+    else
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp persist_result(%{status: status} = execution, changeset, attrs)
+       when Execution.terminal_status(status) do
+    if matches_committed_result?(execution, changeset.changes, attrs) do
+      Repo.update(changeset)
+    else
+      {:error,
+       Ecto.Changeset.add_error(changeset, :status, "conflicts with the committed result")}
+    end
+  end
+
+  defp persist_result(%{step_type: :structured_inference}, changeset, attrs) do
+    if attr(attrs, :status) == "completed" and changeset.changes[:status] == "failed" do
+      changeset
+      |> Ecto.Changeset.put_change(:rejected_output_digest, output_digest(attrs))
+      |> Repo.update()
+    else
+      Repo.update(changeset)
+    end
+  end
+
+  defp persist_result(_execution, changeset, _attrs), do: Repo.update(changeset)
+
+  defp matches_committed_result?(execution, changes, attrs) do
+    case attr(attrs, :status) do
+      nil ->
+        Map.take(changes, [:status, :output]) == %{}
+
+      "completed" when not is_nil(execution.rejected_output_digest) ->
+        changes == %{} and output_digest(attrs) == execution.rejected_output_digest
+
+      _reported_status ->
+        changes == %{}
+    end
+  end
+
+  defp output_digest(attrs),
+    do: :crypto.hash(:sha256, :erlang.term_to_binary(attr(attrs, :output)))
 
   defp flush_session_logs(execution, attrs) do
-    status = Map.get(attrs, :status) || Map.get(attrs, "status")
-
-    if is_nil(status) or status == execution.status do
-      {:ok, execution}
-    else
-      case Ingestion.flush(execution.id) do
-        :idle -> {:ok, execution}
-        # Reload the usage counters the flushed writes updated.
-        :flushed -> reload(execution)
-        {:error, :timeout} -> {:error, :session_logs_pending}
-      end
-    end
-  end
-
-  defp reload(execution) do
-    case Repo.get(StepExecution, execution.id) do
-      nil -> {:error, :not_found}
-      reloaded -> {:ok, reloaded}
-    end
+    if status_change?(execution, attrs) and Ingestion.flush(execution.id) == {:error, :timeout},
+      do: {:error, :session_logs_pending},
+      else: :ok
   end
 
   @doc """

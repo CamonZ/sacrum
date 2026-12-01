@@ -5,7 +5,7 @@ defmodule SacrumWeb.DaemonChannelTest do
 
   alias Sacrum.Auth
   alias Sacrum.Accounts
-  alias Sacrum.Realtime.CommandBroadcaster
+  alias Sacrum.Orchestrator.ExecutionDispatcher
   alias Sacrum.Repo.Users
   alias SacrumWeb.UserSocket
 
@@ -389,33 +389,34 @@ defmodule SacrumWeb.DaemonChannelTest do
     {:ok, task} = Sacrum.Repo.TaskWorkflows.assign_workflow(task, workflow)
     {:ok, task_run} = Accounts.TaskRuns.insert(user.id, project.id, task.id, %{status: :queued})
 
-    {:ok, execution} =
-      Accounts.StepExecutions.insert(user.id, %{
-        task_id: task.id,
-        task_run_id: task_run.id,
-        project_id: project.id,
-        workflow_id: workflow.id,
-        step_id: step.id,
-        step_name: step.name,
-        status: "started",
-        prompt: step.config.prompt
-      })
+    task = Sacrum.Orchestrator.PromptRenderer.preload_for_rendering(task)
+    step = Sacrum.Repo.preload(step, :workflow)
+    {:ok, execution} = ExecutionDispatcher.create_and_dispatch(task, step, task_run)
+    execution_id = execution.id
+    assert Sacrum.Repo.StepExecutions.pending_run_steps(user.id, Ecto.UUID.generate()) == []
 
-    {:ok, _reply, _channel} =
-      subscribe_and_join(socket, "daemon:#{daemon.id}", %{"access_token" => token})
+    # A broadcast before join is lost. A second join before the durable receipt
+    # sees the same command. After receipt, there is nothing to launch.
+    for action <- [:lose_receipt, :acknowledge, :rejoin] do
+      {:ok, _, channel} =
+        subscribe_and_join(socket, "daemon:#{daemon.id}", %{"access_token" => token})
 
-    :ok = Phoenix.PubSub.subscribe(Sacrum.PubSub, "daemon:#{daemon.id}")
+      if action != :rejoin do
+        assert_push "run_step", %{id: ^execution_id, prompt: "Run the assigned work"}
+      else
+        refute_push "run_step", _
+      end
 
-    data = %{task: task, step: step, execution: execution, rendered_prompt: step.config.prompt}
-    assert :ok = CommandBroadcaster.broadcast_run_step(data, daemon.id)
+      monitor = Process.monitor(channel.channel_pid)
+      leave(channel)
+      assert_receive {:DOWN, ^monitor, :process, _, _}
 
-    assert_receive %Phoenix.Socket.Broadcast{
-      topic: "daemon:" <> _,
-      event: "run_step",
-      payload: %{id: execution_id, project_id: project_id}
-    }
+      if action == :acknowledge do
+        assert {:ok, _} = Accounts.StepExecutions.update(execution, %{status: "in_progress"})
+      end
+    end
 
-    assert execution_id == execution.id
-    assert project_id == project.id
+    assert [^execution_id] =
+             Sacrum.Repo.all(from e in Sacrum.Repo.Schemas.StepExecution, select: e.id)
   end
 end

@@ -244,6 +244,100 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
 
   # ===== Tests =====
 
+  # Enumerate durable crash cuts in A -> B -> finish. The oracle is the
+  # workflow itself: every cut must converge on exactly the same two attempts.
+  for cut <- [:completion_committed, :signal_lost, :task_advanced, :successor_created] do
+    @cut cut
+    test "reconciliation converges after #{cut}" do
+      assert_recovery_after(@cut)
+    end
+  end
+
+  defp assert_recovery_after(cut) do
+    %{user: user, task: task, steps: [a, b, finish]} = setup_linear_workflow(step_count: 3)
+
+    for {step, marker} <- [{a, "A"}, {b, "B"}] do
+      {:ok, _step} =
+        Accounts.WorkflowSteps.update(step, %{config: %{"prompt" => marker}})
+    end
+
+    pid = start_orchestrator!(task, user)
+    first_command = await_command("A")
+    first = get_latest_started_execution(task.id)
+    run_id = first.task_run_id
+
+    earlier_deliveries =
+      case cut do
+        :successor_created ->
+          simulate_daemon_completion(task.id, task.project_id)
+          b_command = await_command("B")
+          :gen_statem.stop(pid)
+          [first_command, b_command]
+
+        cut ->
+          if cut != :signal_lost, do: :gen_statem.stop(pid)
+
+          first
+          |> StepExecution.update_changeset(%{status: "completed", output: "A"})
+          |> Repo.update!()
+
+          if cut == :task_advanced do
+            task |> Ecto.Changeset.change(current_step_id: b.id) |> Repo.update!()
+            first |> Ecto.Changeset.change(advanced_at: DateTime.utc_now()) |> Repo.update!()
+          end
+
+          [first_command]
+      end
+
+    preexisting_ids = Enum.map(get_all_executions(task.id), & &1.id)
+    scheduler = Sacrum.Orchestrator.Scheduler
+    for _ <- 1..4, do: send(scheduler, :recover_runs)
+    :sys.get_state(scheduler)
+    recovered_command = await_command("B")
+    [original, successor] = get_all_executions(task.id)
+    assert original.id == first.id
+    assert [original.step_id, successor.step_id] == [a.id, b.id]
+    assert original.advanced_at
+    assert successor.status == "started"
+    assert successor.task_run_id == run_id
+    assert Enum.take([original.id, successor.id], length(preexisting_ids)) == preexisting_ids
+
+    [{recovered, _}] = Registry.lookup(Sacrum.Orchestrator.TaskRegistry, task.id)
+    simulate_daemon_completion(task.id, task.project_id)
+    await_exit(recovered)
+    assert reload_task(task).current_step_id == finish.id
+    assert latest_task_run(task.id).id == run_id
+    assert latest_task_run(task.id).status == :completed
+    assert Enum.map(get_all_executions(task.id), & &1.id) == [original.id, successor.id]
+    deliveries = earlier_deliveries ++ [recovered_command | delivered_commands()]
+    effects = Enum.uniq_by(deliveries, & &1.id)
+    assert Enum.map(effects, & &1.prompt) == ["A", "B"]
+    assert Enum.map(effects, & &1.id) == [original.id, successor.id]
+
+    if cut == :successor_created,
+      do: assert(Enum.count(deliveries, &(&1.id == successor.id)) == 2)
+  end
+
+  defp await_command(prompt) do
+    assert_receive %Phoenix.Socket.Broadcast{
+                     event: "run_step",
+                     payload: %{prompt: ^prompt} = command
+                   },
+                   2_000
+
+    command
+  end
+
+  # A daemon durably claims an execution ID before launching its command.
+  defp delivered_commands do
+    receive do
+      %Phoenix.Socket.Broadcast{event: "run_step", payload: command} ->
+        [command | delivered_commands()]
+    after
+      0 -> []
+    end
+  end
+
   describe "single-step workflow" do
     test "completes a single finish step without dispatching it" do
       %{user: user, project: _project, task: task} =
