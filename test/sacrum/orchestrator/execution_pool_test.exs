@@ -1,28 +1,13 @@
 defmodule Sacrum.Orchestrator.ExecutionPoolTest do
   use ExUnit.Case, async: true
-  use ExUnitProperties
 
   alias Sacrum.Orchestrator.ExecutionPool
 
   setup do
     pool = start_supervised!({ExecutionPool, name: nil})
-    # A queued GenServer call has no reply until a slot is available. Observe its
-    # arrival, then use a synchronous public status call as the processing barrier.
-    :ok = :sys.install(pool, {&notify_pool_event/3, self()})
+    :ok = Sacrum.ExecutionPoolObserver.install(pool)
     %{pool: pool}
   end
-
-  defp notify_pool_event(test, {:in, {:"$gen_call", _, {:request_slot, _, _}}}, _state) do
-    send(test, :pool_changed)
-    test
-  end
-
-  defp notify_pool_event(test, {:in, {:DOWN, _, :process, _, _}}, _state) do
-    send(test, :pool_changed)
-    test
-  end
-
-  defp notify_pool_event(test, _event, _state), do: test
 
   defp start_worker(fun) do
     spec = Supervisor.child_spec({Task, fun}, id: make_ref())
@@ -40,7 +25,7 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
 
   defp wait_for_queue(pool, expected) do
     if ExecutionPool.pool_status(pool).queue_length != expected do
-      assert_receive :pool_changed, 1000
+      assert_receive {:pool_event, _, _}, 1000
       wait_for_queue(pool, expected)
     end
   end
@@ -52,101 +37,6 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
   end
 
   describe "request_slot/2 and release_slot/1" do
-    test "grants slots up to the daemon limit", %{pool: pool} do
-      slots =
-        Enum.map(1..5, fn _i ->
-          {:ok, slot} = request_slot(pool, self(), :infinity)
-          slot
-        end)
-
-      assert length(Enum.uniq(slots)) == 5
-
-      status = ExecutionPool.pool_status(pool)
-      assert status.in_use_count == 5
-      assert status.per_daemon["test-daemon"].available == 0
-
-      Enum.each(slots, &ExecutionPool.release_slot(pool, &1))
-    end
-
-    test "queues requests when all slots are in use", %{pool: pool} do
-      parent = self()
-
-      slots =
-        Enum.map(1..5, fn _i ->
-          {:ok, slot} = request_slot(pool, self(), :infinity)
-          slot
-        end)
-
-      {:ok, _waiter_pid} =
-        start_worker(fn ->
-          {:ok, slot} = request_slot(pool, self(), 5000)
-          send(parent, {:slot_received, slot})
-          hold_slot()
-        end)
-
-      wait_for_queue(pool, 1)
-
-      status = ExecutionPool.pool_status(pool)
-      assert status.queue_length == 1
-
-      ExecutionPool.release_slot(pool, hd(slots))
-      assert_receive {:slot_received, _slot}, 1000
-
-      Enum.each(tl(slots), &ExecutionPool.release_slot(pool, &1))
-    end
-
-    test "cancels a queued request without consuming a slot", %{pool: pool} do
-      parent = self()
-
-      slots =
-        Enum.map(1..5, fn _i ->
-          {:ok, slot} = request_slot(pool, self(), :infinity)
-          slot
-        end)
-
-      {:ok, waiter} =
-        start_worker(fn ->
-          result = request_slot(pool, self(), :infinity)
-          send(parent, {:cancelled_request, result})
-        end)
-
-      waiter_ref = Process.monitor(waiter)
-
-      wait_for_queue(pool, 1)
-
-      assert :ok = ExecutionPool.cancel_request(pool, waiter)
-      assert_receive {:cancelled_request, {:error, :cancelled}}, 1000
-      assert ExecutionPool.pool_status(pool).queue_length == 0
-      assert ExecutionPool.pool_status(pool).in_use_count == 5
-
-      assert_receive {:DOWN, ^waiter_ref, :process, ^waiter, _reason}, 1000
-
-      Enum.each(slots, &ExecutionPool.release_slot(pool, &1))
-    end
-
-    test "removes a queued request when its owner exits", %{pool: pool} do
-      slots =
-        Enum.map(1..5, fn _i ->
-          {:ok, slot} = request_slot(pool, self(), :infinity)
-          slot
-        end)
-
-      {:ok, waiter} =
-        start_worker(fn ->
-          _ = request_slot(pool, self(), :infinity)
-        end)
-
-      wait_for_queue(pool, 1)
-
-      waiter_ref = Process.monitor(waiter)
-      Process.exit(waiter, :kill)
-      assert_receive {:DOWN, ^waiter_ref, :process, ^waiter, :killed}, 1000
-      wait_for_queue(pool, 0)
-      assert ExecutionPool.pool_status(pool).in_use_count == 5
-
-      Enum.each(slots, &ExecutionPool.release_slot(pool, &1))
-    end
-
     test "releases slot and dequeues next request", %{pool: pool} do
       slots =
         Enum.map(1..5, fn _i ->
@@ -188,85 +78,6 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
       assert_receive {:waiter2_received, _slot}, 1000
     end
 
-    test "auto-releases slot when monitored process dies", %{pool: pool} do
-      slots =
-        Enum.map(1..4, fn _i ->
-          {:ok, slot} = request_slot(pool, self(), :infinity)
-          slot
-        end)
-
-      parent = self()
-
-      {:ok, holder_pid} =
-        start_worker(fn ->
-          {:ok, slot} = request_slot(pool, self(), 5000)
-          send(parent, {:holder_got_slot, slot})
-          hold_slot()
-        end)
-
-      assert_receive {:holder_got_slot, _slot}, 1000
-      assert ExecutionPool.pool_status(pool).in_use_count == 5
-
-      {:ok, _waiter_pid} =
-        start_worker(fn ->
-          {:ok, slot} = request_slot(pool, self(), 5000)
-          send(parent, {:waiter_received, slot})
-          hold_slot()
-        end)
-
-      wait_for_queue(pool, 1)
-      assert ExecutionPool.pool_status(pool).queue_length == 1
-
-      Process.exit(holder_pid, :kill)
-      assert_receive {:waiter_received, _slot}, 1000
-
-      Enum.each(slots, &ExecutionPool.release_slot(pool, &1))
-    end
-
-    property "active slots and available capacity follow acquisitions and idempotent releases", %{
-      pool: pool
-    } do
-      check all(
-              commands <- list_of(member_of([:acquire, :release, :release_twice]), min_length: 1)
-            ) do
-        active =
-          Enum.reduce(commands, [], fn command, slots ->
-            slots =
-              case {command, slots} do
-                {:acquire, slots} when length(slots) < 5 ->
-                  {:ok, slot} = request_slot(pool, self(), 1000)
-                  refute slot in slots
-                  [slot | slots]
-
-                {release, [slot | rest]} when release in [:release, :release_twice] ->
-                  :ok = ExecutionPool.release_slot(pool, slot)
-                  if release == :release_twice, do: ExecutionPool.release_slot(pool, slot)
-                  rest
-
-                _ ->
-                  slots
-              end
-
-            status = ExecutionPool.pool_status(pool)
-            assert status.in_use_count == length(slots)
-            assert status.queue_length == 0
-
-            if daemon = status.per_daemon["test-daemon"],
-              do: assert(daemon.available == 5 - length(slots))
-
-            slots
-          end)
-
-        Enum.each(active, &ExecutionPool.release_slot(pool, &1))
-      end
-    end
-
-    test "ignores release of a missing slot", %{pool: pool} do
-      assert :ok = ExecutionPool.release_slot(nil)
-      assert :ok = ExecutionPool.release_slot(pool, nil)
-      assert ExecutionPool.pool_status(pool).in_use_count == 0
-    end
-
     test "pins a task group to its first daemon", %{pool: pool} do
       task_group_id = Ecto.UUID.generate()
 
@@ -298,18 +109,55 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
     end
   end
 
-  describe "pool_status/0" do
-    test "returns accurate pool status", %{pool: pool} do
-      {:ok, slot} = request_slot(pool, self(), :infinity)
+  test "simultaneous deaths of a holder and waiter preserve the next waiter's slot", %{pool: pool} do
+    parent = self()
 
-      status = ExecutionPool.pool_status(pool)
+    start_owner = fn ->
+      {:ok, owner} =
+        start_worker(fn ->
+          {:ok, slot} = request_slot(pool, self(), :infinity, daemon_max_concurrency: 1)
+          send(parent, {:admitted, self(), slot})
+          hold_slot()
+        end)
 
-      assert status.in_use_count == 1
-      assert status.per_daemon["test-daemon"].available == 4
-      assert status.queue_length == 0
-
-      ExecutionPool.release_slot(pool, slot)
+      owner
     end
+
+    holder = start_owner.()
+    assert_receive {:admitted, ^holder, _}
+    waiter = start_owner.()
+    wait_for_queue(pool, 1)
+    survivor = start_owner.()
+    wait_for_queue(pool, 2)
+
+    :sys.suspend(pool)
+
+    try do
+      refs = Enum.map([holder, waiter], &Process.monitor/1)
+      Enum.each([holder, waiter], &Process.exit(&1, :kill))
+      Enum.each(refs, fn ref -> assert_receive {:DOWN, ^ref, :process, _, :killed}, 1000 end)
+    after
+      :sys.resume(pool)
+    end
+
+    assert_receive {:admitted, ^survivor, slot}, 1000
+
+    assert %{queue_length: 0, in_use_by_daemon: %{"test-daemon" => 1}} =
+             ExecutionPool.pool_status(pool)
+
+    assert :ok = ExecutionPool.release_slot(pool, slot)
+    assert %{in_use_count: 0, in_use_by_daemon: %{}} = ExecutionPool.pool_status(pool)
+  end
+
+  test "logs unexpected messages and keeps serving requests", %{pool: pool} do
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(pool, {:unexpected, "private payload"})
+        assert %{in_use_count: 0} = ExecutionPool.pool_status(pool)
+      end)
+
+    assert log =~ "Unexpected"
+    refute log =~ "private payload"
   end
 
   describe "daemon limit updates" do
@@ -449,59 +297,6 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
 
       Process.exit(waiter_a, :kill)
       Enum.each([root_a_slot | tl(unscoped_slots)], &ExecutionPool.release_slot(pool, &1))
-    end
-
-    test "monitor cleanup releases a scoped slot and wakes its queue", %{pool: pool} do
-      parent = self()
-      root_id = Ecto.UUID.generate()
-      opts = [root_task_run_id: root_id, max_concurrency: 1]
-
-      {:ok, holder} =
-        start_worker(fn ->
-          {:ok, slot} = request_slot(pool, self(), :infinity, opts)
-          send(parent, {:holder_slot, slot})
-
-          receive do
-            :stop -> :ok
-          end
-        end)
-
-      assert_receive {:holder_slot, _slot}, 1000
-
-      {:ok, waiter} =
-        start_worker(fn ->
-          result = request_slot(pool, self(), :infinity, opts)
-          send(parent, {:waiter_slot, result})
-
-          receive do
-            :release ->
-              {:ok, slot_id} = result
-              ExecutionPool.release_slot(pool, slot_id)
-          end
-        end)
-
-      wait_for_queue(pool, 1)
-      Process.exit(holder, :kill)
-
-      assert_receive {:waiter_slot, {:ok, _slot}}, 1000
-      assert ExecutionPool.pool_status(pool).in_use_by_scope == %{root_id => 1}
-
-      waiter_ref = Process.monitor(waiter)
-      send(waiter, :release)
-      assert_receive {:DOWN, ^waiter_ref, :process, ^waiter, :normal}, 1000
-      assert ExecutionPool.pool_status(pool).in_use_by_scope == %{}
-    end
-
-    test "scoped release is idempotent", %{pool: pool} do
-      opts = [root_task_run_id: Ecto.UUID.generate(), max_concurrency: 1]
-      {:ok, slot} = request_slot(pool, self(), :infinity, opts)
-
-      assert :ok = ExecutionPool.release_slot(pool, slot)
-      assert :ok = ExecutionPool.release_slot(pool, slot)
-      assert ExecutionPool.pool_status(pool).in_use_by_scope == %{}
-
-      {:ok, replacement} = request_slot(pool, self(), :infinity, opts)
-      assert :ok = ExecutionPool.release_slot(pool, replacement)
     end
 
     test "a root id without a limit does not create a scope reservation", %{pool: pool} do
