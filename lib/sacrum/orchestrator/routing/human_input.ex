@@ -146,29 +146,15 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
       from(e in StepExecution,
         where:
           e.user_id == ^user_id and e.project_id == ^link.project_id and
-            e.id == ^link.subject_id and e.step_type == ^:human_input,
-        lock: "FOR UPDATE"
+            e.id == ^link.subject_id and e.step_type == ^:human_input
       )
 
-    with %StepExecution{} = execution <- Repo.one(query),
+    with %StepExecution{} = execution <- Repo.StepExecutions.lock_with_task_run(query),
          true <- WorkflowStep.config_value(execution, :artifact) == link.logical_name do
-      lock_task_run(execution)
+      execution
     else
       _not_a_gate -> nil
     end
-  end
-
-  @doc """
-  Loads `execution`'s TaskRun with a row lock, so a stop or other transition
-  cannot interleave with a resolution. Callers must already hold the
-  execution lock: locks are always taken execution first, then run.
-  """
-  @spec lock_task_run(StepExecution.t()) :: StepExecution.t()
-  def lock_task_run(%StepExecution{task_run_id: task_run_id} = execution) do
-    task_run =
-      Repo.one(from(r in TaskRun, where: r.id == ^task_run_id, lock: "FOR UPDATE"))
-
-    %{execution | task_run: task_run}
   end
 
   @doc """
@@ -311,8 +297,9 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
           TaskRun.t(),
           Config.t()
         ) :: map()
-  defp commit_waiting_state(data, task, step, task_run, config) do
-    with {:ok, execution} <-
+  defp commit_waiting_state(data, task, step, snapshot, config) do
+    with {:ok, task_run} <- Lookup.fetch_locked(snapshot.id),
+         {:ok, execution} <-
            data
            |> waiting_execution_changeset(task, step, task_run)
            |> StepExecution.put_config(config)

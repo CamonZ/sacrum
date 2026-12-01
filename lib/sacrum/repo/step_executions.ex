@@ -21,6 +21,18 @@ defmodule Sacrum.Repo.StepExecutions do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun}
 
+  @doc "Locks the parent run before the execution, in the same order as stop. Requires a transaction."
+  @spec lock_with_task_run(Ecto.Query.t()) :: StepExecution.t() | nil
+  def lock_with_task_run(query) do
+    run_id = select(query, [e], e.task_run_id)
+    run = Repo.one(from r in TaskRun, where: r.id in subquery(run_id), lock: "FOR UPDATE")
+
+    case Repo.one(lock(query, "FOR UPDATE")) do
+      nil -> nil
+      execution -> %{execution | task_run: run}
+    end
+  end
+
   @doc """
   Insert a new step execution with user_id.
   Extracts task_id and project_id from attrs.

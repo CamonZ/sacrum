@@ -3,38 +3,30 @@ defmodule Sacrum.Orchestrator.TaskRuns.Failure do
   Failure state changes and generic outcome metadata for durable TaskRuns.
   """
 
-  alias Sacrum.Orchestrator.TaskRuns.Lookup
-  alias Sacrum.Repo
+  alias Sacrum.Orchestrator.TaskRuns.StateTransitions
   alias Sacrum.Repo.Schemas.TaskRun
-  alias Sacrum.TaskRuns.Status, as: TaskRunStatus
 
   @spec mark_if_active(binary() | TaskRun.t(), term(), map()) ::
           {:ok, TaskRun.t()} | {:ok, :unchanged} | {:error, term()}
-  def mark_if_active(task_run_or_id, reason, context \\ %{}) when is_map(context) do
-    with {:ok, %TaskRun{} = task_run} <- Lookup.fetch(task_run_or_id) do
-      if TaskRunStatus.stoppable?(task_run.status) do
-        mark(task_run, reason, context)
-      else
-        {:ok, :unchanged}
-      end
-    end
+  def mark_if_active(task_run_or_id, reason, context \\ %{})
+
+  def mark_if_active(%TaskRun{id: id}, reason, context), do: mark_if_active(id, reason, context)
+
+  def mark_if_active(id, reason, context) when is_binary(id) and is_map(context) do
+    StateTransitions.transition_if_stoppable(id, &changeset(&1, reason, context))
   end
 
-  @spec mark(TaskRun.t(), term(), map()) :: {:ok, TaskRun.t()} | {:error, term()}
-  defp mark(%TaskRun{} = task_run, reason, context) do
-    task_run
-    |> changeset(reason, context)
-    |> Repo.update()
-  end
-
-  @spec changeset(TaskRun.t(), term(), map()) :: Ecto.Changeset.t()
-  defp changeset(%TaskRun{} = task_run, reason, context) when is_map(context) do
-    TaskRun.update_changeset(task_run, %{
-      status: :failed,
-      ended_at: DateTime.utc_now(),
-      outcome_kind: outcome_kind(reason),
-      outcome_context: outcome_context(reason, context)
-    })
+  @spec changeset(TaskRun.t(), term(), map(), DateTime.t()) :: Ecto.Changeset.t()
+  def changeset(%TaskRun{} = task_run, reason, context, now \\ DateTime.utc_now())
+      when is_map(context) do
+    StateTransitions.failed_changeset(
+      task_run,
+      %{
+        outcome_kind: outcome_kind(reason),
+        outcome_context: outcome_context(reason, context)
+      },
+      now
+    )
   end
 
   @spec outcome_context(term(), map()) :: map()

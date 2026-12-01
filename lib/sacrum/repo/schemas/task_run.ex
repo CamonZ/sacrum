@@ -74,7 +74,18 @@ defmodule Sacrum.Repo.Schemas.TaskRun do
     task_run
     |> cast(attrs, @update_fields)
     |> validate_required([:status])
+    |> validate_transition(task_run.status, attrs)
     |> foreign_key_constraint(:latest_step_execution_id)
+  end
+
+  defp validate_transition(changeset, source, attrs) do
+    if (Map.has_key?(attrs, :status) or Map.has_key?(attrs, "status")) and
+         not Keyword.has_key?(changeset.errors, :status) and
+         not TaskRunStatus.legal_transition?(source, get_field(changeset, :status)) do
+      add_error(changeset, :status, "cannot transition from %{source}", source: source)
+    else
+      changeset
+    end
   end
 
   @spec entry_session_changeset(t(), map() | nil) :: Ecto.Changeset.t()

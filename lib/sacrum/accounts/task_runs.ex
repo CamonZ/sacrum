@@ -28,7 +28,8 @@ defmodule Sacrum.Accounts.TaskRuns do
     TaskRunsRepo.insert(user_id, project_id, task_id, attrs)
   end
 
-  @spec update(TaskRun.t(), map()) :: {:ok, TaskRun.t()} | {:error, Ecto.Changeset.t()}
+  @spec update(TaskRun.t(), map()) ::
+          {:ok, TaskRun.t()} | {:error, Ecto.Changeset.t() | :task_run_not_found}
   def update(%TaskRun{} = task_run, attrs) do
     TaskRunsRepo.update(task_run, attrs)
   end

@@ -7,7 +7,7 @@ defmodule Sacrum.Orchestrator.TaskCompletion do
   require Logger
 
   alias Sacrum.Orchestrator.FSMData
-  alias Sacrum.Orchestrator.TaskRuns.{Completion, Lookup}
+  alias Sacrum.Orchestrator.TaskRuns.Lookup
   alias Sacrum.Orchestrator.TaskRuns.StateTransitions
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{TaskRun, WorkflowStep}
@@ -123,7 +123,7 @@ defmodule Sacrum.Orchestrator.TaskCompletion do
         {:ok, changes}
 
       task_run_id ->
-        with {:ok, task_run} <- Lookup.fetch(task_run_id),
+        with {:ok, task_run} <- Lookup.fetch_locked(task_run_id),
              {:ok, task_run} <-
                task_run
                |> StateTransitions.run_boundary_changeset(attrs)
@@ -139,7 +139,7 @@ defmodule Sacrum.Orchestrator.TaskCompletion do
         {:ok, changes}
 
       task_run_id ->
-        with {:ok, task_run} <- Lookup.fetch(task_run_id) do
+        with {:ok, task_run} <- Lookup.fetch_locked(task_run_id) do
           maybe_mark_task_run_completed(task_run, attrs, changes)
         end
     end
@@ -194,7 +194,7 @@ defmodule Sacrum.Orchestrator.TaskCompletion do
   defp fetch_optional_task_run(nil), do: {:ok, nil}
 
   defp fetch_optional_task_run(task_run_id) do
-    case Lookup.fetch(task_run_id) do
+    case Lookup.fetch_locked(task_run_id) do
       {:ok, %TaskRun{} = task_run} -> {:ok, task_run}
       {:error, reason} -> {:error, reason}
     end
@@ -206,7 +206,7 @@ defmodule Sacrum.Orchestrator.TaskCompletion do
 
   defp maybe_mark_task_run_completed(%TaskRun{} = task_run, attrs, changes) do
     task_run
-    |> Completion.changeset(attrs)
+    |> StateTransitions.completed_changeset(attrs)
     |> Repo.update()
     |> case do
       {:ok, task_run} ->

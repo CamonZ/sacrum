@@ -38,6 +38,26 @@ defmodule Sacrum.Orchestrator.TaskRuns.FailureTest do
     assert reloaded.outcome_context == %{}
   end
 
+  test "stale failure and exhaustion commands preserve the entire terminal row" do
+    user = create_user()
+
+    {project, task} = create_task(user)
+
+    for status <- [:completed, :stopped, :failed] do
+      {:ok, snapshot} = TaskRuns.insert(user.id, project.id, task.id, %{status: :executing})
+
+      {:ok, _} =
+        snapshot
+        |> TaskRun.update_changeset(%{status: status, outcome_kind: "winner"})
+        |> Repo.update()
+
+      terminal = Repo.reload!(snapshot)
+      assert {:ok, :unchanged} = Failure.mark_if_active(snapshot, :dispatch_failed)
+      assert {:ok, :unchanged} = Sacrum.Orchestrator.TaskRuns.RetryExhaustion.mark(snapshot, nil)
+      assert Repo.reload!(snapshot) == terminal
+    end
+  end
+
   defp create_task(user) do
     {:ok, project} = Projects.insert(user.id, %{name: "Failure Project"})
     {:ok, task} = Tasks.insert(user.id, project.id, %{title: "Failure Task"})

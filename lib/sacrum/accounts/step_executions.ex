@@ -259,14 +259,11 @@ defmodule Sacrum.Accounts.StepExecutions do
   @spec fetch_locked_for_human_input_completion(String.t(), String.t()) ::
           {:ok, StepExecution.t()} | {:error, :not_found}
   defp fetch_locked_for_human_input_completion(user_id, execution_id) do
-    case Repo.one(
-           from(e in StepExecution,
-             where: e.user_id == ^user_id and e.id == ^execution_id,
-             lock: "FOR UPDATE"
-           )
-         ) do
+    query = from e in StepExecution, where: e.user_id == ^user_id and e.id == ^execution_id
+
+    case Repo.StepExecutions.lock_with_task_run(query) do
       nil -> {:error, :not_found}
-      execution -> {:ok, Repo.preload(execution, [:step, :task_run])}
+      execution -> {:ok, Repo.preload(execution, :step)}
     end
   end
 

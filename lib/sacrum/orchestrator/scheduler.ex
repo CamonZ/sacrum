@@ -18,6 +18,7 @@ defmodule Sacrum.Orchestrator.Scheduler do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{Task, TaskRun}
   alias Sacrum.Repo.{TaskDependencies, TaskHierarchy}
+  alias Sacrum.TaskRuns.Status, as: TaskRunStatus
   alias Sacrum.Tasks.Placement
 
   require Sacrum.Repo.Schemas.StepExecution, as: Execution
@@ -161,7 +162,7 @@ defmodule Sacrum.Orchestrator.Scheduler do
          {:ok, task_run} <- Lookup.fetch(task_run_id),
          :ok <- validate_task_run_matches(task_run, task_record),
          :ok <- validate_existing_run_placement(task_record, task_run),
-         {:ok, task_run} <- Root.validate_dispatchable(task_run) do
+         {:ok, task_run} <- TaskRunStatus.validate_dispatchable(task_run) do
       Logger.info(
         "[Scheduler] Starting existing TaskRun task_id=#{task_id}, task_run_id=#{task_run.id}"
       )
