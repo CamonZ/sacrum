@@ -4,15 +4,18 @@ defmodule Sacrum.Orchestrator.Retry do
 
   Re-dispatches the current step up to `@max_retries` times, capped at `@max_retries`.
   The dispatcher creates the new StepExecution row each time.
-  The FSM is expected to reset `run_retry_attempt` on a successful completion
-  so failure bursts on different steps don't accumulate.
+  The consecutive failures of the current visit are counted from the run's
+  history so process restarts preserve the retry budget.
   """
+
+  import Ecto.Query
 
   require Logger
 
   alias Sacrum.Orchestrator.{ExecutionPool, FSMData}
   alias Sacrum.Orchestrator.TaskRuns.RetryExhaustion
-  alias Sacrum.Repo.Schemas.TaskRun
+  alias Sacrum.Repo
+  alias Sacrum.Repo.Schemas.{StepExecution, TaskRun}
 
   @max_retries 5
 
@@ -26,7 +29,18 @@ defmodule Sacrum.Orchestrator.Retry do
   @spec handle_execution_failure(String.t(), FSMData.t()) ::
           {:keep_state, FSMData.t()} | {:next_state, atom(), FSMData.t()}
   def handle_execution_failure(execution_id, data) do
-    attempt = data.run_retry_attempt + 1
+    recent =
+      from e in StepExecution,
+        where: e.task_run_id == ^data.task_run_id,
+        order_by: [desc: e.inserted_at, desc: e.id],
+        limit: @max_retries,
+        select: {e.step_id, e.status}
+
+    attempt =
+      recent
+      |> Repo.all()
+      |> Enum.take_while(&(&1 == {data.task.current_step_id, "failed"}))
+      |> length()
 
     Logger.error(
       "[TaskOrchestrator:#{data.task.id}] Execution #{execution_id} failed attempt=#{attempt}/#{@max_retries}"

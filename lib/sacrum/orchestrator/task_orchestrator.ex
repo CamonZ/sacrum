@@ -46,6 +46,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   alias Sacrum.Repo.TaskWorkflows
   alias Sacrum.Routing.RouteMode
 
+  require Sacrum.Repo.Schemas.StepExecution, as: Execution
+
   @typep fsm_transition ::
            :keep_state_and_data
            | {:keep_state, FSMData.t()}
@@ -98,7 +100,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
           daemon_id = Keyword.fetch!(placement_options, :daemon_id)
           daemon_max_concurrency = Keyword.fetch!(placement_options, :daemon_max_concurrency)
           concurrency_scope = concurrency_scope(placement_options)
-          current_execution = active_execution(task_run)
+          current_execution = current_execution(task_run, placed_task.current_step_id)
 
           data = %FSMData{
             user_id: user_id,
@@ -153,11 +155,6 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
 
       _ ->
         Logger.error(msg <> " current_execution=#{inspect(data.current_execution_id)}")
-
-        mark_run_failed_if_active(data, reason, %{
-          state: state,
-          current_execution_id: data.current_execution_id
-        })
 
         release_task_group(data)
     end
@@ -255,14 +252,23 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
           "[TaskOrchestrator:#{task_id}] Loaded workflow #{workflow.id} with #{map_size(steps)} steps"
         )
 
-        {:next_state, :awaiting_execution,
-         EntrySession.seed(%{
-           data
-           | workflow: workflow,
-             steps: steps,
-             transitions: transitions,
-             transition_sessions: transition_sessions
-         })}
+        data =
+          EntrySession.seed(%{
+            data
+            | workflow: workflow,
+              steps: steps,
+              transitions: transitions,
+              transition_sessions: transition_sessions
+          })
+
+        case data.current_execution do
+          %StepExecution{id: id, status: status}
+          when status in ["failed", "cancelled", "stopped", "invalidated"] ->
+            handle_execution_status_changed(id, status, data)
+
+          _ ->
+            {:next_state, :awaiting_execution, data}
+        end
 
       {:error, reason} ->
         Logger.error("[TaskOrchestrator:#{task_id}] Failed to enter workflow: #{inspect(reason)}")
@@ -279,17 +285,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
 
     case WorkflowGraph.get_current_step(data) do
       {:ok, current_step} ->
-        case persist_current_step_output(data, current_step) do
-          :ok ->
-            transition_current_step(data, current_step)
-
-          {:error, reason} ->
-            Logger.error(
-              "[TaskOrchestrator:#{task_id}] Failed to persist output for step=#{current_step.id}: #{inspect(reason)}"
-            )
-
-            {:next_state, :failed, data}
-        end
+        transition_current_step(data, current_step)
 
       {:error, reason} ->
         Logger.error("[TaskOrchestrator:#{task_id}] Error in :transitioning: #{inspect(reason)}")
@@ -346,18 +342,6 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   end
 
   # ===== TRANSITION HANDLERS =====
-
-  @spec persist_current_step_output(FSMData.t(), struct()) :: :ok | {:error, term()}
-  defp persist_current_step_output(_data, %{step_type: :wait_children}) do
-    # A waiting execution may still be open here. The finalized snapshot is
-    # persisted inside commit_wait_children_transition/3 after that execution
-    # is marked completed.
-    :ok
-  end
-
-  defp persist_current_step_output(data, current_step) do
-    OutputArtifact.persist(data, current_step)
-  end
 
   @spec transition_current_step(FSMData.t(), struct()) :: fsm_transition()
   defp transition_current_step(data, %{step_type: :route}) do
@@ -433,7 +417,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
     next_transitions = WorkflowGraph.get_outgoing_transitions(data, current_step.id)
 
     with {:ok, next_step_id} <- WorkflowGraph.select_single_transition(next_transitions),
-         {:ok, %{task: updated_task}} <- commit_task_step_transition(data, next_step_id) do
+         {:ok, %{task: updated_task}} <-
+           commit_task_step_transition(data, current_step, next_step_id) do
       ExecutionPool.release_slot(data.slot_id)
 
       continue_after_step_transition(next_step_id, %{
@@ -443,6 +428,9 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
           pending_session: WorkflowGraph.transition_session(data, current_step.id, next_step_id)
       })
     else
+      {:error, :stale_cursor} ->
+        {:stop, :normal, data}
+
       {:error, :no_outgoing_transitions} ->
         Logger.error(
           "[TaskOrchestrator:#{task_id}] Malformed non-finish step has no outgoing transitions"
@@ -491,12 +479,15 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
     OutputArtifact.persist(data, step)
   end
 
-  @spec commit_task_step_transition(FSMData.t(), binary()) :: {:ok, map()} | {:error, term()}
-  defp commit_task_step_transition(data, next_step_id) do
+  @spec commit_task_step_transition(FSMData.t(), WorkflowStep.t(), binary()) ::
+          {:ok, map()} | {:error, term()}
+  defp commit_task_step_transition(data, current_step, next_step_id) do
     decision = TaskCompletion.next_state_decision(next_step_id, data)
 
     Repo.transaction(fn ->
-      with :ok <- WorkflowGraph.validate_stop_destination(data, next_step_id),
+      with :ok <- claim_completed_cursor(data),
+           :ok <- WorkflowGraph.validate_stop_destination(data, next_step_id),
+           :ok <- OutputArtifact.persist(data, current_step),
            {:ok, changes} <- advance_task_step(data, next_step_id, %{}),
            {:ok, changes} <-
              TaskCompletion.maybe_mark_task_run_completed_for_decision(data, decision, changes) do
@@ -507,8 +498,33 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
     end)
   end
 
+  # Consume this exact completion in the transaction that advances the task.
+  # The marker distinguishes subsequent visits even on a self-transition.
+  defp claim_completed_cursor(data) do
+    run = Repo.one!(from r in TaskRun, where: r.id == ^data.task_run_id, lock: "FOR UPDATE")
+
+    if run.status in [:queued, :executing] and
+         run.latest_step_execution_id == data.current_execution_id do
+      query =
+        from e in StepExecution,
+          where:
+            e.id == ^data.current_execution_id and e.task_run_id == ^run.id and
+              e.step_id == ^data.task.current_step_id and e.status == "completed" and
+              is_nil(e.advanced_at)
+
+      case Repo.update_all(query, set: [advanced_at: DateTime.utc_now()]) do
+        {1, _} -> :ok
+        {0, _} -> {:error, :stale_cursor}
+      end
+    else
+      {:error, :stale_cursor}
+    end
+  end
+
   @spec continue_after_step_transition(binary(), FSMData.t()) :: fsm_transition()
   defp continue_after_step_transition(next_step_id, data) do
+    data = %{data | current_execution: nil, current_execution_id: nil}
+
     case TaskCompletion.next_state_decision(next_step_id, data) do
       {:stop, :normal,
        %{outcome_kind: "completed", outcome_context: %{"reason" => "finish_step"}}} ->
@@ -682,7 +698,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   end
 
   defp handle_execution_status_changed(_execution_id, status, data)
-       when status in ["cancelled", "stopped"] do
+       when status in ["cancelled", "stopped", "invalidated"] do
     ExecutionPool.release_slot(data.slot_id)
     {:next_state, :failed, data |> update_current_execution(status) |> Map.put(:slot_id, nil)}
   end
@@ -718,11 +734,19 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
            data.task_run,
            data.pending_handoff,
            reuse_active: true,
-           active_execution: data.current_execution,
            session: data.pending_session
          ) do
       {:ok, execution} ->
         :ok = ExecutionEvents.subscribe(execution.id)
+        # A daemon can commit its result before the subscription is installed.
+        execution = Repo.get!(StepExecution, execution.id)
+
+        if Execution.terminal_status(execution.status) do
+          send(
+            self(),
+            {:step_execution_status_changed, %{id: execution.id, status: execution.status}}
+          )
+        end
 
         Logger.info(
           "[TaskOrchestrator:#{task_id}] Dispatched execution #{execution.id} step=#{current_step.name}"
@@ -732,10 +756,14 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
          %{
            data
            | current_execution: execution,
+             task_run: %{data.task_run | latest_step_execution_id: execution.id},
              current_execution_id: execution.id,
              pending_handoff: nil,
              pending_session: nil
          }}
+
+      {:error, :stale_dispatch} ->
+        {:stop, :normal, data}
 
       {:error, reason} ->
         Logger.error(
@@ -869,10 +897,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
 
         {:next_state, :transitioning, data}
 
-      :human_input_completed ->
-        Logger.info(
-          "[TaskOrchestrator:#{task_id}] Resuming from human_input, transitioning directly"
-        )
+      :completed_cursor ->
+        Logger.info("[TaskOrchestrator:#{task_id}] Advancing the completed cursor")
 
         {:next_state, :transitioning, data}
 
@@ -892,21 +918,18 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   end
 
   @spec resume_reason(FSMData.t()) ::
-          :wait_children | :human_input_completed | :human_input_waiting | :fresh
+          :wait_children | :completed_cursor | :human_input_waiting | :fresh
   defp resume_reason(data) do
     case WorkflowGraph.get_current_step(data) do
       {:ok, %{step_type: :wait_children}} ->
         if latest_waiting_execution(data.task.id), do: :wait_children, else: :fresh
 
-      {:ok, %{step_type: :human_input}} ->
-        case human_input_latest_execution_status(data) do
-          "completed" -> :human_input_completed
-          "waiting" -> :human_input_waiting
+      _ ->
+        case data.current_execution do
+          %StepExecution{status: "completed", advanced_at: nil} -> :completed_cursor
+          %StepExecution{status: "waiting", step_type: :human_input} -> :human_input_waiting
           _ -> :fresh
         end
-
-      _ ->
-        :fresh
     end
   end
 
@@ -940,33 +963,12 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
 
   defp next_attempt_id(_data), do: Ecto.UUID.generate()
 
-  defp active_execution(%TaskRun{latest_step_execution_id: execution_id})
-       when is_binary(execution_id) do
-    case Repo.get(StepExecution, execution_id) do
-      %StepExecution{status: status} = execution
-      when status in ["queued", "started", "in_progress"] ->
-        execution
-
-      _ ->
-        nil
-    end
+  defp current_execution(%TaskRun{id: run_id, latest_step_execution_id: execution_id}, step_id)
+       when is_binary(execution_id) and is_binary(step_id) do
+    Repo.get_by(StepExecution, id: execution_id, task_run_id: run_id, step_id: step_id)
   end
 
-  defp active_execution(_task_run) do
-    nil
-  end
-
-  @spec human_input_latest_execution_status(FSMData.t()) :: String.t() | nil
-  defp human_input_latest_execution_status(data) do
-    with {:ok, task_run} <- Lookup.fetch(data.task_run_id),
-         execution_id when is_binary(execution_id) <- task_run.latest_step_execution_id,
-         %StepExecution{status: status, step_id: step_id} <-
-           Repo.get(StepExecution, execution_id) do
-      if step_id == data.task.current_step_id, do: status
-    else
-      _ -> nil
-    end
-  end
+  defp current_execution(_task_run, _step_id), do: nil
 
   @spec latest_waiting_execution(binary()) :: StepExecution.t() | nil
   defp latest_waiting_execution(task_id) do

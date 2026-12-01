@@ -204,6 +204,43 @@ defmodule Sacrum.Accounts.StepExecutionsTest do
   end
 
   describe "update/2" do
+    test "the first terminal report determines the outcome across stale retries" do
+      user = create_user()
+      {project, task, _workflow} = create_task_with_workflow(user)
+
+      outcomes =
+        for status <- ~w(completed failed cancelled),
+            output <- ["A", "B"],
+            do: %{status: status, output: output}
+
+      for winner <- outcomes do
+        {:ok, execution} =
+          StepExecutions.insert(user.id, %{
+            task_id: task.id,
+            project_id: project.id,
+            step_name: "attempt",
+            status: "started"
+          })
+
+        :ok = Sacrum.Orchestrator.ExecutionEvents.subscribe(execution.id)
+        assert {:ok, committed} = StepExecutions.update(execution, winner)
+        assert_receive {:step_execution_status_changed, _}
+
+        for command <- outcomes ++ [%{status: "in_progress"}, winner] do
+          if command == winner do
+            assert {:ok, ^committed} = StepExecutions.update(execution, command)
+          else
+            assert {:error, %Ecto.Changeset{}} = StepExecutions.update(execution, command)
+          end
+
+          assert Map.take(Sacrum.Repo.get!(StepExecution, execution.id), [:status, :output]) ==
+                   winner
+        end
+
+        refute_received {:step_execution_status_changed, _}
+      end
+    end
+
     test "updates step execution fields" do
       user = create_user()
       {project, task, workflow} = create_task_with_workflow(user)
