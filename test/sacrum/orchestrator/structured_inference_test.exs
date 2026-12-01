@@ -261,6 +261,10 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
       assert failed.status == "failed"
       assert failed.output =~ "structured output rejected: answers"
       assert failed.context == execution.context
+      rejected = Jason.encode!(Map.delete(@answers, "risk"))
+      assert {:ok, ^failed} = complete_execution(execution, rejected)
+      # Different bytes can yield the same validation message.
+      assert {:error, _changeset} = complete_execution(execution, rejected <> " ")
 
       # The orchestrator either retries the step or fails the run; the next
       # step never starts.
@@ -334,7 +338,7 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
                complete_execution(updated, Jason.encode!(%{"approved" => 1}))
     end
 
-    test "a duplicate completion re-validates instead of storing the raw result" do
+    test "a duplicate completion acknowledges the committed result and rejects a conflicting report" do
       %{user: user, task: task, judge: judge} = setup_workflow()
 
       start_orchestrator(task, user)
@@ -351,7 +355,7 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
       assert {:ok, same} = Accounts.StepExecutions.update(duplicate, %{status: "completed"})
       assert same.output == result
 
-      assert {:ok, %{status: "failed"}} = complete_execution(same, Jason.encode!(%{}))
+      assert {:error, _changeset} = complete_execution(same, Jason.encode!(%{}))
     end
 
     test "fails the dispatch when a required state reference is missing" do

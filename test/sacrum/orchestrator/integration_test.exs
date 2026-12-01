@@ -1389,12 +1389,16 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       pid = start_orchestrator(task, user)
       wait_for_state(pid, :executing)
 
-      for n <- 1..5 do
+      for n <- 1..4 do
         simulate_daemon_failure(task.id, project.id)
-        if n < 5, do: wait_for_execution_count(task.id, n + 1)
+        wait_for_execution_count(task.id, n + 1)
       end
 
-      wait_for_exit(pid)
+      # Lose the FSM before it sees the final committed failure.
+      :gen_statem.stop(pid)
+      simulate_daemon_failure(task.id, project.id)
+      recovered = start_orchestrator(task, user)
+      wait_for_exit(recovered)
 
       executions = executions_for_task(task.id)
       assert length(executions) == 5

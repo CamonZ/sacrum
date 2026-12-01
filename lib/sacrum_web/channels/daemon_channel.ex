@@ -19,8 +19,10 @@ defmodule SacrumWeb.DaemonChannel do
   use Phoenix.Channel
 
   alias Sacrum.DaemonHealth
+  alias Sacrum.Realtime.CommandBroadcaster
   alias Sacrum.Repo.Daemons, as: DaemonsRepo
   alias Sacrum.Repo.Schemas.DaemonReport
+  alias Sacrum.Repo.StepExecutions
   alias SacrumWeb.AccountChannel
 
   @revalidate_interval :daemon_session_revalidate_interval_ms
@@ -92,6 +94,24 @@ defmodule SacrumWeb.DaemonChannel do
   end
 
   @impl true
+  def handle_info(:recover_dispatch, socket) do
+    case revalidate(socket) do
+      :ok ->
+        for command <-
+              StepExecutions.pending_run_steps(
+                socket.assigns.user_id,
+                socket.assigns.daemon_id
+              ) do
+          CommandBroadcaster.broadcast_run_step(command, socket.assigns.daemon_id)
+        end
+
+        {:noreply, socket}
+
+      :invalid ->
+        {:stop, :shutdown, socket}
+    end
+  end
+
   def handle_info(:daemon_credentials_invalidated, socket) do
     case revalidate(socket) do
       :ok -> {:noreply, socket}
@@ -133,6 +153,7 @@ defmodule SacrumWeb.DaemonChannel do
 
         case revalidate(socket) do
           :ok ->
+            send(self(), :recover_dispatch)
             {:ok, schedule_revalidation(socket)}
 
           :invalid ->

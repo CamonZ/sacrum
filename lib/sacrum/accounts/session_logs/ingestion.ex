@@ -126,11 +126,11 @@ defmodule Sacrum.Accounts.SessionLogs.Ingestion do
   end
 
   defp server(execution_id) do
-    case Registry.lookup(@registry, execution_id) do
-      [{pid, _value}] ->
+    case GenServer.whereis({:via, Registry, {@registry, execution_id}}) do
+      pid when is_pid(pid) ->
         pid
 
-      [] ->
+      nil ->
         case DynamicSupervisor.start_child(@supervisor, {__MODULE__, execution_id}) do
           {:ok, pid} -> pid
           {:error, {:already_started, pid}} -> pid

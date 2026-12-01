@@ -8,6 +8,8 @@ defmodule Sacrum.Orchestrator.Scheduler do
 
   use GenServer
 
+  import Ecto.Query
+
   require Logger
 
   alias Sacrum.Orchestrator.Routing.WaitChildren
@@ -17,6 +19,8 @@ defmodule Sacrum.Orchestrator.Scheduler do
   alias Sacrum.Repo.Schemas.{Task, TaskRun}
   alias Sacrum.Repo.{TaskDependencies, TaskHierarchy}
   alias Sacrum.Tasks.Placement
+
+  require Sacrum.Repo.Schemas.StepExecution, as: Execution
 
   @spec start_link(keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(opts) do
@@ -42,6 +46,11 @@ defmodule Sacrum.Orchestrator.Scheduler do
   @impl true
   def init(_opts) do
     Logger.info("[Scheduler] Initialized")
+
+    if Application.get_env(:sacrum, :scheduler_recovery_enabled, true) do
+      send(self(), :recover_runs)
+    end
+
     {:ok, %{}}
   end
 
@@ -69,6 +78,52 @@ defmodule Sacrum.Orchestrator.Scheduler do
         )
 
         {:reply, {:error, reason}, state}
+    end
+  end
+
+  # Scan on startup and after process loss. Waiting runs belong to their
+  # gate/children wake-up paths, and terminal or stopping runs cannot dispatch.
+  @impl true
+  def handle_info(:recover_runs, state) do
+    if Process.whereis(Sacrum.Orchestrator.TaskFSMSupervisor) do
+      active =
+        from r in TaskRun,
+          left_join: e in assoc(r, :latest_step_execution),
+          where: r.status in [:queued, :executing],
+          select: {map(r, [:id, :task_id, :parent_task_run_id, :status]), e.id, e.status}
+
+      orphaned = active |> Repo.all() |> Enum.flat_map(&reconcile_owner/1)
+
+      # wait_children creates queued runs even for children that are still
+      # blocked. Recovery must apply the same dependency gate as initial entry.
+      child_ids = for r <- orphaned, r.parent_task_run_id && r.status == :queued, do: r.task_id
+      blocked = MapSet.new(TaskDependencies.incomplete_direct_blocker_task_ids(child_ids))
+
+      for run <- orphaned, not MapSet.member?(blocked, run.task_id) do
+        validate_and_schedule_existing_run(run.task_id, run.id)
+      end
+    end
+
+    if Application.get_env(:sacrum, :scheduler_recovery_enabled, true) do
+      Process.send_after(self(), :recover_runs, 5_000)
+    end
+
+    {:noreply, state}
+  end
+
+  # A result can commit and lose its PubSub signal while the FSM is still
+  # alive. The same execution-ID check handles a delayed or repeated signal.
+  defp reconcile_owner({run, execution_id, status}) do
+    case Registry.lookup(TaskRegistry, run.task_id) do
+      [] ->
+        [run]
+
+      [{pid, _}] when Execution.terminal_status(status) ->
+        send(pid, {:step_execution_status_changed, %{id: execution_id, status: status}})
+        []
+
+      _ ->
+        []
     end
   end
 

@@ -10,7 +10,11 @@ defmodule Sacrum.Repo.Schemas.StepExecution do
   @foreign_key_type :binary_id
   @step_types Sacrum.Repo.Schemas.WorkflowStep.step_types()
 
+  defguard terminal_status(status)
+           when status in ~w(completed failed cancelled stopped invalidated)
+
   schema "step_executions" do
+    field :advanced_at, :utc_datetime_usec
     field :step_name, :string
     field :step_type, Ecto.Enum, values: @step_types, default: :llm_inference
     field :status, :string
@@ -24,6 +28,7 @@ defmodule Sacrum.Repo.Schemas.StepExecution do
       on_replace: :update
     )
 
+    field :rejected_output_digest, :binary
     field :output, :string
     field :transition_result, :string
     field :model, :string
