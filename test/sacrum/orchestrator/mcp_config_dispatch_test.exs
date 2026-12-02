@@ -11,7 +11,7 @@ defmodule Sacrum.Orchestrator.McpConfigDispatchTest do
   import ExUnit.CaptureLog
 
   alias Sacrum.Accounts
-  alias Sacrum.Orchestrator.{ExecutionDispatcher, PromptRenderer}
+  alias Sacrum.Orchestrator.ExecutionDispatcher
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun}
 
   @secret "sk-live-do-not-echo"
@@ -61,7 +61,7 @@ defmodule Sacrum.Orchestrator.McpConfigDispatchTest do
       })
 
     {:ok, task} = Repo.TaskWorkflows.assign_workflow(task, workflow)
-    task = PromptRenderer.preload_for_rendering(task)
+    task = Sacrum.Repo.Tasks.preload_for_rendering(task)
     Phoenix.PubSub.subscribe(Sacrum.PubSub, "daemon:#{daemon.id}")
     {:ok, task_run} = Accounts.TaskRuns.insert(user.id, project.id, task.id, %{status: :queued})
 

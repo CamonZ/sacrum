@@ -124,7 +124,7 @@ unconfigured route, so it cannot run until a valid `route_config` is saved.
 
 ## Prompt Templates
 
-Step prompts are **Liquid templates** rendered by the daemon before invoking the agent. Use `{{ ... }}` for variable interpolation and `{% ... %}` for control flow.
+Step prompts are **Liquid templates** rendered by Sacrum before dispatch to the daemon. Use `{{ ... }}` for variable interpolation and `{% ... %}` for control flow.
 
 ### Available Context
 
@@ -160,14 +160,14 @@ Each list contains the raw section content strings in ordinal order. **Lists are
 
 | Field | Description |
 |-------|-------------|
-| `execution.previous_output` | Output of the immediately preceding step (string for execute, parsed object/list for evaluate). Nil on the first step. |
+| `execution.previous_output` | Output of the latest completed execution in this TaskRun, excluding the current execution. Empty in prompt interpolation until a step completes. |
 | `execution.handoff` | Map carried over from the previous workflow's route step (e.g. `{ feedback, pr_url, branch, needs_human, note, source_workflow }`). Nil if there is no inbound handoff. |
 | `execution.retry_count` | Times this step has retried in the current execution. |
-| `execution.run_count` | Total times this step has run for this task across all workflow iterations (ok + ko). |
-| `execution.completed_count` | Times this step has completed successfully for this task. |
-| `execution.failed_count` | Times this step has failed for this task. |
+| `execution.run_count` | Sum of completed and failed executions of this step in this TaskRun. |
+| `execution.completed_count` | Times this step has completed successfully in this TaskRun. |
+| `execution.failed_count` | Times this step has failed in this TaskRun. |
 | `execution.duration_ms` | Elapsed time of the current execution. |
-| `execution.history` | List of prior steps in this workflow run: `{ step_name, status, output, duration_ms }`. |
+| `execution.history` | Up to 100 prior executions in this TaskRun, nearest first: `{ step_name, status, output, duration_ms }`. |
 
 For `wait_children` steps, the backend writes a structured
 `wait_children_status` snapshot to `StepExecution.output`. The immediately
@@ -183,8 +183,12 @@ and parked children.
 | `workflow.name` | Workflow name |
 | `workflow.current_step` | Current step name |
 | `workflow.current_step_goal` | Current step's `goal` field |
-| `workflow.step_count` | Total steps in the workflow |
+| `workflow.step_count`, `workflow.total_steps` | Total steps in the workflow |
 | `workflow.output_schema` | The current step's `output_schema` JSON, if defined. Nil otherwise. |
+
+### Template errors
+
+An invalid prompt or human-input question fails config rendering before dispatch. The diagnostic identifies the workflow step, config field, and whether parsing or rendering failed. Unknown Liquid filters produce a rendering error. Missing variables still render as empty text.
 
 ### Nil safety
 

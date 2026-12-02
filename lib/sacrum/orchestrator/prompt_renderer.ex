@@ -1,60 +1,45 @@
 defmodule Sacrum.Orchestrator.PromptRenderer do
   @moduledoc """
-  Pure template rendering module using Solid/Liquid syntax.
-
-  Undefined variables render as empty values (empty string for interpolation,
-  zero-iteration for `{% for %}`, falsy for `{% if %}`). Templates are
-  responsible for guarding optional data with conditionals if they want to
-  suppress surrounding markup. Parse errors are logged and fall back to the raw
-  template so the issue is visible downstream.
-
-  All context map keys must be strings as per Liquid/Solid requirement.
+  Renders Liquid prompts with permissive missing variables. Invalid templates
+  return a diagnostic identifying whether parsing or rendering failed.
   """
 
-  require Logger
-
-  alias Sacrum.Repo
-
-  @spec render(String.t() | nil, map()) :: {:ok, String.t()}
+  @type diagnostic :: %{stage: :parse | :render, message: String.t()}
+  @spec render(String.t() | nil, map()) :: {:ok, String.t()} | {:error, diagnostic()}
   def render(nil, _context), do: {:ok, ""}
-  def render("", _context), do: {:ok, ""}
 
-  def render(template_string, context) when is_binary(template_string) and is_map(context) do
-    context = normalize_previous_output(context)
-
-    case Solid.parse(template_string) do
-      {:ok, template} ->
-        {:ok, iolist, _} = Solid.render(template, context)
-        {:ok, IO.iodata_to_binary(iolist)}
-
-      {:error, error} ->
-        Logger.warning("Solid parse error: #{inspect(error)}")
-        {:ok, template_string}
+  def render(source, context) do
+    case Solid.parse(source) do
+      {:ok, template} -> render_template(template, normalize_previous_output(context))
+      {:error, error} -> diagnostic(:parse, [error])
     end
   end
 
-  # Prompt rendering historically treated absent/null/false prior output as
-  # empty text and numeric output as a string. Keep that Liquid behavior at
-  # this boundary while config references consume the original JSON value.
-  defp normalize_previous_output(%{"execution" => execution} = context) when is_map(execution) do
-    output = Map.get(execution, "previous_output") || ""
+  defp render_template(template, context) do
+    case Solid.render(template, context, strict_filters: true) do
+      {:ok, result, []} -> {:ok, IO.iodata_to_binary(result)}
+      {:ok, _partial, errors} -> diagnostic(:render, errors)
+      {:error, errors, _partial} -> diagnostic(:render, errors)
+    end
+  rescue
+    error in Protocol.UndefinedError -> diagnostic(:render, [error])
+  end
 
-    output =
-      if is_binary(output) or is_map(output) or is_list(output),
-        do: output,
-        else: to_string(output)
+  defp diagnostic(stage, errors) do
+    {:error, %{stage: stage, message: Enum.map_join(errors, "; ", &Exception.message/1)}}
+  end
 
-    Map.put(context, "execution", Map.put(execution, "previous_output", output))
+  # Only the historical Liquid field is coerced. Config references see typed JSON.
+  defp normalize_previous_output(%{"execution" => %{"previous_output" => output}} = context) do
+    value =
+      case output do
+        empty when empty in [nil, false] -> ""
+        scalar when is_boolean(scalar) or is_number(scalar) -> to_string(scalar)
+        other -> other
+      end
+
+    put_in(context, ["execution", "previous_output"], value)
   end
 
   defp normalize_previous_output(context), do: context
-
-  @doc """
-  Preloads the task associations needed to build the rendering context,
-  avoiding N+1 queries downstream.
-  """
-  @spec preload_for_rendering(Sacrum.Repo.Schemas.Task.t()) :: Sacrum.Repo.Schemas.Task.t()
-  def preload_for_rendering(task) do
-    Repo.preload(task, [:sections, :code_refs, :workflow, :current_step])
-  end
 end

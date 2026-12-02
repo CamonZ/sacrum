@@ -7,7 +7,8 @@ defmodule Sacrum.Orchestrator.PromptContext do
   All keys at every nesting level are strings — Solid requires it.
   """
 
-  alias Sacrum.Accounts.Artifacts
+  alias Sacrum.MapKeys
+  alias Sacrum.Orchestrator.PromptContext.Loader
   alias Sacrum.Repo.Schemas.Task
   alias Sacrum.Repo.Schemas.WorkflowStep
 
@@ -28,7 +29,7 @@ defmodule Sacrum.Orchestrator.PromptContext do
   Builds the complete `task`, `execution`, `inputs`, `steps`, `workflow`, and
   `artifacts` context for rendering and execution snapshots.
 
-  `task` should have associations preloaded (see `PromptRenderer.preload_for_rendering/1`).
+  `task` should have associations preloaded (see `Sacrum.Repo.Tasks.preload_for_rendering/1`).
   `execution_data` is the map returned by `ExecutionHistory.build_execution_data/3`.
   `workflow_step` may be `nil` to omit the workflow section.
   """
@@ -38,153 +39,50 @@ defmodule Sacrum.Orchestrator.PromptContext do
           Sacrum.Repo.Schemas.WorkflowStep.t() | nil
         ) :: map()
   def build_context(task, execution_data, workflow_step) do
-    %{
+    build(task, execution_data, workflow_step, Loader.load(task))
+  end
+
+  @spec build_context(
+          Task.t(),
+          map(),
+          WorkflowStep.t() | nil,
+          Sacrum.Repo.Schemas.TaskRun.t() | nil
+        ) :: map()
+  def build_context(task, execution_data, workflow_step, task_run) do
+    identities = Loader.load(task, task_run, execution_data[:history] || [])
+    build(task, execution_data, workflow_step, identities)
+  end
+
+  @doc "Builds a typed snapshot from preloaded task data and scoped artifact identities."
+  @spec build(Task.t(), map(), WorkflowStep.t() | nil, Loader.identities()) :: map()
+  def build(task, execution_data, workflow_step, identities) do
+    MapKeys.stringify_keys(%{
       "task" => build_task_context(task),
       "execution" => build_execution_context(execution_data),
       "inputs" => string_keyed_map(execution_data[:inputs]),
       "steps" => build_named_step_outputs(execution_data[:history]),
       "workflow" => build_workflow_context(workflow_step, task),
-      "artifacts" => build_artifact_namespaces(task)
+      "artifacts" => artifact_namespaces(identities)
+    })
+  end
+
+  defp artifact_namespaces(identities) do
+    base = %{
+      "project" => identities_to_context(Map.get(identities, :project, [])),
+      "task" => identities_to_context(Map.get(identities, :task, []))
     }
+
+    case identities do
+      %{task_run: run, step_history: history} ->
+        Map.merge(base, %{
+          "task_run" => identities_to_context(run),
+          "step_execution" => %{"history" => Enum.map(history, &identities_to_context/1)}
+        })
+
+      _ ->
+        base
+    end
   end
-
-  @doc """
-  Builds a prompt context with the validated active TaskRun available as the
-  explicit `artifacts["task_run"]` namespace.
-
-  The three-argument form remains available for callers that do not have a
-  TaskRun and preserves the existing project/task artifact contract.
-  """
-  @spec build_context(
-          Sacrum.Repo.Schemas.Task.t(),
-          map(),
-          Sacrum.Repo.Schemas.WorkflowStep.t() | nil,
-          Sacrum.Repo.Schemas.TaskRun.t() | nil
-        ) :: map()
-  def build_context(task, execution_data, workflow_step, task_run) do
-    context = build_context(task, execution_data, workflow_step)
-
-    artifacts =
-      Map.put(
-        context["artifacts"],
-        "task_run",
-        build_task_run_artifacts_context(task, task_run)
-      )
-
-    artifacts =
-      Map.put(
-        artifacts,
-        "step_execution",
-        build_step_execution_artifacts_context(task, task_run, execution_data[:history] || [])
-      )
-
-    Map.put(context, "artifacts", artifacts)
-  end
-
-  @doc """
-  Builds an identity-only artifact namespace for an explicit subject.
-
-  Subject type and ID are required so callers choose an explicit namespace
-  rather than accidentally combining artifacts from different subjects.
-
-  Each logical name maps to an identity-only value such as
-  `%{"id" => artifact_id}`. Artifact bodies are neither selected nor included.
-  """
-  @spec build_artifacts_context(String.t(), String.t(), String.t(), String.t()) :: map()
-  def build_artifacts_context(user_id, project_id, subject_type, subject_id)
-      when is_binary(user_id) and is_binary(project_id) and is_binary(subject_type) and
-             is_binary(subject_id) do
-    user_id
-    |> Artifacts.list_identities_for_subject(project_id, subject_type, subject_id)
-    |> identities_to_context()
-  end
-
-  @doc """
-  Builds the task-scoped artifact namespace used by prompt interpolation.
-
-  This remains a task-only helper for callers that already have a task. Full
-  rendering contexts expose it under `artifacts["task"]` alongside the
-  explicit project namespace.
-  """
-  @spec build_artifacts_context(Sacrum.Repo.Schemas.Task.t()) :: map()
-  def build_artifacts_context(%{user_id: user_id, project_id: project_id, id: task_id})
-      when is_binary(user_id) and is_binary(project_id) and is_binary(task_id) do
-    build_artifacts_context(user_id, project_id, "task", task_id)
-  end
-
-  def build_artifacts_context(_task), do: %{}
-
-  defp build_task_run_artifacts_context(
-         %{user_id: user_id, project_id: project_id, id: task_id},
-         %Sacrum.Repo.Schemas.TaskRun{
-           id: task_run_id,
-           user_id: user_id,
-           project_id: project_id,
-           task_id: task_id
-         }
-       ) do
-    build_artifacts_context(user_id, project_id, "task_run", task_run_id)
-  end
-
-  defp build_task_run_artifacts_context(_task, _task_run), do: %{}
-
-  defp build_step_execution_artifacts_context(
-         %{user_id: user_id, project_id: project_id, id: task_id},
-         %Sacrum.Repo.Schemas.TaskRun{
-           id: task_run_id,
-           user_id: user_id,
-           project_id: project_id,
-           task_id: task_id
-         },
-         history
-       )
-       when is_list(history) do
-    execution_ids =
-      history
-      |> Enum.map(& &1[:id])
-      |> Enum.filter(&is_binary/1)
-
-    identities =
-      Artifacts.list_step_execution_identities(
-        user_id,
-        project_id,
-        task_id,
-        task_run_id,
-        execution_ids
-      )
-
-    identities_by_execution = Enum.group_by(identities, & &1.step_execution_id)
-
-    %{
-      "history" =>
-        Enum.map(history, fn execution ->
-          execution
-          |> Map.get(:id)
-          |> then(&Map.get(identities_by_execution, &1, []))
-          |> Enum.map(fn %{artifact_id: id, logical_name: logical_name} ->
-            %{id: id, logical_name: logical_name}
-          end)
-          |> identities_to_context()
-        end)
-    }
-  end
-
-  defp build_step_execution_artifacts_context(_task, _task_run, _history),
-    do: %{"history" => []}
-
-  defp build_artifact_namespaces(%{
-         user_id: user_id,
-         project_id: project_id,
-         id: task_id
-       })
-       when is_binary(user_id) and is_binary(project_id) and is_binary(task_id) do
-    %{
-      "project" => build_artifacts_context(user_id, project_id, "project", project_id),
-      "task" => build_artifacts_context(user_id, project_id, "task", task_id)
-    }
-  end
-
-  defp build_artifact_namespaces(_task), do: %{"project" => %{}, "task" => %{}}
 
   defp identities_to_context(identities) do
     Map.new(identities, fn %{id: artifact_id, logical_name: logical_name} ->
@@ -230,14 +128,8 @@ defmodule Sacrum.Orchestrator.PromptContext do
 
   def build_execution_context(_), do: %{}
 
-  defp string_keyed_map(map) when is_map(map), do: stringify_keys(map)
+  defp string_keyed_map(map) when is_map(map) and not is_struct(map), do: map
   defp string_keyed_map(_), do: %{}
-
-  defp stringify_keys(map) do
-    Map.new(map, fn {key, value} ->
-      {to_string(key), if(is_map(value), do: stringify_keys(value), else: value)}
-    end)
-  end
 
   defp build_named_step_outputs(history) when is_list(history) do
     Enum.reduce(history, %{}, fn execution, outputs ->
@@ -269,16 +161,21 @@ defmodule Sacrum.Orchestrator.PromptContext do
   def build_workflow_context(nil, _task), do: %{}
 
   def build_workflow_context(workflow_step, task) do
-    case workflow_step.workflow || task.workflow do
+    task_workflow = loaded_assoc(task.workflow)
+
+    case loaded_assoc(workflow_step.workflow) || task_workflow do
       nil ->
         %{}
 
       workflow ->
+        count = count_workflow_steps(workflow, task_workflow)
+
         context = %{
           "name" => workflow.name || "",
           "current_step" => workflow_step.name || "",
           "current_step_goal" => workflow_step.goal || "",
-          "step_count" => count_workflow_steps(workflow)
+          "step_count" => count,
+          "total_steps" => count
         }
 
         case WorkflowStep.output_schema(workflow_step) do
@@ -312,7 +209,6 @@ defmodule Sacrum.Orchestrator.PromptContext do
   end
 
   defp loaded_collection(value) when is_list(value), do: value
-  defp loaded_collection(%Ecto.Association.NotLoaded{}), do: []
   defp loaded_collection(_value), do: []
 
   defp build_history_list(history) when is_list(history) do
@@ -320,7 +216,7 @@ defmodule Sacrum.Orchestrator.PromptContext do
       reject_nil_values(%{
         "step_name" => exec[:step_name] || "",
         "status" => exec[:status] || "",
-        "output" => exec[:output] || "",
+        "output" => if(is_nil(exec[:output]), do: "", else: exec[:output]),
         "duration_ms" => exec[:duration_ms]
       })
     end)
@@ -328,8 +224,15 @@ defmodule Sacrum.Orchestrator.PromptContext do
 
   defp build_history_list(_), do: []
 
-  defp count_workflow_steps(%{workflow_steps: steps}) when is_list(steps), do: length(steps)
-  defp count_workflow_steps(_), do: 0
+  defp loaded_assoc(%Ecto.Association.NotLoaded{}), do: nil
+  defp loaded_assoc(value), do: value
+
+  defp count_workflow_steps(%{workflow_steps: steps}, _) when is_list(steps), do: length(steps)
+
+  defp count_workflow_steps(%{id: id}, %{id: id, workflow_steps: steps}) when is_list(steps),
+    do: length(steps)
+
+  defp count_workflow_steps(_, _), do: 0
 
   # Missing output differs from an existing JSON null. Liquid still renders
   # an absent optional prompt variable as empty text; typed bindings stay strict.

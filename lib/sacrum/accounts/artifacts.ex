@@ -161,6 +161,11 @@ defmodule Sacrum.Accounts.Artifacts do
     ArtifactsRepo.list_identities_for_subject(user_id, project_id, subject_type, subject_id)
   end
 
+  @spec list_prompt_identities(String.t(), String.t(), String.t(), String.t() | nil, [String.t()]) ::
+          [map()]
+  defdelegate list_prompt_identities(user_id, project_id, task_id, run_id, execution_ids),
+    to: ArtifactsRepo
+
   @doc """
   List identity-only artifact attachments for StepExecutions in one TaskRun.
 

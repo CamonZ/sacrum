@@ -1,405 +1,299 @@
 defmodule Sacrum.Orchestrator.PromptContextPureTest do
   use ExUnit.Case, async: true
 
+  use ExUnitProperties
+
   alias Sacrum.Orchestrator.PromptContext
+  alias Sacrum.Repo.Schemas.{CodeRef, Task, TaskSection, Workflow, WorkflowStep}
+  alias Sacrum.Repo.Schemas.WorkflowStep.Config.Execute
 
-  describe "build_task_context/1" do
-    test "returns string-keyed map with id, title, description, level, tags" do
-      task = %Sacrum.Repo.Schemas.Task{
-        id: "550e8400-e29b-41d4-a716-446655440000",
-        worktree: "/tmp/task",
-        title: "Fix login bug",
-        description: "Users cannot log in",
-        level: "ticket",
-        tags: ["urgent", "auth"],
-        sections: [],
-        code_refs: []
+  property "typed snapshots normalize nested keys, preserve JSON values, and expose only scoped ids" do
+    scalar = one_of([constant(nil), boolean(), integer(), float(), string(:printable)])
+
+    json =
+      tree(scalar, fn value ->
+        one_of([
+          list_of(value, max_length: 3),
+          map_of(string(:alphanumeric), value, max_length: 3)
+        ])
+      end)
+
+    check all(output <- json, name <- string(:alphanumeric, min_length: 1)) do
+      workflow = %Workflow{name: "Review", workflow_steps: [%WorkflowStep{}]}
+      task = %Task{workflow: workflow}
+      timestamp = ~U[2025-02-01 12:00:00Z]
+      nested = [%{at: timestamp, value: output}]
+      data = %{previous: %{output: output}, inputs: %{items: nested}, handoff: nested}
+      identity = %{id: "artifact-id", logical_name: name, body: "private"}
+
+      identities = %{
+        task: [identity],
+        project: [],
+        task_run: [identity],
+        step_history: [[identity]]
       }
 
-      context = PromptContext.build_task_context(task)
+      context = PromptContext.build(task, data, %WorkflowStep{}, identities)
+      expected = %{name => %{"id" => identity.id}}
 
-      assert context["id"] == "550e8400-e29b-41d4-a716-446655440000"
-      assert context["worktree"] == "/tmp/task"
-      assert context["title"] == "Fix login bug"
-      assert context["description"] == "Users cannot log in"
-      assert context["level"] == "ticket"
-      assert context["tags"] == ["urgent", "auth"]
-      assert context["code_refs"] == []
-      # Verify all keys are strings
-      assert Enum.all?(Map.keys(context), &is_binary/1)
-    end
-
-    test "handles nil values in task fields" do
-      task = %Sacrum.Repo.Schemas.Task{
-        id: "550e8400-e29b-41d4-a716-446655440000",
-        title: "Task",
-        description: nil,
-        level: nil,
-        tags: nil,
-        sections: [],
-        code_refs: []
-      }
-
-      context = PromptContext.build_task_context(task)
-
-      assert context["title"] == "Task"
-      assert context["worktree"] == ""
-      assert context["description"] == ""
-      assert context["level"] == ""
-      assert context["tags"] == []
-    end
-
-    test "groups sections by type" do
-      task = %Sacrum.Repo.Schemas.Task{
-        id: "550e8400-e29b-41d4-a716-446655440000",
-        title: "Task",
-        description: nil,
-        level: nil,
-        tags: [],
-        sections: [
-          %Sacrum.Repo.Schemas.TaskSection{
-            section_type: "constraint",
-            content: "Must work offline"
-          },
-          %Sacrum.Repo.Schemas.TaskSection{
-            section_type: "constraint",
-            content: "Must support iOS 14+"
-          },
-          %Sacrum.Repo.Schemas.TaskSection{
-            section_type: "goal",
-            content: "Improve performance"
-          }
-        ],
-        code_refs: []
-      }
-
-      context = PromptContext.build_task_context(task)
-
-      assert context["constraints"] == ["Must work offline", "Must support iOS 14+"]
-      assert context["goals"] == ["Improve performance"]
-      # Verify all section keys are strings
-      assert Enum.all?(Map.keys(context), &is_binary/1)
-    end
-
-    test "includes code refs with path, line_start, line_end, name, description" do
-      task = %Sacrum.Repo.Schemas.Task{
-        id: "550e8400-e29b-41d4-a716-446655440000",
-        title: "Task",
-        description: nil,
-        level: nil,
-        tags: [],
-        sections: [],
-        code_refs: [
-          %Sacrum.Repo.Schemas.CodeRef{
-            path: "lib/my_app/auth.ex",
-            line_start: 10,
-            line_end: 25,
-            name: "authenticate",
-            description: "Auth function"
-          },
-          %Sacrum.Repo.Schemas.CodeRef{
-            path: "lib/my_app/auth.ex",
-            line_start: 50,
-            line_end: 60,
-            name: nil,
-            description: nil
-          }
-        ]
-      }
-
-      context = PromptContext.build_task_context(task)
-
-      assert length(context["code_refs"]) == 2
-      ref1 = Enum.at(context["code_refs"], 0)
-      assert ref1["path"] == "lib/my_app/auth.ex"
-      assert ref1["line_start"] == 10
-      assert ref1["line_end"] == 25
-      assert ref1["name"] == "authenticate"
-      assert ref1["description"] == "Auth function"
-
-      ref2 = Enum.at(context["code_refs"], 1)
-      assert ref2["path"] == "lib/my_app/auth.ex"
-      assert ref2["line_start"] == 50
-      # Verify all nested keys are strings
-      assert Enum.all?(Map.keys(ref1), &is_binary/1)
-    end
-
-    test "normalizes section types to plural forms" do
-      task = %Sacrum.Repo.Schemas.Task{
-        id: "550e8400-e29b-41d4-a716-446655440000",
-        title: "Task",
-        description: nil,
-        level: nil,
-        tags: [],
-        sections: [
-          %Sacrum.Repo.Schemas.TaskSection{
-            section_type: "testing_criterion",
-            content: "Must handle nulls"
-          },
-          %Sacrum.Repo.Schemas.TaskSection{
-            section_type: "anti_pattern",
-            content: "Avoid loops"
-          }
-        ],
-        code_refs: []
-      }
-
-      context = PromptContext.build_task_context(task)
-
-      assert context["testing_criteria"] == ["Must handle nulls"]
-      assert context["anti_patterns"] == ["Avoid loops"]
-    end
-  end
-
-  describe "build_execution_context/1" do
-    test "handles binary and map previous output variants" do
-      binary_data = %{previous: %{output: "string output"}}
-      map_data = %{previous: %{output: %{"key" => "value"}}}
-      list_data = %{previous: %{output: [1, 2, 3]}}
-
-      assert PromptContext.build_execution_context(binary_data)["previous_output"] ==
-               "string output"
-
-      assert PromptContext.build_execution_context(map_data)["previous_output"] == %{
-               "key" => "value"
+      assert context["artifacts"] == %{
+               "task" => expected,
+               "project" => %{},
+               "task_run" => expected,
+               "step_execution" => %{"history" => [expected]}
              }
 
-      assert PromptContext.build_execution_context(list_data)["previous_output"] == [1, 2, 3]
-    end
+      assert Map.fetch!(context["execution"], "previous_output") === output
 
-    test "includes handoff data when present" do
-      execution_data = %{handoff: %{"key" => "value"}}
+      assert context["inputs"]["items"] == [
+               %{"at" => DateTime.to_iso8601(timestamp), "value" => output}
+             ]
 
-      context = PromptContext.build_execution_context(execution_data)
-
-      assert context["handoff"] == %{"key" => "value"}
-    end
-
-    test "returns empty map for non-map input" do
-      context = PromptContext.build_execution_context("not a map")
-      assert context == %{}
-    end
-
-    test "extracts previous output and run count" do
-      execution_data = %{
-        previous: %{output: "Some output text"},
-        run_count: 2,
-        completed_count: 1,
-        failed_count: 1,
-        duration_ms: 1500
-      }
-
-      context = PromptContext.build_execution_context(execution_data)
-
-      assert context["previous_output"] == "Some output text"
-      assert context["run_count"] == 2
-      assert context["completed_count"] == 1
-      assert context["failed_count"] == 1
-      assert context["duration_ms"] == 1500
-      assert Enum.all?(Map.keys(context), &is_binary/1)
-    end
-
-    test "handles missing previous output" do
-      execution_data = %{
-        run_count: 0
-      }
-
-      context = PromptContext.build_execution_context(execution_data)
-
-      refute Map.has_key?(context, "previous_output")
-      assert context["run_count"] == 0
-      assert context["completed_count"] == 0
-      assert context["failed_count"] == 0
-    end
-
-    test "builds history list from executions" do
-      execution_data = %{
-        previous: %{output: "Output"},
-        run_count: 1,
-        history: [
-          %{step_name: "draft", status: "completed", output: "First output"},
-          %{step_name: "review", status: "pending", duration_ms: 2000}
-        ]
-      }
-
-      context = PromptContext.build_execution_context(execution_data)
-
-      assert length(context["history"]) == 2
-      history_1 = Enum.at(context["history"], 0)
-      assert history_1["step_name"] == "draft"
-      assert history_1["status"] == "completed"
-      assert history_1["output"] == "First output"
-
-      history_2 = Enum.at(context["history"], 1)
-      assert history_2["step_name"] == "review"
-      assert history_2["status"] == "pending"
-      assert history_2["duration_ms"] == 2000
-    end
-
-    test "handles nil execution_data gracefully" do
-      context = PromptContext.build_execution_context(nil)
-      assert context == %{}
-    end
-
-    test "excludes nil values from context" do
-      execution_data = %{
-        previous: %{output: "Some output"},
-        retry_count: 0
-      }
-
-      context = PromptContext.build_execution_context(execution_data)
-
-      # duration_ms should not be present if nil
-      assert !Map.has_key?(context, "duration_ms")
-      assert context["previous_output"] == "Some output"
-    end
-  end
-
-  describe "build_workflow_context/2" do
-    test "extracts workflow name, current step, and step count" do
-      workflow = %Sacrum.Repo.Schemas.Workflow{
-        id: "wf-id",
-        name: "Task Workflow",
-        workflow_steps: [
-          %Sacrum.Repo.Schemas.WorkflowStep{name: "draft"},
-          %Sacrum.Repo.Schemas.WorkflowStep{name: "review"},
-          %Sacrum.Repo.Schemas.WorkflowStep{name: "done"}
-        ]
-      }
-
-      workflow_step = %Sacrum.Repo.Schemas.WorkflowStep{
-        id: "step-id",
-        name: "review",
-        goal: "Review the implementation",
-        config: %Sacrum.Repo.Schemas.WorkflowStep.Config.LlmInference{
-          output_schema: %{"type" => "string"}
-        },
-        workflow: workflow
-      }
-
-      task = %Sacrum.Repo.Schemas.Task{}
-
-      context = PromptContext.build_workflow_context(workflow_step, task)
-
-      assert context["name"] == "Task Workflow"
-      assert context["current_step"] == "review"
-      assert context["current_step_goal"] == "Review the implementation"
-      assert context["output_schema"] == %{"type" => "string"}
-      assert context["step_count"] == 3
-      # Verify all keys are strings
-      assert Enum.all?(Map.keys(context), &is_binary/1)
-    end
-
-    test "uses task.workflow if step.workflow is nil" do
-      task = %Sacrum.Repo.Schemas.Task{
-        workflow: %Sacrum.Repo.Schemas.Workflow{
-          id: "wf-id",
-          name: "Task Workflow",
-          workflow_steps: [
-            %Sacrum.Repo.Schemas.WorkflowStep{name: "step1"},
-            %Sacrum.Repo.Schemas.WorkflowStep{name: "step2"}
-          ]
-        }
-      }
-
-      workflow_step = %Sacrum.Repo.Schemas.WorkflowStep{
-        id: "step-id",
-        name: "step1",
-        goal: "First step",
-        workflow: nil
-      }
-
-      context = PromptContext.build_workflow_context(workflow_step, task)
-
-      assert context["name"] == "Task Workflow"
-      assert context["step_count"] == 2
-    end
-
-    test "returns empty map when workflow_step is nil" do
-      task = %Sacrum.Repo.Schemas.Task{workflow: nil}
-      context = PromptContext.build_workflow_context(nil, task)
-
-      assert context == %{}
-    end
-
-    test "returns empty map when no workflow is available" do
-      workflow_step = %Sacrum.Repo.Schemas.WorkflowStep{
-        id: "step-id",
-        name: "review",
-        goal: "Review",
-        workflow: nil
-      }
-
-      task = %Sacrum.Repo.Schemas.Task{workflow: nil}
-
-      context = PromptContext.build_workflow_context(workflow_step, task)
-
-      assert context == %{}
-    end
-
-    test "handles nil step name and goal" do
-      workflow = %Sacrum.Repo.Schemas.Workflow{
-        id: "wf-id",
-        name: "Workflow",
-        workflow_steps: []
-      }
-
-      workflow_step = %Sacrum.Repo.Schemas.WorkflowStep{
-        id: "step-id",
-        name: nil,
-        goal: nil,
-        workflow: workflow
-      }
-
-      task = %Sacrum.Repo.Schemas.Task{}
-
-      context = PromptContext.build_workflow_context(workflow_step, task)
-
-      assert context["current_step"] == ""
-      assert context["current_step_goal"] == ""
-    end
-  end
-
-  describe "build_context/3" do
-    test "all nested keys are strings for Liquid compatibility" do
-      task = %Sacrum.Repo.Schemas.Task{
-        id: "task-id",
-        title: "Task",
-        description: nil,
-        level: nil,
-        tags: [],
-        sections: [
-          %Sacrum.Repo.Schemas.TaskSection{section_type: "goal", content: "Test goal"}
-        ],
-        code_refs: [
-          %Sacrum.Repo.Schemas.CodeRef{
-            path: "test.ex",
-            line_start: 1,
-            line_end: 5,
-            name: "test_func",
-            description: "Test"
-          }
-        ]
-      }
-
-      execution_data = %{
-        previous: %{output: "output"},
-        history: [%{step_name: "draft", status: "completed"}]
-      }
-
-      workflow_step = %Sacrum.Repo.Schemas.WorkflowStep{
-        name: "draft",
-        goal: "Draft",
-        workflow: %Sacrum.Repo.Schemas.Workflow{
-          name: "WF",
-          workflow_steps: [%{}]
-        }
-      }
-
-      context = PromptContext.build_context(task, execution_data, workflow_step)
-
-      # Recursively check all keys are strings
+      assert context["execution"]["handoff"] == context["inputs"]["items"]
+      assert context["workflow"]["name"] == workflow.name
+      assert context["workflow"]["total_steps"] == 1
       assert all_keys_are_strings(context)
+      assert :ok == Execute.validate_context(context)
+    end
+  end
+
+  test "unsupported structs stay opaque and fail validation at the original path" do
+    unsupported = %URI{path: "/internal"}
+    context = PromptContext.build(%Task{}, %{inputs: %{items: [unsupported]}}, nil, %{})
+    assert context["inputs"]["items"] == [unsupported]
+    assert {:error, %{path: "$.context.inputs.items[0]"}} = Execute.validate_context(context)
+  end
+
+  property "only completions replace a named step's output across retries" do
+    command =
+      tuple({
+        member_of(["review", "implement"]),
+        member_of(~w(started completed failed cancelled waiting)),
+        one_of([constant(nil), boolean(), integer()])
+      })
+
+    check all(commands <- list_of(command, min_length: 1, max_length: 20)) do
+      Enum.reduce(commands, {[], %{}}, fn {step, status, value}, {history, model} ->
+        entry = %{step_name: step, status: status, typed_output: value}
+        history = [entry | history]
+
+        model =
+          if status == "completed", do: Map.put(model, step, %{"output" => value}), else: model
+
+        context = PromptContext.build(%Task{}, %{history: history}, nil, %{})
+        assert context["steps"] === model
+        {history, model}
+      end)
+    end
+  end
+
+  property "task projection groups ordered sections and normalizes optional references" do
+    section_names = [
+      {"testing_criterion", "testing_criteria"},
+      {"constraint", "constraints"},
+      {"goal", "goals"},
+      {"anti_pattern", "anti_patterns"},
+      {"assumption", "assumptions"},
+      {"checklist_item", "checklist_items"},
+      {"context", "context"},
+      {"current_behavior", "current_behavior"},
+      {"desired_behavior", "desired_behavior"},
+      {"failure_test", "failure_tests"},
+      {"custom", "custom"}
+    ]
+
+    text = one_of([constant(nil), string(:alphanumeric)])
+    line = one_of([constant(nil), positive_integer()])
+
+    task_attrs =
+      fixed_map(%{
+        id: constant("id"),
+        title: text,
+        description: text,
+        level: text,
+        worktree: text,
+        tags: one_of([constant(nil), list_of(string(:alphanumeric), max_length: 3)])
+      })
+
+    reference =
+      fixed_map(%{path: text, name: text, description: text, line_start: line, line_end: line})
+
+    check all(
+            attrs <- task_attrs,
+            sections <-
+              list_of(tuple({member_of(section_names), string(:printable)}), max_length: 12),
+            refs <- list_of(reference, max_length: 5),
+            sections_loaded? <- boolean(),
+            refs_loaded? <- boolean()
+          ) do
+      task = struct!(Task, attrs)
+
+      entries =
+        for {{kind, _}, content} <- sections,
+            do: %TaskSection{section_type: kind, content: content}
+
+      task = %{
+        task
+        | sections: if(sections_loaded?, do: entries, else: task.sections),
+          code_refs:
+            if(refs_loaded?, do: Enum.map(refs, &struct!(CodeRef, &1)), else: task.code_refs)
+      }
+
+      grouped =
+        Enum.group_by(
+          if(sections_loaded?, do: sections, else: []),
+          fn {{_, key}, _} -> key end,
+          &elem(&1, 1)
+        )
+
+      expected_refs =
+        for ref <- refs, refs_loaded? do
+          Map.reject(
+            %{
+              "path" => ref.path || "",
+              "line_start" => ref.line_start,
+              "line_end" => ref.line_end,
+              "name" => ref.name || "",
+              "description" => ref.description || ""
+            },
+            fn {_, v} -> is_nil(v) end
+          )
+        end
+
+      context = PromptContext.build_task_context(task)
+
+      assert context ==
+               Map.merge(grouped, %{
+                 "id" => "id",
+                 "title" => attrs.title || "",
+                 "description" => attrs.description || "",
+                 "level" => attrs.level || "",
+                 "worktree" => attrs.worktree || "",
+                 "tags" => attrs.tags || [],
+                 "code_refs" => expected_refs
+               })
+
+      assert :ok == Execute.validate_context(context)
+    end
+  end
+
+  property "execution projection distinguishes missing fields from JSON null and false" do
+    count = one_of([constant(nil), non_negative_integer()])
+    value = member_of([nil, false, true, 0, "output"])
+
+    check all(
+            runs <- count,
+            completed <- count,
+            failed <- count,
+            duration <- count,
+            previous? <- boolean(),
+            output <- value,
+            history <-
+              list_of(
+                tuple({member_of(["ok", nil]), member_of(["completed", nil]), value, count}),
+                max_length: 8
+              )
+          ) do
+      rows =
+        for {name, status, result, ms} <- history,
+            do: %{step_name: name, status: status, output: result, duration_ms: ms}
+
+      data = %{
+        history: rows,
+        run_count: runs,
+        completed_count: completed,
+        failed_count: failed,
+        duration_ms: duration
+      }
+
+      data = if previous?, do: Map.put(data, :previous, %{output: output}), else: data
+
+      expected_rows =
+        for {name, status, result, ms} <- history do
+          Map.reject(
+            %{
+              "step_name" => name || "",
+              "status" => status || "",
+              "output" => if(is_nil(result), do: "", else: result),
+              "duration_ms" => ms
+            },
+            fn {_, v} -> is_nil(v) end
+          )
+        end
+
+      expected = %{
+        "run_count" => runs || 0,
+        "completed_count" => completed || 0,
+        "failed_count" => failed || 0,
+        "history" => expected_rows
+      }
+
+      expected = if previous?, do: Map.put(expected, "previous_output", output), else: expected
+      expected = if duration, do: Map.put(expected, "duration_ms", duration), else: expected
+      assert PromptContext.build_execution_context(data) === expected
+    end
+  end
+
+  test "non-map execution data and absent steps yield empty contexts" do
+    for value <- [nil, "invalid"], do: assert(PromptContext.build_execution_context(value) == %{})
+    assert PromptContext.build_workflow_context(nil, %Task{}) == %{}
+  end
+
+  property "workflow metadata follows the step and counts loaded siblings of the same workflow" do
+    text = one_of([constant(nil), string(:alphanumeric)])
+
+    check all(
+            name <- text,
+            goal <- text,
+            schema <- member_of([nil, %{"type" => "object"}]),
+            count <- integer(1..5)
+          ) do
+      task_workflow = %Workflow{
+        id: "assigned",
+        name: "Assigned",
+        workflow_steps: List.duplicate(%WorkflowStep{}, count)
+      }
+
+      step_workflow = %Workflow{id: "assigned", name: "Step"}
+      loaded_step = %{step_workflow | workflow_steps: [%WorkflowStep{}, %WorkflowStep{}]}
+
+      for {task_assoc, assigned_count} <- [
+            {nil, 0},
+            {%Task{}.workflow, 0},
+            {task_workflow, count}
+          ],
+          {step_assoc, label, expected_count} <- [
+            {nil, nil, assigned_count},
+            {%WorkflowStep{}.workflow, nil, assigned_count},
+            {step_workflow, "Step", assigned_count},
+            {loaded_step, "Step", 2},
+            {%{step_workflow | id: "different"}, "Step", 0}
+          ] do
+        step = %WorkflowStep{
+          name: name,
+          goal: goal,
+          workflow: step_assoc,
+          config: %Execute{output_schema: schema}
+        }
+
+        result = PromptContext.build_workflow_context(step, %Task{workflow: task_assoc})
+        label = label || if(assigned_count > 0, do: "Assigned")
+
+        if label do
+          expected = %{
+            "name" => label,
+            "current_step" => name || "",
+            "current_step_goal" => goal || "",
+            "step_count" => expected_count,
+            "total_steps" => expected_count
+          }
+
+          assert result ==
+                   if(schema, do: Map.put(expected, "output_schema", schema), else: expected)
+        else
+          assert result == %{}
+        end
+      end
     end
   end
 

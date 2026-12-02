@@ -28,7 +28,6 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
     ExecutionPool,
     FSMData,
     OutputArtifact,
-    PromptRenderer,
     Retry,
     Scheduler,
     SessionBinding,
@@ -43,6 +42,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, Task, TaskRun, WorkflowStep}
   alias Sacrum.Repo.TaskHierarchy
+  alias Sacrum.Repo.Tasks
   alias Sacrum.Repo.TaskWorkflows
   alias Sacrum.Routing.RouteMode
 
@@ -191,7 +191,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
       "[TaskOrchestrator:#{task_id}] enter #{prev_state} -> :executing, step=#{data.task.current_step_id}"
     )
 
-    with {:ok, task} <- reload_task(data.task.id),
+    with {:ok, task} <- Tasks.get_for_rendering(data.task.id),
          {:ok, current_step} <- WorkflowGraph.get_current_step(data) do
       data = %{data | task: task}
 
@@ -715,14 +715,6 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   end
 
   defp update_current_execution(data, _status), do: data
-
-  @spec reload_task(binary()) :: {:ok, Task.t()} | {:error, :task_not_found}
-  defp reload_task(task_id) do
-    case Repo.get(Task, task_id) do
-      nil -> {:error, :task_not_found}
-      task -> {:ok, PromptRenderer.preload_for_rendering(task)}
-    end
-  end
 
   @spec dispatch_execution(FSMData.t(), Task.t(), struct()) :: fsm_transition()
   defp dispatch_execution(data, task, current_step) do

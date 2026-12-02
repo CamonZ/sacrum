@@ -2,7 +2,7 @@ defmodule Sacrum.Orchestrator.ExecuteDispatchTest do
   use Sacrum.DataCase, async: false
 
   alias Sacrum.Accounts
-  alias Sacrum.Orchestrator.{ExecutionDispatcher, ExecutionHistory, PromptContext, PromptRenderer}
+  alias Sacrum.Orchestrator.{ExecutionDispatcher, ExecutionHistory, PromptContext}
   alias Sacrum.Repo.Schemas.{StepExecution, Task, WorkflowStep}
   alias Sacrum.Repo.Schemas.WorkflowStep.Config
 
@@ -50,7 +50,7 @@ defmodule Sacrum.Orchestrator.ExecuteDispatchTest do
       })
 
     {:ok, task} = Repo.TaskWorkflows.assign_workflow(task, workflow)
-    task = PromptRenderer.preload_for_rendering(task)
+    task = Sacrum.Repo.Tasks.preload_for_rendering(task)
     Phoenix.PubSub.subscribe(Sacrum.PubSub, "daemon:#{daemon.id}")
     {:ok, task_run} = Accounts.TaskRuns.insert(user.id, project.id, task.id, %{status: :queued})
 
@@ -132,7 +132,7 @@ defmodule Sacrum.Orchestrator.ExecuteDispatchTest do
     task_artifact = attach(ctx, "task", ctx.task.id, "task_result")
     run_artifact = attach(ctx, "task_run", ctx.task_run.id, "run_result")
     prior_artifact = attach(ctx, "step_execution", prior.id, "prior_result")
-    task = Repo.get!(Task, ctx.task.id) |> PromptRenderer.preload_for_rendering()
+    task = Repo.get!(Task, ctx.task.id) |> Sacrum.Repo.Tasks.preload_for_rendering()
     handoff = %{"selected" => [false, nil, "", "{{ literal.data }}"], "nested" => %{"n" => 3}}
     candidate = %StepExecution{step_id: ctx.transform.id, handoff: handoff}
 
@@ -204,7 +204,7 @@ defmodule Sacrum.Orchestrator.ExecuteDispatchTest do
       })
 
     assert {:error, _} = Accounts.StepExecutions.update(prior, %{output: ~s({"changed":true})})
-    changed_task = Repo.get!(Task, task.id) |> PromptRenderer.preload_for_rendering()
+    changed_task = Repo.get!(Task, task.id) |> Sacrum.Repo.Tasks.preload_for_rendering()
     persisted = Repo.get!(StepExecution, execution.id)
     assert persisted.config == execution.config
 

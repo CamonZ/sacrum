@@ -11,7 +11,7 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
   alias Ecto.Adapters.SQL.Sandbox
   alias Sacrum.Accounts
   alias Sacrum.Accounts.SessionLogs.Ingestion
-  alias Sacrum.Orchestrator.{ExecutionDispatcher, FSMData, PromptRenderer}
+  alias Sacrum.Orchestrator.{ExecutionDispatcher, FSMData}
   alias Sacrum.Orchestrator.Routing.RouteStep
   alias Sacrum.Repo
 
@@ -948,7 +948,7 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
       {_workflow, step, _next_step} = create_workflow_with_steps(user, project)
       task = create_task(project, "CDC dispatched task", %{})
       {:ok, task_run} = TaskRuns.insert(user.id, project.id, task.id, %{status: :queued})
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
 
       :ok = subscribe_project(project.id)
 

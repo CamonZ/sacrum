@@ -389,7 +389,7 @@ defmodule SacrumWeb.DaemonChannelTest do
     {:ok, task} = Sacrum.Repo.TaskWorkflows.assign_workflow(task, workflow)
     {:ok, task_run} = Accounts.TaskRuns.insert(user.id, project.id, task.id, %{status: :queued})
 
-    task = Sacrum.Orchestrator.PromptRenderer.preload_for_rendering(task)
+    task = Sacrum.Repo.Tasks.preload_for_rendering(task)
     step = Sacrum.Repo.preload(step, :workflow)
     {:ok, execution} = ExecutionDispatcher.create_and_dispatch(task, step, task_run)
     execution_id = execution.id

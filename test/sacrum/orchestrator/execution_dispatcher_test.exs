@@ -5,7 +5,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
     only: [create_user: 0, create_project: 1, create_workflow: 2]
 
   alias Sacrum.Accounts
-  alias Sacrum.Orchestrator.{ExecutionDispatcher, PromptRenderer}
+  alias Sacrum.Orchestrator.ExecutionDispatcher
 
   defp create_step(user, workflow, attrs) do
     user
@@ -135,7 +135,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       task = create_task(ctx.user, ctx.project)
       task = assign_workflow(task, ctx.workflow)
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
       subscribe_to_daemon(task)
 
       {:ok, exec} = create_and_dispatch(ctx, task, step)
@@ -201,12 +201,15 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
     test "renders {{ task.title }} in step prompt", ctx do
       step =
         create_step(ctx.user, ctx.workflow, %{
-          "config" => %{"prompt" => "Working on: {{ task.title }}"}
+          "config" => %{
+            "prompt" =>
+              "Working on: {{ task.title }} ({{ workflow.total_steps }}/{{ workflow.step_count }})"
+          }
         })
 
       task = create_task(ctx.user, ctx.project)
       task = assign_workflow(task, ctx.workflow)
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
       _execution = create_previous_execution(ctx.user, task, step)
 
       subscribe_to_daemon(task)
@@ -218,7 +221,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
         payload: %{prompt: prompt}
       }
 
-      assert prompt == "Working on: Test Task"
+      assert prompt == "Working on: Test Task (1/1)"
     end
 
     test "renders project and task artifact IDs and persists/broadcasts the same prompt", ctx do
@@ -248,7 +251,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
           %{subject_type: "task", subject_id: task.id, logical_name: "result"}
         )
 
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
 
       assert [%{id: artifact_id, logical_name: "result"}] =
                Accounts.Artifacts.list_identities_for_subject(
@@ -292,7 +295,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
           %{subject_type: "task_run", subject_id: task_run.id, logical_name: "result"}
         )
 
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
       subscribe_to_daemon(task)
 
       {:ok, dispatched} =
@@ -318,7 +321,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       task = create_task(ctx.user, ctx.project)
       task = assign_workflow(task, ctx.workflow)
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
       _execution = create_previous_execution(ctx.user, task, step)
 
       subscribe_to_daemon(task)
@@ -362,7 +365,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       # Force-reload from DB to pick up the newly inserted sections
       task = Sacrum.Repo.get!(Sacrum.Repo.Schemas.Task, task.id)
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
       _execution = create_previous_execution(ctx.user, task, step)
 
       subscribe_to_daemon(task)
@@ -388,7 +391,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       task = create_task(ctx.user, ctx.project)
       task = assign_workflow(task, ctx.workflow)
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
       _execution = create_previous_execution(ctx.user, task, step)
 
       subscribe_to_daemon(task)
@@ -411,7 +414,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       task = create_task(ctx.user, ctx.project)
       task = assign_workflow(task, ctx.workflow)
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
       _execution = create_previous_execution(ctx.user, task, step)
 
       subscribe_to_daemon(task)
@@ -473,7 +476,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       _current_exec = create_previous_execution(ctx.user, task, step, task_run)
 
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
 
       subscribe_to_daemon(task)
 
@@ -499,7 +502,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
       task = create_task(ctx.user, ctx.project)
       task = assign_workflow(task, ctx.workflow)
       task_run = create_task_run(ctx, task)
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
 
       _execution = create_previous_execution(ctx.user, task, step, task_run)
 
@@ -551,7 +554,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       _current = create_previous_execution(ctx.user, task, step, task_run)
 
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
 
       subscribe_to_daemon(task)
 
@@ -569,12 +572,12 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
     test "handoff passed to create_and_dispatch is available in context", ctx do
       step =
         create_step(ctx.user, ctx.workflow, %{
-          "config" => %{"prompt" => "Handoff context: {{ execution.handoff | json_encode }}"}
+          "config" => %{"prompt" => "Handoff context: {{ execution.handoff.routing_key }}"}
         })
 
       task = create_task(ctx.user, ctx.project)
       task = assign_workflow(task, ctx.workflow)
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
 
       subscribe_to_daemon(task)
 
@@ -588,7 +591,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
         payload: %{prompt: prompt}
       }
 
-      assert String.contains?(prompt, "routing_key")
+      assert prompt == "Handoff context: user_approved"
     end
   end
 
@@ -638,7 +641,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       _current_exec = create_previous_execution(ctx.user, task, current_step, task_run)
 
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
 
       subscribe_to_daemon(task)
 
@@ -681,7 +684,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       _current_exec = create_previous_execution(ctx.user, task, current_step, task_run)
 
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
 
       subscribe_to_daemon(task)
 
@@ -736,7 +739,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       _current_exec = create_previous_execution(ctx.user, task, current_step, task_run)
 
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
 
       subscribe_to_daemon(task)
 
@@ -798,7 +801,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       _current_exec = create_previous_execution(ctx.user, task, current_step, task_run)
 
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
 
       subscribe_to_daemon(task)
 
@@ -853,7 +856,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       _current_exec = create_previous_execution(ctx.user, task, current_step, task_run)
 
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
 
       subscribe_to_daemon(task)
 
@@ -896,7 +899,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       _current_exec = create_previous_execution(ctx.user, task, current_step, task_run)
 
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
 
       subscribe_to_daemon(task)
 
@@ -1021,7 +1024,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
   end
 
   defp dispatch_prompt(ctx, task, step, task_run) do
-    task = PromptRenderer.preload_for_rendering(task)
+    task = Sacrum.Repo.Tasks.preload_for_rendering(task)
     subscribe_to_daemon(task)
 
     {:ok, _exec} = create_and_dispatch_with_run(ctx, task, step, task_run)
@@ -1040,7 +1043,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
     test "attaches execution to TaskRun and moves the run to executing", ctx do
       step = create_step(ctx.user, ctx.workflow, %{})
       task = create_task(ctx.user, ctx.project) |> assign_workflow(ctx.workflow)
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
       task_run = create_task_run(ctx, task)
 
       subscribe_to_daemon(task)
@@ -1059,7 +1062,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
     test "marks TaskRun failed when dispatch fails after run creation", ctx do
       step = create_step(ctx.user, ctx.workflow, %{})
       task = create_task(ctx.user, ctx.project) |> assign_workflow(ctx.workflow)
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
       task_run = create_task_run(ctx, task)
 
       invalid_step = %{step | id: Ecto.UUID.generate()}
@@ -1082,7 +1085,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
 
       task = create_task(ctx.user, ctx.project) |> assign_workflow(ctx.workflow)
 
-      task = PromptRenderer.preload_for_rendering(task)
+      task = Sacrum.Repo.Tasks.preload_for_rendering(task)
       subscribe_to_daemon(task)
 
       {:ok, dispatched} = create_and_dispatch(ctx, task, step)
