@@ -5,7 +5,7 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
   A `human_input` step parks the active TaskRun with a waiting StepExecution
   whose config holds the step config with its `question` rendered. The
   response is supplied later through `resume/3`, or by attaching the config's
-  `artifact` to that StepExecution (`complete_from_artifact/3`), validated
+  `artifact` to that StepExecution. The response is validated
   against that config's `output_schema`, stored on that StepExecution, and then
   the same TaskRun is scheduled to continue through the normal workflow
   transition path.
@@ -15,12 +15,11 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
 
   require Logger
 
-  alias Sacrum.Accounts
+  alias Ecto.Multi
 
   alias Sacrum.Orchestrator.{
     ExecutionConfig,
     ExecutionHistory,
-    ExecutionPool,
     FSMData,
     OutputValidator,
     PromptContext,
@@ -30,28 +29,31 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
   alias Sacrum.Orchestrator.Routing.HumanInput.Draft
   alias Sacrum.Orchestrator.TaskRuns.{Lookup, StateTransitions}
   alias Sacrum.Repo
-  alias Sacrum.Repo.Schemas.{ArtifactLink, StepExecution, Task, TaskRun, WorkflowStep}
+  alias Sacrum.Repo.Schemas.{StepExecution, Task, TaskRun, WorkflowStep}
   alias Sacrum.Repo.Schemas.WorkflowStep.Config
+  alias Sacrum.Repo.Schemas.WorkflowStep.Config.HumanInput, as: GateConfig
   alias Sacrum.Repo.Tasks
   alias Sacrum.Tasks.Status
+
+  @dialyzer {:no_opaque, resume: 3, commit_waiting_state: 6}
 
   @type resume_result :: {:ok, StepExecution.t()} | {:error, term()}
 
   @spec handle_entry(FSMData.t(), Task.t(), WorkflowStep.t()) ::
-          {:parked, FSMData.t()} | {:error, FSMData.t()}
+          {:parked | :stale_cursor | :error, FSMData.t(), [{:release_slot, term()}]}
   def handle_entry(%FSMData{} = data, %Task{} = task, %WorkflowStep{} = step) do
     task_id = task.id
-    step = Repo.preload(step, :workflow)
+    effects = if data.slot_id, do: [{:release_slot, data.slot_id}], else: []
 
     with {:ok, task_run} <-
            Lookup.fetch_for_task(data.user_id, data.project_id, task.id, data.task_run_id),
          {:ok, config} <- render_config(data, task, step, task_run),
-         {:ok, %{execution: execution}} <- enter_waiting_state(data, task, step, task_run, config) do
+         draft = load_seeded_draft(config, task_run.id, step.id),
+         {:ok, %{execution: execution}} <-
+           commit_waiting_state(data, task, step, task_run, config, draft) do
       Logger.info(
         "[TaskOrchestrator:#{task_id}] Entered human_input step=#{step.id} execution=#{execution.id}"
       )
-
-      ExecutionPool.release_slot(data.slot_id)
 
       {:parked,
        %{
@@ -60,100 +62,157 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
            slot_id: nil,
            pending_handoff: nil,
            pending_session: nil
-       }}
+       }, effects}
     else
+      {:error, :stale_cursor} ->
+        {:stale_cursor, %{data | slot_id: nil}, effects}
+
       {:error, reason} ->
         Logger.error(
           "[TaskOrchestrator:#{task_id}] Failed to enter human_input: #{inspect(reason)}"
         )
 
-        ExecutionPool.release_slot(data.slot_id)
-        {:error, %{data | slot_id: nil}}
+        {:error, %{data | slot_id: nil}, effects}
     end
   end
 
   @spec resume(binary(), binary(), term()) :: resume_result()
   def resume(user_id, execution_id, output)
       when is_binary(user_id) and is_binary(execution_id) do
-    with {:ok, %{execution: completed, task_run: task_run}} <-
-           complete(user_id, execution_id, output),
-         :ok <- schedule_resumed_run(completed.task_id, task_run.id) do
-      {:ok, completed}
+    case Multi.new()
+         |> append_completion_multi(user_id, execution_id, {:response, output})
+         |> Repo.transaction() do
+      {:ok, %{completion: %{execution: execution} = completion}} ->
+        schedule_resumed_run(completion)
+        {:ok, execution}
+
+      {:error, _, reason, _} ->
+        {:error, reason}
     end
   end
 
-  @doc """
-  Resolves a gate from an artifact link inserted in the caller's transaction.
+  @type completion_input ::
+          :draft
+          | {:response, term()}
+          | {:artifact, binary(), String.t(), String.t()}
 
-  A link resolves a gate when it targets a human_input StepExecution under the
-  logical name that execution's config names as its `artifact`. The body is
-  decoded as JSON and completes the execution as `resume/3` would, without
-  scheduling: the caller schedules with `schedule_resumed_run/2` after commit.
-  Returns `{:ok, nil}` for links that do not target a gate.
-  """
-  @spec complete_from_artifact(binary(), ArtifactLink.t(), String.t()) ::
-          {:ok, %{execution: StepExecution.t(), task_run: TaskRun.t()} | nil}
-          | {:error, term()}
-  def complete_from_artifact(
-        user_id,
-        %ArtifactLink{subject_type: "step_execution", logical_name: logical_name} = link,
-        body
-      )
-      when is_binary(user_id) and is_binary(logical_name) and is_binary(body) do
-    case fetch_locked_gate_execution(user_id, link) do
-      nil ->
-        {:ok, nil}
+  @doc "Locks the run and its execution once, then atomically consumes a waiting response."
+  @spec append_completion_multi(Multi.t(), binary(), binary(), completion_input()) :: Multi.t()
+  def append_completion_multi(multi, user_id, execution_id, input) do
+    multi
+    |> Multi.run(:locked_gate, fn _, _ -> lock_gate(user_id, execution_id, input) end)
+    |> Multi.run(:completion, fn repo, %{locked_gate: execution} ->
+      complete_locked(repo, execution, input)
+    end)
+  end
 
-      execution ->
-        with :ok <- ensure_awaiting_response(execution),
-             {:ok, output} <- decode_artifact_body(body) do
-          complete(user_id, execution.id, output)
-        end
+  @doc "Locks an owned gate for mutation and checks both waiting cursors."
+  @spec fetch_locked_waiting(binary(), binary()) :: {:ok, StepExecution.t()} | {:error, atom()}
+  def fetch_locked_waiting(user_id, execution_id) do
+    with {:ok, execution} <- lock_gate(user_id, execution_id, :draft),
+         :ok <- ensure_awaiting_response(execution) do
+      {:ok, execution}
     end
   end
 
-  def complete_from_artifact(_user_id, %ArtifactLink{}, _body), do: {:ok, nil}
-
-  @doc """
-  Starts the TaskRun a completed human_input execution queued.
-  """
-  @spec schedule_resumed_run(binary(), binary()) :: :ok | {:error, term()}
-  def schedule_resumed_run(task_id, task_run_id) do
-    case Scheduler.schedule_task_run(task_id, task_run_id) do
-      :ok -> :ok
-      {:error, :orchestrator_already_running} -> :ok
-      {:error, reason} -> {:error, {:resume_schedule_failed, reason, task_run_id}}
-    end
-  end
-
-  # Validates the response and completes the waiting execution, queueing its
-  # TaskRun. Joins the caller's transaction when there is one.
-  @spec complete(binary(), binary(), term()) ::
-          {:ok, %{execution: StepExecution.t(), task_run: TaskRun.t()}} | {:error, term()}
-  defp complete(user_id, execution_id, output) do
-    with {:ok, execution} <- fetch_resume_execution(user_id, execution_id),
-         {:ok, output_schema} <- human_input_output_schema(execution),
-         {:ok, encoded_output} <- validate_and_encode_output(output, output_schema) do
-      Accounts.StepExecutions.complete_waiting_human_input(user_id, execution_id, encoded_output)
-    end
-  end
-
-  # The gate's config is read from the execution, so a step edited after the
-  # run parked does not change which artifact resolves it.
-  @spec fetch_locked_gate_execution(binary(), ArtifactLink.t()) :: StepExecution.t() | nil
-  defp fetch_locked_gate_execution(user_id, %ArtifactLink{} = link) do
+  defp lock_gate(user_id, execution_id, {:artifact, project_id, name, _body}) do
     query =
       from(e in StepExecution,
-        where:
-          e.user_id == ^user_id and e.project_id == ^link.project_id and
-            e.id == ^link.subject_id and e.step_type == ^:human_input
+        where: e.id == ^execution_id and e.user_id == ^user_id and e.project_id == ^project_id,
+        where: e.step_type == :human_input
       )
 
-    with %StepExecution{} = execution <- Repo.StepExecutions.lock_with_task_run(query),
-         true <- WorkflowStep.config_value(execution, :artifact) == link.logical_name do
-      execution
+    case Repo.StepExecutions.lock_with_task_run(query) do
+      %StepExecution{config: %GateConfig{artifact: ^name}} = execution -> {:ok, execution}
+      _ -> {:ok, nil}
+    end
+  end
+
+  defp lock_gate(user_id, execution_id, _input) do
+    query = from(e in StepExecution, where: e.id == ^execution_id and e.user_id == ^user_id)
+
+    case Repo.StepExecutions.lock_with_task_run(query) do
+      nil -> {:error, :not_found}
+      %StepExecution{step_type: :human_input} = execution -> {:ok, execution}
+      %StepExecution{} -> {:error, :not_human_input_execution}
+    end
+  end
+
+  # A project artifact may attach to an execution without resolving a gate.
+  defp complete_locked(_repo, nil, {:artifact, _, _, _}), do: {:ok, nil}
+
+  defp complete_locked(repo, execution, input) do
+    with :ok <- ensure_awaiting_response(execution),
+         {:ok, body} <- validated_body(execution, input),
+         {:ok, completed} <-
+           repo.update(
+             StepExecution.update_changeset(execution, %{status: "completed", output: body})
+           ),
+         {:ok, queued} <-
+           repo.update(StateTransitions.queued_changeset(execution.task_run, execution.id)) do
+      {:ok, %{execution: completed, task_run: queued}}
+    end
+  end
+
+  # Direct callers may supply atom keys and other Jason-encodable Elixir terms.
+  # Validate the normalized JSON value and retain its original encoding.
+  defp validated_body(execution, {:response, output}) do
+    with {:ok, body} <- Jason.encode(output),
+         {:ok, value} <- Jason.decode(body),
+         :ok <- validate(value, WorkflowStep.output_schema(execution)) do
+      {:ok, body}
     else
-      _not_a_gate -> nil
+      {:error, {:invalid_human_input, _}} = error -> error
+      {:error, reason} -> {:error, {:invalid_json_compatible_output, reason}}
+    end
+  end
+
+  defp validated_body(execution, input) do
+    with {:ok, value} <- response_value(execution, input),
+         :ok <- validate(value, WorkflowStep.output_schema(execution)) do
+      Jason.encode(value)
+    end
+  end
+
+  defp response_value(execution, :draft), do: Draft.submission(execution)
+  defp response_value(_, {:artifact, _, _, body}), do: decode_body(body)
+
+  defp decode_body(body) do
+    case Jason.decode(body) do
+      {:ok, value} -> {:ok, value}
+      {:error, reason} -> {:error, {:invalid_human_input_json, reason}}
+    end
+  end
+
+  defp validate(value, schema) do
+    case OutputValidator.validate_output(value, schema) do
+      :ok ->
+        :ok
+
+      {:error, {:validation_failed, errors}} ->
+        {:error,
+         {:invalid_human_input,
+          {:validation_failed, Enum.map(errors, &OutputValidator.format_error/1)}}}
+
+      {:error, reason} ->
+        {:error, {:invalid_human_input, reason}}
+    end
+  end
+
+  @doc "Schedules a committed response. A scheduling failure leaves the run durably queued."
+  @spec schedule_resumed_run(map()) :: :ok
+  def schedule_resumed_run(%{execution: execution, task_run: task_run}) do
+    case Scheduler.schedule_task_run(execution.task_id, task_run.id) do
+      :ok ->
+        :ok
+
+      {:error, :orchestrator_already_running} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.error(
+          "Failed to schedule queued human_input run=#{task_run.id}: #{inspect(reason)}"
+        )
     end
   end
 
@@ -173,54 +232,6 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
 
   def ensure_awaiting_response(%StepExecution{}),
     do: {:error, :human_input_execution_not_waiting}
-
-  @spec decode_artifact_body(String.t()) :: {:ok, term()} | {:error, term()}
-  defp decode_artifact_body(body) do
-    case Jason.decode(body) do
-      {:ok, decoded} -> {:ok, decoded}
-      {:error, reason} -> {:error, {:invalid_human_input_json, reason}}
-    end
-  end
-
-  @spec fetch_resume_execution(binary(), binary()) ::
-          {:ok, StepExecution.t()} | {:error, :not_found}
-  defp fetch_resume_execution(user_id, execution_id) do
-    Accounts.StepExecutions.get_by(user_id,
-      conditions: [id: execution_id],
-      preloads: [:step]
-    )
-  end
-
-  # The execution's own config is read, so editing the step does not change
-  # what a parked gate accepts. A missing config means no schema.
-  @spec human_input_output_schema(StepExecution.t()) :: {:ok, map() | nil} | {:error, term()}
-  defp human_input_output_schema(
-         %StepExecution{step: %WorkflowStep{step_type: :human_input}} = execution
-       ),
-       do: {:ok, WorkflowStep.output_schema(execution)}
-
-  defp human_input_output_schema(%StepExecution{}), do: {:error, :not_human_input_execution}
-
-  @spec validate_and_encode_output(term(), map() | nil) :: {:ok, String.t()} | {:error, term()}
-  defp validate_and_encode_output(output, output_schema) do
-    with {:ok, encoded} <- Jason.encode(output),
-         {:ok, _value} <- OutputValidator.decode_and_validate(encoded, output_schema) do
-      {:ok, encoded}
-    else
-      {:error, error}
-      when is_struct(error, Jason.DecodeError) or is_struct(error, Jason.EncodeError) or
-             is_struct(error, Protocol.UndefinedError) ->
-        {:error, {:invalid_json_compatible_output, error}}
-
-      {:error, {:validation_failed, errors}} ->
-        {:error,
-         {:invalid_human_input,
-          {:validation_failed, Enum.map(errors, &OutputValidator.format_error/1)}}}
-
-      {:error, reason} ->
-        {:error, {:invalid_human_input, reason}}
-    end
-  end
 
   # Renders the step config with the same context as an llm_inference prompt,
   # plus the current-inclusive visit count of this step.
@@ -256,63 +267,52 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
     Repo.aggregate(Repo.StepExecutions.completed_visits(task, step.id), :count) + 1
   end
 
-  @spec enter_waiting_state(
-          FSMData.t(),
-          Task.t(),
-          WorkflowStep.t(),
-          TaskRun.t(),
-          Config.t()
-        ) ::
-          {:ok, map()} | {:error, term()}
-  defp enter_waiting_state(data, task, step, task_run, config) do
-    Repo.transaction(fn -> commit_waiting_state(data, task, step, task_run, config) end)
-  end
+  defp commit_waiting_state(data, task, step, snapshot, config, draft) do
+    Multi.new()
+    |> Multi.run(:locked_run, fn _, _ -> lock_entry_cursor(snapshot) end)
+    |> Multi.insert(:execution, fn %{locked_run: run} ->
+      changeset =
+        data
+        |> waiting_execution_changeset(task, step, run)
+        |> StepExecution.put_config(config)
 
-  @spec commit_waiting_state(
-          FSMData.t(),
-          Task.t(),
-          WorkflowStep.t(),
-          TaskRun.t(),
-          Config.t()
-        ) :: map()
-  defp commit_waiting_state(data, task, step, snapshot, config) do
-    with {:ok, task_run} <- Lookup.fetch_locked(snapshot.id),
-         {:ok, execution} <-
-           data
-           |> waiting_execution_changeset(task, step, task_run)
-           |> StepExecution.put_config(config)
-           |> put_seeded_draft(config, task_run, step)
-           |> Repo.insert(),
-         {:ok, updated_task_run} <-
-           task_run
-           |> StateTransitions.waiting_changeset(execution.id)
-           |> Repo.update(),
-         {:ok, updated_task} <- Repo.update(Status.changeset(task)) do
-      %{execution: execution, task_run: updated_task_run, task: updated_task}
-    else
-      {:error, reason} -> Repo.rollback(reason)
+      if map_size(draft) == 0, do: changeset, else: StepExecution.put_draft(changeset, draft)
+    end)
+    |> Multi.update(:task_run, fn %{locked_run: run, execution: execution} ->
+      StateTransitions.waiting_changeset(run, execution.id)
+    end)
+    |> Multi.update(:task, Status.changeset(task))
+    |> Repo.transaction()
+    |> case do
+      {:ok, changes} -> {:ok, changes}
+      {:error, _, reason, _} -> {:error, reason}
     end
   end
 
-  # A loop-back starts from the previous attempt's response, so the user
-  # revises it instead of starting over.
-  @spec put_seeded_draft(Ecto.Changeset.t(), Config.t(), TaskRun.t(), WorkflowStep.t()) ::
-          Ecto.Changeset.t()
-  defp put_seeded_draft(changeset, config, task_run, step) do
-    previous_output =
-      Repo.one(
-        from(e in StepExecution,
-          where:
-            e.task_run_id == ^task_run.id and e.step_id == ^step.id and e.status == "completed",
-          order_by: [desc: e.inserted_at, desc: e.id],
-          limit: 1,
-          select: e.output
-        )
-      )
+  # Config and seed were prepared against this cursor before taking the lock.
+  defp lock_entry_cursor(%TaskRun{id: id, status: status, latest_step_execution_id: cursor}) do
+    case Lookup.fetch_locked(id) do
+      {:ok, %TaskRun{status: ^status, latest_step_execution_id: ^cursor} = run} -> {:ok, run}
+      {:ok, _advanced} -> {:error, :stale_cursor}
+      {:error, _} = error -> error
+    end
+  end
 
-    case Draft.seed(config, previous_output) do
-      draft when map_size(draft) == 0 -> changeset
-      draft -> StepExecution.put_draft(changeset, draft)
+  defp load_seeded_draft(config, run_id, step_id) do
+    if GateConfig.draftable?(config) do
+      previous_output =
+        Repo.one(
+          from(e in StepExecution,
+            where: e.task_run_id == ^run_id and e.step_id == ^step_id and e.status == "completed",
+            order_by: [desc: e.inserted_at, desc: e.id],
+            limit: 1,
+            select: e.output
+          )
+        )
+
+      Draft.seed(config, previous_output)
+    else
+      %{}
     end
   end
 

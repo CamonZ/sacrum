@@ -6,9 +6,11 @@ defmodule Sacrum.Orchestrator.RecoveryConcurrencyTest do
 
   alias Ecto.Adapters.SQL.Sandbox
   alias Sacrum.Accounts
+  alias Sacrum.OrchestratorFixtures, as: Fixtures
+  alias Sacrum.Orchestrator.Routing.HumanInput
   alias Sacrum.Orchestrator.ExecutionDispatcher
   alias Sacrum.Repo
-  alias Sacrum.Repo.Schemas.{StepExecution, TaskRun}
+  alias Sacrum.Repo.Schemas.{Artifact, ArtifactLink, StepExecution, TaskRun}
 
   test "overlapping reconcilers share an attempt and only one terminal report wins" do
     {task, step, run} = committed(&create_workflow/0)
@@ -109,6 +111,164 @@ defmodule Sacrum.Orchestrator.RecoveryConcurrencyTest do
 
       assert Repo.reload!(run).ended_at == failed.ended_at
     end)
+  end
+
+  for delivery <- [:draft, :artifact, :resume] do
+    test "#{delivery} completion waiting behind stop rejects the response atomically" do
+      {user, run, gate} = committed(&waiting_gate/0)
+      supervisor = start_supervised!({Task.Supervisor, []})
+
+      assert {{:ok, :stopped}, {:error, :human_input_execution_not_waiting}} =
+               overlap(
+                 supervisor,
+                 TaskRun,
+                 run.id,
+                 fn -> Sacrum.Orchestrator.stop(run.task_id) end,
+                 fn -> deliver(unquote(delivery), user, gate) end
+               )
+
+      committed(fn ->
+        assert %{status: :stopped} = Repo.reload!(run)
+        assert %{status: "cancelled", output: nil, draft: %{"ok" => true}} = Repo.reload!(gate)
+        refute Repo.exists?(from a in Artifact, where: a.project_id == ^gate.project_id)
+        refute Repo.exists?(from l in ArtifactLink, where: l.subject_id == ^gate.id)
+      end)
+    end
+  end
+
+  test "resume rechecks which attempt the run is waiting on after acquiring its lock" do
+    {user, run, gate} = committed(&waiting_gate/0)
+    supervisor = start_supervised!({Task.Supervisor, []})
+
+    advance_cursor = fn ->
+      {:ok, newer} =
+        Accounts.StepExecutions.insert(user.id, %{
+          project_id: gate.project_id,
+          workflow_id: gate.workflow_id,
+          step_id: gate.step_id,
+          step_name: gate.step_name,
+          task_id: gate.task_id,
+          task_run_id: run.id,
+          status: "waiting"
+        })
+
+      Repo.update!(TaskRun.update_changeset(run, %{latest_step_execution_id: newer.id}))
+      newer.id
+    end
+
+    assert {latest, {:error, :human_input_execution_not_waiting}} =
+             overlap(supervisor, TaskRun, run.id, advance_cursor, fn ->
+               deliver(:resume, user, gate)
+             end)
+
+    committed(fn ->
+      assert %{status: :waiting, latest_step_execution_id: ^latest} = Repo.reload!(run)
+      assert %{status: "waiting", output: nil} = Repo.reload!(gate)
+    end)
+  end
+
+  test "an entry with a stale seed cannot park the run after another gate visit" do
+    {data, step, first} =
+      committed(fn ->
+        {user, run, first} = waiting_gate()
+
+        {:ok, _} =
+          complete_visit_response(user.id, first.id, true)
+
+        first = Repo.preload(first, [:step, :task])
+
+        data = %Sacrum.Orchestrator.FSMData{
+          user_id: user.id,
+          project_id: first.project_id,
+          task: first.task,
+          task_run_id: run.id,
+          slot_id: 1
+        }
+
+        {data, first.step, first}
+      end)
+
+    supervisor = start_supervised!({Task.Supervisor, []})
+    enter = fn -> HumanInput.handle_entry(data, data.task, step) end
+
+    # A full visit returns the run to queued. Only the cursor reveals that
+    # the contender rendered its config and seeded from the previous visit.
+    complete_visit = fn ->
+      {:parked, %{current_execution_id: id}, _} = enter.()
+
+      {:ok, _} =
+        complete_visit_response(data.user_id, id, false)
+
+      id
+    end
+
+    assert {latest, {:stale_cursor, %{slot_id: nil}, [{:release_slot, 1}]}} =
+             overlap(supervisor, TaskRun, data.task_run_id, complete_visit, enter)
+
+    committed(fn ->
+      assert %{status: :queued, latest_step_execution_id: ^latest} =
+               Repo.get!(TaskRun, data.task_run_id)
+
+      ids =
+        Repo.all(from e in StepExecution, where: e.task_run_id == ^data.task_run_id, select: e.id)
+
+      assert Enum.sort(ids) == Enum.sort([first.id, latest])
+    end)
+  end
+
+  defp complete_visit_response(user_id, id, answer) do
+    Ecto.Multi.new()
+    |> HumanInput.append_completion_multi(user_id, id, {:response, %{"ok" => answer}})
+    |> Repo.transaction()
+  end
+
+  defp deliver(:draft, user, gate), do: HumanInput.Draft.submit(user.id, gate.id)
+  defp deliver(:resume, user, gate), do: HumanInput.resume(user.id, gate.id, %{"ok" => true})
+
+  defp deliver(:artifact, user, gate) do
+    Accounts.Artifacts.create_and_link(
+      user.id,
+      gate.project_id,
+      %{filename: "answer.json", body: ~s({"ok":true})},
+      %{subject_type: "step_execution", subject_id: gate.id, logical_name: "answer"}
+    )
+  end
+
+  defp waiting_gate do
+    user = Fixtures.create_user()
+    on_exit(fn -> committed(fn -> Repo.delete!(user) end) end)
+    project = Fixtures.create_project(user)
+    workflow = Fixtures.create_workflow(user, project)
+
+    step =
+      Fixtures.create_step(user, workflow, %{
+        step_type: "human_input",
+        config: %{
+          "artifact" => "answer",
+          "output_schema" => %{
+            "type" => "object",
+            "properties" => %{"ok" => %{"type" => "boolean"}},
+            "required" => ["ok"]
+          }
+        }
+      })
+
+    task = Fixtures.create_task(user, project, workflow)
+    run = Fixtures.create_task_run(user, task)
+
+    gate =
+      Fixtures.create_step_execution(user, task, workflow, step, %{
+        "task_run_id" => run.id,
+        "status" => "waiting"
+      })
+
+    run =
+      Repo.update!(
+        TaskRun.update_changeset(run, %{status: :waiting, latest_step_execution_id: gate.id})
+      )
+
+    {:ok, %{complete: true}} = HumanInput.Draft.set(user.id, gate.id, %{"ok" => true})
+    {user, run, gate}
   end
 
   defp create_workflow do
