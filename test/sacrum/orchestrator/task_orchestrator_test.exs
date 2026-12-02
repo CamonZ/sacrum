@@ -1451,7 +1451,9 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
 
       child_step =
         create_step(user, child_workflow, %{
-          name: "child_step",
+          name: "Review",
+          step_type: "human_input",
+          config: %{question: "Continue?"},
           step_order: 1
         })
 
@@ -1460,19 +1462,14 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       child_task = create_child_task(user, project, parent_task)
       child_task = assign_workflow_to_task(child_task, child_workflow)
 
-      Repo.insert(%StepExecution{
-        task_id: child_task.id,
-        workflow_id: child_workflow.id,
-        step_id: child_step.id,
-        step_name: child_step.name,
-        status: "waiting",
-        user_id: user.id,
-        project_id: project.id
-      })
-
-      # Start parent
       pid = start_orchestrator!(parent_task, user)
       await_exit(pid)
+      await_registered_exit(child_task)
+      child_run = latest_task_run(child_task.id)
+      assert child_run.status == :waiting
+
+      assert Repo.get!(StepExecution, child_run.latest_step_execution_id).step_type ==
+               :human_input
 
       # Complete the child (but it still has waiting execution)
       {:ok, _} =
@@ -1874,8 +1871,44 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       assert Repo.all(from(tr in TaskRun, where: tr.task_id == ^child_task.id)) == []
     end
 
+    test "direct restart of a satisfied parked run advances through a second wait" do
+      user = create_user()
+      project = create_project(user)
+      workflow = create_workflow(user, project)
+      first = create_wait_children_step(user, workflow)
+      second = create_wait_children_step(user, workflow, %{name: "second wait", step_order: 2})
+      finish = create_step(user, workflow, %{name: "finish", step_type: "finish", step_order: 3})
+      create_transition(user, first, second)
+      create_transition(user, second, finish)
+      {:ok, workflow} = Accounts.Workflows.update(workflow, %{initial_step_id: first.id})
+      parent = create_task(user, project) |> assign_workflow_to_task(workflow)
+      child = create_child_task(user, project, parent) |> assign_workflow_to_task(workflow)
+      {:ok, run} = Accounts.TaskRuns.insert(user.id, project.id, parent.id)
+
+      data = %FSMData{
+        user_id: user.id,
+        project_id: project.id,
+        task: parent,
+        task_run_id: run.id,
+        steps: %{first.id => first}
+      }
+
+      assert {:stop_parent, _, _} = WaitChildren.handle_wait_children_entry(data)
+      assert Repo.reload!(run).status == :waiting
+      Repo.update!(Ecto.Changeset.change(child, completed_at: DateTime.utc_now()))
+      parent |> start_orchestrator!(user, task_run_id: run.id) |> await_exit()
+      assert Repo.reload!(parent).current_step_id == finish.id
+      assert Repo.reload!(run).status == :completed
+    end
+
     test "restart after satisfied wait_children entry completes the recorded execution once" do
-      %{user: user, project: project, parent_task: parent_task, final_step: final_step} =
+      %{
+        user: user,
+        project: project,
+        parent_task: parent_task,
+        final_step: final_step,
+        wait_step: wait_step
+      } =
         setup_wait_children_parent()
 
       child_task = create_completed_child_task(user, project, parent_task)
@@ -1888,12 +1921,12 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
         project_id: project.id,
         task: parent_task,
         task_run_id: task_run.id,
-        steps: %{},
+        steps: %{wait_step.id => wait_step},
         transitions: %{},
         slot_id: nil
       }
 
-      assert {:advance_parent, _} = WaitChildren.handle_wait_children_entry(data)
+      assert {:advance_parent, _, []} = WaitChildren.handle_wait_children_entry(data)
 
       assert [%StepExecution{id: execution_id, status: "waiting"}] =
                wait_children_executions(parent_task.id)

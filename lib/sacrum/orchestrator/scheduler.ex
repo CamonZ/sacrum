@@ -252,12 +252,12 @@ defmodule Sacrum.Orchestrator.Scheduler do
 
   @spec wake_parent_if_ready(Task.t()) :: :ok | {:error, term()}
   defp wake_parent_if_ready(parent) do
-    case WaitChildren.should_wake_parent(parent) do
-      :wake ->
+    case WaitChildren.queue_ready_parent(parent) do
+      {:ok, %TaskRun{} = run} ->
         Logger.info("[Scheduler] Parent task #{parent.id} all children done, waking")
-        start_orchestrator_if_not_running(parent)
+        start_orchestrator(parent.id, parent.user_id, run.id)
 
-      :no_wake ->
+      {:ok, nil} ->
         :ok
 
       {:error, reason} ->

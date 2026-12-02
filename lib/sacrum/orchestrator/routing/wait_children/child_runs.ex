@@ -1,96 +1,84 @@
 defmodule Sacrum.Orchestrator.Routing.WaitChildren.ChildRuns do
   @moduledoc """
-  Child TaskRun creation and lineage reconciliation for wait-children routing.
-
-  A new child run carries the `wait_children` step's entry directive (see
-  `EntrySession.child/2`); a reconciled run keeps the one it was created with.
+  Plans child run creation and lineage reconciliation against one set of active runs.
+  New runs inherit the entry session. Existing runs keep their original session.
   """
 
-  alias Sacrum.Accounts.TaskRuns
-  alias Sacrum.Repo
+  alias Ecto.Multi
   alias Sacrum.Repo.Schemas.{Task, TaskRun}
-  alias Sacrum.TaskRuns.Status, as: TaskRunStatus
+  alias Sacrum.TaskRuns.Status
 
-  @spec get_or_create(Task.t(), TaskRun.t(), String.t(), map() | nil) ::
-          {:ok, TaskRun.t()} | {:error, term()}
-  def get_or_create(
-        %Task{} = child,
-        %TaskRun{} = parent_task_run,
-        triggered_by_step_execution_id,
-        entry_session \\ nil
-      )
-      when is_binary(triggered_by_step_execution_id) do
-    case TaskRuns.get_active_for_task(child.user_id, child.id) do
-      {:ok, %TaskRun{} = task_run} ->
-        reconcile(task_run, parent_task_run, triggered_by_step_execution_id)
+  @type operation :: {:insert, map()} | {:update, Ecto.Changeset.t()} | {:keep, TaskRun.t()}
 
-      {:error, :not_found} ->
-        create(child, parent_task_run, triggered_by_step_execution_id, entry_session)
-    end
-  end
+  @spec plan_reconciliation([Task.t()], [TaskRun.t()], TaskRun.t(), {binary(), map() | nil}) ::
+          {:ok, [{Task.t(), operation()}]} | {:error, term()}
+  def plan_reconciliation(children, active_runs, parent, {trigger_id, session}) do
+    by_task = Map.new(active_runs, &{&1.task_id, &1})
 
-  @spec create(Task.t(), TaskRun.t(), binary(), map() | nil) ::
-          {:ok, TaskRun.t()} | {:error, term()}
-  defp create(%Task{} = child, %TaskRun{} = parent_task_run, trigger_id, entry_session) do
-    TaskRuns.insert(child.user_id, child.project_id, child.id, %{
-      status: :queued,
-      parent_task_run_id: parent_task_run.id,
-      root_task_run_id: root_task_run_id(parent_task_run),
-      triggered_by_step_execution_id: trigger_id,
-      entry_session: entry_session
-    })
-  end
-
-  @spec reconcile(TaskRun.t(), TaskRun.t(), binary()) :: {:ok, TaskRun.t()} | {:error, term()}
-  defp reconcile(%TaskRun{} = task_run, %TaskRun{} = parent_task_run, trigger_id) do
-    if task_run.parent_task_run_id == parent_task_run.id and
-         task_run.root_task_run_id == root_task_run_id(parent_task_run) do
-      reconcile_trigger(task_run, trigger_id)
-    else
-      reject_lineage(task_run)
-    end
-  end
-
-  @spec reconcile_trigger(TaskRun.t(), binary()) :: {:ok, TaskRun.t()} | {:error, term()}
-  defp reconcile_trigger(%TaskRun{triggered_by_step_execution_id: nil} = task_run, trigger_id) do
-    stamp_trigger(task_run, trigger_id)
-  end
-
-  defp reconcile_trigger(
-         %TaskRun{triggered_by_step_execution_id: trigger_id} = task_run,
-         trigger_id
-       ) do
-    TaskRunStatus.validate_dispatchable(task_run)
-  end
-
-  defp reconcile_trigger(%TaskRun{} = task_run, _trigger_id) do
-    {:error, {:child_task_run_lineage_conflict, task_run.id}}
-  end
-
-  @spec reject_lineage(TaskRun.t()) :: {:error, term()}
-  defp reject_lineage(%TaskRun{parent_task_run_id: nil, root_task_run_id: nil} = task_run) do
-    {:error, {:child_task_run_has_manual_root, task_run.id}}
-  end
-
-  defp reject_lineage(%TaskRun{} = task_run) do
-    {:error, {:child_task_run_lineage_conflict, task_run.id}}
-  end
-
-  @spec stamp_trigger(TaskRun.t(), binary()) :: {:ok, TaskRun.t()} | {:error, term()}
-  defp stamp_trigger(%TaskRun{} = task_run, trigger_id) do
-    task_run
-    |> TaskRun.lineage_changeset(%{triggered_by_step_execution_id: trigger_id})
-    |> Repo.update()
+    children
+    |> Enum.reduce_while({:ok, []}, fn child, {:ok, acc} ->
+      case plan_child(by_task[child.id], parent, trigger_id, session) do
+        {:ok, op} -> {:cont, {:ok, [{child, op} | acc]}}
+        error -> {:halt, error}
+      end
+    end)
     |> case do
-      {:ok, task_run} ->
-        TaskRunStatus.validate_dispatchable(task_run)
-
-      error ->
-        error
+      {:ok, reverse} -> {:ok, Enum.reverse(reverse)}
+      error -> error
     end
   end
 
-  @spec root_task_run_id(TaskRun.t()) :: binary()
-  defp root_task_run_id(%TaskRun{root_task_run_id: nil, id: id}), do: id
-  defp root_task_run_id(%TaskRun{root_task_run_id: root_task_run_id}), do: root_task_run_id
+  defp plan_child(nil, parent, trigger_id, session) do
+    {:ok,
+     {:insert,
+      %{
+        status: :queued,
+        parent_task_run_id: parent.id,
+        root_task_run_id: parent.root_task_run_id || parent.id,
+        triggered_by_step_execution_id: trigger_id,
+        entry_session: session
+      }}}
+  end
+
+  defp plan_child(run, parent, trigger_id, _session) do
+    cond do
+      is_nil(run.parent_task_run_id) and is_nil(run.root_task_run_id) ->
+        {:error, {:child_task_run_has_manual_root, run.id}}
+
+      run.parent_task_run_id != parent.id or
+        run.root_task_run_id != (parent.root_task_run_id || parent.id) or
+          run.triggered_by_step_execution_id not in [nil, trigger_id] ->
+        {:error, {:child_task_run_lineage_conflict, run.id}}
+
+      true ->
+        with {:ok, run} <- Status.validate_dispatchable(run) do
+          {:ok, trigger_operation(run, trigger_id)}
+        end
+    end
+  end
+
+  defp trigger_operation(%{triggered_by_step_execution_id: nil} = run, trigger_id),
+    do: {:update, TaskRun.lineage_changeset(run, %{triggered_by_step_execution_id: trigger_id})}
+
+  defp trigger_operation(run, _trigger_id), do: {:keep, run}
+
+  @doc "Adds each planned write to the caller's transaction."
+  @spec append_plan(Multi.t(), [{Task.t(), operation()}]) :: Multi.t()
+  def append_plan(multi, plan) do
+    Enum.reduce(plan, multi, fn {child, op}, acc ->
+      name = {:child_run, child.id}
+
+      case op do
+        {:insert, attrs} ->
+          run = %TaskRun{user_id: child.user_id, project_id: child.project_id, task_id: child.id}
+          Multi.insert(acc, name, TaskRun.create_changeset(run, attrs))
+
+        {:update, changeset} ->
+          Multi.update(acc, name, changeset)
+
+        {:keep, run} ->
+          Multi.put(acc, name, run)
+      end
+    end)
+  end
 end

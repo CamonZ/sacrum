@@ -6,6 +6,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
   """
 
   use Sacrum.DataCase, async: false
+  use ExUnitProperties
 
   import Sacrum.OrchestratorFixtures,
     only: [
@@ -44,17 +45,17 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       track_orchestrator_cleanup([parent.id, completed_child_1.id, completed_child_2.id])
 
       data = build_parent_fsm_data(ctx, parent)
-      assert {:advance_parent, _} = WaitChildren.handle_wait_children_entry(data)
+      assert {:advance_parent, _, []} = WaitChildren.handle_wait_children_entry(data)
 
       # The outgoing transition completes this execution atomically with the
       # step advance; entry only records it and keeps the run active.
       execution = waiting_execution(parent.id)
       assert execution.step_type == :wait_children
 
-      assert Enum.sort(execution.handoff["child_ids"]) ==
-               Enum.sort([completed_child_1.id, completed_child_2.id])
+      assert execution.handoff["child_ids"] == [completed_child_1.id, completed_child_2.id]
 
       snapshot = Jason.decode!(execution.output)
+      assert Enum.map(snapshot["direct_children"], & &1["id"]) == execution.handoff["child_ids"]
       assert snapshot["counts"]["total_direct_children"] == 2
       assert snapshot["counts"]["direct_done"] == 2
 
@@ -70,34 +71,25 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       assert active_task_runs(completed_child_2.id) == []
     end
 
-    test "does not advance when a completed child still has a waiting execution" do
+    test "a completed child holds the parent only while its current run is parked" do
       ctx = setup_workflows()
       parent = create_parent(ctx)
-
-      completed_child =
-        ctx
-        |> create_child(parent, "Parked Completed Child")
-        |> complete_task()
-
-      {:ok, _waiting_execution} =
-        Accounts.StepExecutions.insert(ctx.user.id, %{
-          "task_id" => completed_child.id,
-          "project_id" => ctx.project.id,
-          "workflow_id" => ctx.child_workflow.id,
-          "step_name" => "child_wait",
-          "status" => "waiting"
-        })
-
-      track_orchestrator_cleanup([parent.id, completed_child.id])
-
+      child = create_child(ctx, parent, "Parked child") |> complete_task()
+      {:ok, child_run} = Accounts.TaskRuns.insert(ctx.user.id, ctx.project.id, child.id)
+      parked = park_at_human_input(child, child_run)
       data = build_parent_fsm_data(ctx, parent)
-      assert {:stop_parent, _} = WaitChildren.handle_wait_children_entry(data)
 
-      assert Repo.exists?(
-               from(e in StepExecution,
-                 where: e.task_id == ^parent.id and e.status == "waiting"
-               )
-             )
+      assert {:stop_parent, _, [{:schedule_children, []}]} =
+               WaitChildren.handle_wait_children_entry(data)
+
+      assert :no_wake = WaitChildren.should_wake_parent(parent)
+      assert Jason.decode!(waiting_execution(parent.id).output)["counts"]["direct_parked"] == 1
+
+      Repo.update!(TaskRun.update_changeset(parked, %{status: :stopped}))
+      assert :wake = WaitChildren.should_wake_parent(parent)
+      snapshot = Jason.decode!(WaitChildren.snapshot_output(parent, [child]))
+      assert snapshot["counts"]["direct_done"] == 1
+      assert snapshot["counts"]["direct_parked"] == 0
     end
 
     test "keeps completed children in handoff but starts only incomplete children" do
@@ -114,7 +106,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       track_orchestrator_cleanup([parent.id, completed_child.id, incomplete_child.id])
 
       data = build_parent_fsm_data(ctx, parent)
-      assert {:stop_parent, _} = WaitChildren.handle_wait_children_entry(data)
+      assert :ok = enter_and_schedule(data)
 
       assert Registry.lookup(TaskRegistry, completed_child.id) == [],
              "completed_child must remain in handoff but must not be started"
@@ -148,7 +140,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       track_orchestrator_cleanup([parent.id, child1.id, child2.id])
 
       data = build_parent_fsm_data(ctx, parent)
-      assert {:stop_parent, _} = WaitChildren.handle_wait_children_entry(data)
+      assert :ok = enter_and_schedule(data)
 
       # child1 has no blockers, so it should be dispatched
       assert Registry.lookup(TaskRegistry, child1.id) != [],
@@ -185,7 +177,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       ])
 
       data = build_parent_fsm_data(ctx, parent)
-      assert {:stop_parent, _} = WaitChildren.handle_wait_children_entry(data)
+      assert :ok = enter_and_schedule(data)
 
       scheduler = Sacrum.Orchestrator.Scheduler
       send(scheduler, :recover_runs)
@@ -207,6 +199,301 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
     end
   end
 
+  test "last-child completion queues the parent even while its exiting process owns the registry entry" do
+    ctx = setup_workflows()
+    parent = create_parent(ctx)
+    child = create_child(ctx, parent, "Last child")
+    data = build_parent_fsm_data(ctx, parent)
+    assert {:stop_parent, _, _} = WaitChildren.handle_wait_children_entry(data)
+    {:ok, _} = Registry.register(TaskRegistry, parent.id, nil)
+    complete_task(child)
+    assert :ok = Sacrum.Orchestrator.Scheduler.notify_task_completed(child.id, %{})
+    queued = Repo.get!(TaskRun, data.task_run_id)
+    assert queued.status == :queued
+    assert queued.latest_step_execution_id == waiting_execution(parent.id).id
+    assert :no_wake = WaitChildren.should_wake_parent(parent)
+  end
+
+  test "a child completion leaves a human-input-only parent parked" do
+    ctx = setup_workflows()
+    parent = create_parent(ctx)
+    [run] = active_task_runs(parent.id)
+    gate_run = park_at_human_input(parent, run)
+    child = create_child(ctx, parent, "Child") |> complete_task()
+    assert :no_wake = WaitChildren.should_wake_parent(parent)
+    assert :ok = Sacrum.Orchestrator.Scheduler.notify_task_completed(child.id, %{})
+    assert Repo.reload!(gate_run) == gate_run
+  end
+
+  test "a stale wait transition stops normally and preserves the newer parked cursor" do
+    ctx = setup_workflows()
+    parent = create_parent(ctx)
+    create_child(ctx, parent, "Child")
+    data = build_parent_fsm_data(ctx, parent)
+    assert {:stop_parent, stale, _} = WaitChildren.handle_wait_children_entry(data)
+    newer = park_at_human_input(parent, stale.task_run)
+    step = parent.current_step_id
+    stale = %{stale | transitions: %{step => [step]}}
+
+    assert {:stop, :normal, ^stale} =
+             Sacrum.Orchestrator.TaskOrchestrator.handle_event(
+               :state_timeout,
+               :run,
+               :transitioning,
+               stale
+             )
+
+    assert Repo.reload!(newer) == newer
+    assert Repo.reload!(stale.current_execution).status == "waiting"
+  end
+
+  test "local contention retries back off and yield to scheduler recovery" do
+    data = %{task_run_id: Ecto.UUID.generate()}
+
+    assert Enum.map(0..2, fn attempt ->
+             next = attempt + 1
+
+             assert {:keep_state, ^data, [{:state_timeout, delay, {:wait_children, ^next}}]} =
+                      WaitChildren.retry_entry(data, attempt)
+
+             delay
+           end) == [20, 40, 80]
+
+    assert {:stop, :normal, ^data} = WaitChildren.retry_entry(data, 3)
+  end
+
+  test "wake checks require a complete, well-formed child list on the current execution" do
+    ctx = setup_workflows()
+    parent = create_parent(ctx)
+    child = create_child(ctx, parent, "Child")
+    data = build_parent_fsm_data(ctx, parent)
+    assert {:stop_parent, _, _} = WaitChildren.handle_wait_children_entry(data)
+    complete_task(child)
+    wait = waiting_execution(parent.id)
+
+    for {handoff, outcome} <- [
+          {%{}, {:error, :invalid_child_ids}},
+          {%{"child_ids" => child.id}, {:error, :invalid_child_ids}},
+          {%{"child_ids" => ["bad UUID"]}, {:error, :invalid_child_ids}},
+          {%{"child_ids" => [Ecto.UUID.generate()]}, {:error, :child_not_found}},
+          {%{"child_ids" => [child.id, child.id]}, :wake}
+        ] do
+      Repo.update!(Ecto.Changeset.change(Repo.reload!(wait), %{handoff: handoff}))
+      assert WaitChildren.should_wake_parent(parent) == outcome
+    end
+  end
+
+  test "a manual child root rolls back the whole wait and preserves both lineages" do
+    ctx = setup_workflows()
+    parent = create_parent(ctx)
+    sibling = create_child(ctx, parent, "Sibling")
+    child = create_child(ctx, parent, "Manual root")
+    {:ok, manual} = Accounts.TaskRuns.insert(ctx.user.id, ctx.project.id, child.id)
+    data = build_parent_fsm_data(ctx, parent)
+    assert {:error_parent, _, []} = WaitChildren.handle_wait_children_entry(data)
+    assert is_nil(Repo.reload!(manual).parent_task_run_id)
+    assert is_nil(Repo.reload!(manual).triggered_by_step_execution_id)
+    assert active_task_runs(sibling.id) == []
+    assert is_nil(Repo.get!(TaskRun, data.task_run_id).latest_step_execution_id)
+    refute Repo.exists?(from e in StepExecution, where: e.task_id == ^parent.id)
+  end
+
+  test "a diamond unblocks the leaf only after both branches complete" do
+    ctx = setup_workflows()
+    parent = create_parent(ctx)
+
+    [root, left, right, leaf] =
+      children = Enum.map(~w(root left right leaf), &create_child(ctx, parent, &1))
+
+    add_dependency(left, root)
+    add_dependency(right, root)
+    add_dependency(leaf, left)
+    add_dependency(leaf, right)
+
+    assert {:stop_parent, _, [{:schedule_children, [{first, _}]}]} =
+             WaitChildren.handle_wait_children_entry(build_parent_fsm_data(ctx, parent))
+
+    assert first.id == root.id
+
+    for {child, blocked} <- [{root, [leaf.id]}, {left, [leaf.id]}, {right, []}, {leaf, []}] do
+      complete_task(child)
+      fresh = Enum.map(children, &Repo.reload!/1)
+      snapshot = Jason.decode!(WaitChildren.snapshot_output(parent, fresh))
+
+      assert Enum.sort(
+               for row <- snapshot["direct_children"], row["state"] == "blocked", do: row["id"]
+             ) ==
+               Enum.sort(blocked)
+
+      assert WaitChildren.should_wake_parent(parent) ==
+               if(child == leaf, do: :wake, else: :no_wake)
+    end
+  end
+
+  test "one child becoming unschedulable after commit still dispatches its sibling" do
+    ctx = setup_workflows()
+    parent = create_parent(ctx)
+    children = Enum.map(~w(first second), &create_child(ctx, parent, &1))
+    track_orchestrator_cleanup(Enum.map(children, & &1.id))
+    data = build_parent_fsm_data(ctx, parent)
+
+    assert {:stop_parent, _, [{:schedule_children, [{first, _}, {second, _}] = pairs}]} =
+             WaitChildren.handle_wait_children_entry(data)
+
+    complete_task(first)
+    WaitChildren.schedule_children(pairs)
+    assert Registry.lookup(TaskRegistry, second.id) != []
+    assert Repo.get!(TaskRun, data.task_run_id).status == :waiting
+  end
+
+  property "entry, replay, child gates and completion agree with the dependency model" do
+    ctx = setup_workflows()
+
+    check all(
+            initially_done <- list_of(boolean(), max_length: 4),
+            edges <- integer(0..63),
+            commands <-
+              list_of(tuple({member_of([:park, :complete]), integer(0..3)}), max_length: 10),
+            max_runs: 35
+          ) do
+      parent = create_parent(ctx)
+      data = build_parent_fsm_data(ctx, parent)
+
+      children =
+        for {done?, index} <- Enum.with_index(initially_done) do
+          child = create_child(ctx, parent, "Child #{index}")
+          if done?, do: complete_task(child), else: child
+        end
+
+      model =
+        Map.new(Enum.with_index(children), fn {child, i} ->
+          blockers =
+            for {other, j} <- Enum.with_index(children),
+                j < i,
+                Bitwise.band(edges, Bitwise.bsl(1, div(i * (i - 1), 2) + j)) != 0 do
+              add_dependency(child, other)
+              other.id
+            end
+
+          {child.id, %{done: child.completed_at != nil, parked: false, blockers: blockers}}
+        end)
+
+      satisfied = Enum.all?(initially_done)
+      expected = if satisfied, do: :advance_parent, else: :stop_parent
+      assert {^expected, _, effects} = WaitChildren.handle_wait_children_entry(data)
+      scheduled = for {:schedule_children, pairs} <- effects, {task, _} <- pairs, do: task.id
+      expected_ids = for {id, info} <- model, expected_state(info, model) == "in_flight", do: id
+      assert Enum.sort(scheduled) == Enum.sort(expected_ids)
+      execution = waiting_execution(parent.id)
+      assert_snapshot_model(Jason.decode!(execution.output), model)
+
+      for child <- children do
+        if model[child.id].done do
+          assert active_task_runs(child.id) == []
+        else
+          assert [%{parent_task_run_id: parent_run, triggered_by_step_execution_id: trigger}] =
+                   active_task_runs(child.id)
+
+          assert {parent_run, trigger} == {data.task_run_id, execution.id}
+        end
+      end
+
+      assert {:stale_cursor, _, []} = WaitChildren.handle_wait_children_entry(data)
+
+      assert Repo.aggregate(
+               from(e in StepExecution, where: e.task_run_id == ^data.task_run_id),
+               :count
+             ) == 1
+
+      # Finish every remaining child after the generated prefix so every parked
+      # parent reaches the wake condition, even for an empty command prefix.
+      finish = for {_, i} <- Enum.with_index(children), do: {:complete, i}
+
+      Enum.reduce(commands ++ finish, model, fn {command, i}, previous ->
+        next = apply_child_command(command, Enum.at(children, i), previous)
+        fresh = Enum.map(children, &Repo.reload!/1)
+        assert_snapshot_model(Jason.decode!(WaitChildren.snapshot_output(parent, fresh)), next)
+        ready = Enum.all?(next, fn {_, info} -> info.done and not info.parked end)
+
+        assert WaitChildren.should_wake_parent(parent) ==
+                 if(ready and not satisfied, do: :wake, else: :no_wake)
+
+        next
+      end)
+
+      park_at_human_input(parent, Repo.get!(TaskRun, data.task_run_id))
+      assert :no_wake == WaitChildren.should_wake_parent(parent)
+    end
+  end
+
+  defp apply_child_command(_, nil, model), do: model
+
+  defp apply_child_command(command, child, model) do
+    info = Map.fetch!(model, child.id)
+
+    cond do
+      info.done ->
+        model
+
+      command == :complete ->
+        complete_task(child)
+        [run] = active_task_runs(child.id)
+        Repo.update!(TaskRun.update_changeset(run, %{status: :completed}))
+        Map.put(model, child.id, %{info | done: true, parked: false})
+
+      info.parked ->
+        model
+
+      true ->
+        [run] = active_task_runs(child.id)
+        park_at_human_input(child, run)
+        Map.put(model, child.id, %{info | parked: true})
+    end
+  end
+
+  defp park_at_human_input(task, run) do
+    {:ok, gate} =
+      Accounts.StepExecutions.insert(task.user_id, %{
+        task_id: task.id,
+        task_run_id: run.id,
+        project_id: task.project_id,
+        workflow_id: task.workflow_id,
+        step_name: "Review",
+        step_type: :human_input,
+        status: "waiting"
+      })
+
+    Repo.update!(
+      TaskRun.update_changeset(run, %{status: :waiting, latest_step_execution_id: gate.id})
+    )
+  end
+
+  defp expected_state(info, model) do
+    cond do
+      info.done -> "done"
+      Enum.any?(info.blockers, &(not model[&1].done)) -> "blocked"
+      info.parked -> "parked"
+      true -> "in_flight"
+    end
+  end
+
+  defp assert_snapshot_model(snapshot, model) do
+    expected = Map.new(model, fn {id, info} -> {id, expected_state(info, model)} end)
+
+    for {rows, prefix, total} <- [
+          {"direct_children", "direct", "total_direct_children"},
+          {"descendants", "descendants", "total_descendants"}
+        ] do
+      assert Map.new(snapshot[rows], &{&1["id"], &1["state"]}) == expected
+      assert snapshot["counts"][total] == map_size(model)
+
+      for state <- ~w(done blocked parked in_flight) do
+        assert snapshot["counts"]["#{prefix}_#{state}"] ==
+                 Enum.count(expected, fn {_, s} -> s == state end)
+      end
+    end
+  end
+
   # ===== Helpers =====
 
   describe "handle_wait_children_entry/1 with a fork directive" do
@@ -220,7 +507,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       track_orchestrator_cleanup([parent.id, first.id, second.id])
 
       data = build_parent_fsm_data(ctx, parent)
-      assert {:stop_parent, _} = WaitChildren.handle_wait_children_entry(data)
+      assert :ok = enter_and_schedule(data)
 
       for child <- [first, second] do
         assert [%TaskRun{entry_session: entry}] = active_task_runs(child.id)
@@ -282,8 +569,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       child = create_child(%{ctx | child_workflow: human_workflow}, parent, "Human Child")
       track_orchestrator_cleanup([parent.id, child.id])
 
-      assert {:stop_parent, _} =
-               WaitChildren.handle_wait_children_entry(build_parent_fsm_data(ctx, parent))
+      assert :ok = enter_and_schedule(build_parent_fsm_data(ctx, parent))
 
       for {pid, _} <- Registry.lookup(TaskRegistry, child.id) do
         await_exit(pid)
@@ -342,6 +628,13 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       |> Repo.update!()
 
     %{plan: plan, turn: turn}
+  end
+
+  # These integration cases also exercise the post-commit fan-out.
+  defp enter_and_schedule(data) do
+    assert {:stop_parent, _, effects} = WaitChildren.handle_wait_children_entry(data)
+    for {:schedule_children, children} <- effects, do: WaitChildren.schedule_children(children)
+    :ok
   end
 
   defp setup_workflows do

@@ -34,4 +34,14 @@ defmodule Sacrum.Orchestrator.TaskRuns.Lookup do
 
   @spec fetch_locked(binary()) :: {:ok, TaskRun.t()} | {:error, :task_run_not_found}
   defdelegate fetch_locked(id), to: TaskRunsRepo
+
+  @doc "Locks an entry cursor prepared before the transaction and rejects concurrent advancement."
+  @spec lock_entry_cursor(TaskRun.t()) :: {:ok, TaskRun.t()} | {:error, atom()}
+  def lock_entry_cursor(%TaskRun{id: id, status: status, latest_step_execution_id: cursor}) do
+    case fetch_locked(id) do
+      {:ok, %TaskRun{status: ^status, latest_step_execution_id: ^cursor} = run} -> {:ok, run}
+      {:ok, _advanced} -> {:error, :stale_cursor}
+      {:error, _} = error -> error
+    end
+  end
 end

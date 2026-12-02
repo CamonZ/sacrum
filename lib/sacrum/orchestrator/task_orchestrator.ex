@@ -203,7 +203,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
 
       case current_step.step_type do
         :finish -> complete_finish_step(data)
-        :wait_children -> {:keep_state_and_data, [{:state_timeout, 0, :wait_children}]}
+        :wait_children -> {:keep_state_and_data, [{:state_timeout, 0, {:wait_children, 0}}]}
         :human_input -> handle_human_input_entry(data, task, current_step)
         _ -> dispatch_execution(data, task, current_step)
       end
@@ -241,11 +241,15 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
     {:next_state, :failed, data}
   end
 
-  def handle_event(:state_timeout, :wait_children, :executing, data) do
-    case WaitChildren.handle_wait_children_entry(data) do
-      {:stop_parent, new_data} -> {:stop, :normal, new_data}
-      {:advance_parent, new_data} -> {:next_state, :transitioning, new_data}
-      {:error_parent, new_data} -> {:next_state, :failed, new_data}
+  def handle_event(:state_timeout, {:wait_children, attempt}, :executing, data) do
+    {result, new_data, effects} = WaitChildren.handle_wait_children_entry(data)
+    apply_entry_effects(effects)
+
+    case result do
+      :retry_entry -> WaitChildren.retry_entry(new_data, attempt)
+      outcome when outcome in [:stop_parent, :stale_cursor] -> {:stop, :normal, new_data}
+      :advance_parent -> {:next_state, :transitioning, new_data}
+      :error_parent -> {:next_state, :failed, new_data}
     end
   end
 
@@ -362,12 +366,14 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   end
 
   defp transition_current_step(data, %{step_type: type} = current_step)
-       when type in [:llm_inference, :structured_inference, :execute, :human_input] do
+       when type in [
+              :llm_inference,
+              :structured_inference,
+              :execute,
+              :human_input,
+              :wait_children
+            ] do
     handle_single_transition_step(data, current_step)
-  end
-
-  defp transition_current_step(data, %{step_type: :wait_children} = current_step) do
-    handle_wait_children_transition(data, current_step)
   end
 
   defp transition_current_step(data, %{step_type: other}) do
@@ -376,51 +382,22 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
     {:next_state, :failed, %{data | slot_id: nil}}
   end
 
-  @spec handle_wait_children_transition(FSMData.t(), struct()) :: fsm_transition()
-  defp handle_wait_children_transition(data, current_step) do
-    task_id = data.task.id
-    next_transitions = WorkflowGraph.get_outgoing_transitions(data, current_step.id)
-
-    with {:ok, next_step_id} <- WorkflowGraph.select_single_transition(next_transitions),
-         {:ok, session} <- WorkflowGraph.transition_session(data, current_step.id, next_step_id),
-         {:ok, %{task: updated_task}} <-
-           commit_wait_children_transition(data, current_step, next_step_id) do
-      ExecutionPool.release_slot(data.slot_id)
-
-      continue_after_step_transition(next_step_id, %{
-        data
-        | task: updated_task,
-          slot_id: nil,
-          pending_session: session
-      })
-    else
-      {:error, :no_outgoing_transitions} ->
-        Logger.error(
-          "[TaskOrchestrator:#{task_id}] Malformed wait_children step has no outgoing transitions"
-        )
-
-        ExecutionPool.release_slot(data.slot_id)
-        {:next_state, :failed, %{data | slot_id: nil}}
-
-      {:error, reason} ->
-        Logger.error(
-          "[TaskOrchestrator:#{task_id}] Error in wait_children transition: #{inspect(reason)}"
-        )
-
-        ExecutionPool.release_slot(data.slot_id)
-        {:next_state, :failed, %{data | slot_id: nil}}
-    end
-  end
-
   @spec handle_human_input_entry(FSMData.t(), Task.t(), struct()) :: fsm_transition()
   defp handle_human_input_entry(data, task, current_step) do
     {result, new_data, effects} = HumanInput.handle_entry(data, task, current_step)
-    Enum.each(effects, fn {:release_slot, id} -> ExecutionPool.release_slot(id) end)
+    apply_entry_effects(effects)
 
     case result do
       outcome when outcome in [:parked, :stale_cursor] -> {:stop, :normal, new_data}
       :error -> {:next_state, :failed, new_data}
     end
+  end
+
+  defp apply_entry_effects(effects) do
+    Enum.each(effects, fn
+      {:release_slot, id} -> ExecutionPool.release_slot(id)
+      {:schedule_children, children} -> WaitChildren.schedule_children(children)
+    end)
   end
 
   @spec handle_single_transition_step(FSMData.t(), struct()) :: fsm_transition()
@@ -430,13 +407,14 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
 
     with {:ok, next_step_id} <- WorkflowGraph.select_single_transition(next_transitions),
          {:ok, session} <- WorkflowGraph.transition_session(data, current_step.id, next_step_id),
-         {:ok, %{task: updated_task}} <-
+         {:ok, %{task: updated_task} = changes} <-
            commit_task_step_transition(data, current_step, next_step_id) do
       ExecutionPool.release_slot(data.slot_id)
 
       continue_after_step_transition(next_step_id, %{
         data
         | task: updated_task,
+          task_run: Map.get(changes, :task_run, data.task_run),
           slot_id: nil,
           pending_session: session
       })
@@ -462,13 +440,20 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
     end
   end
 
-  @spec commit_wait_children_transition(FSMData.t(), struct(), binary()) ::
+  @spec commit_task_step_transition(FSMData.t(), struct(), binary()) ::
           {:ok, map()} | {:error, term()}
-  defp commit_wait_children_transition(data, current_step, next_step_id) do
+  defp commit_task_step_transition(
+         data,
+         %{step_type: :wait_children} = current_step,
+         next_step_id
+       ) do
+    decision = TaskCompletion.next_state_decision(next_step_id, data)
+
     Multi.new()
     |> Multi.run(:transition, fn _, _ ->
-      with :ok <- WorkflowGraph.validate_stop_destination(data, next_step_id) do
-        maybe_complete_waiting_execution(data, %{})
+      with :ok <- WorkflowGraph.validate_stop_destination(data, next_step_id),
+           {:ok, changes} <- WaitChildren.prepare_advance(data, decision) do
+        maybe_complete_waiting_execution(data, changes)
       end
     end)
     |> commit_transition(data, current_step, next_step_id)
@@ -595,7 +580,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
 
   @spec maybe_complete_waiting_execution(FSMData.t(), map()) :: {:ok, map()} | {:error, term()}
   defp maybe_complete_waiting_execution(data, changes) do
-    case latest_waiting_execution(data) do
+    case data.current_execution do
       nil ->
         {:ok, changes}
 
@@ -889,12 +874,16 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   @spec resume_awaiting_execution(binary(), FSMData.t()) :: fsm_transition()
   defp resume_awaiting_execution(task_id, data) do
     case resume_reason(data) do
-      :wait_children ->
+      {:wait_children, execution} ->
         Logger.info(
           "[TaskOrchestrator:#{task_id}] Resuming from wait_children, transitioning directly"
         )
 
-        {:next_state, :transitioning, data}
+        {:next_state, :transitioning,
+         %{data | current_execution: execution, current_execution_id: execution.id}}
+
+      :children_pending ->
+        {:stop, :normal, data}
 
       :completed_cursor ->
         Logger.info("[TaskOrchestrator:#{task_id}] Advancing the completed cursor")
@@ -917,11 +906,15 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   end
 
   @spec resume_reason(FSMData.t()) ::
-          :wait_children | :completed_cursor | :human_input_waiting | :fresh
+          {:wait_children, StepExecution.t()}
+          | :children_pending
+          | :completed_cursor
+          | :human_input_waiting
+          | :fresh
   defp resume_reason(data) do
     case WorkflowGraph.get_current_step(data) do
       {:ok, %{step_type: :wait_children}} ->
-        if latest_waiting_execution(data), do: :wait_children, else: :fresh
+        WaitChildren.resume_reason(data)
 
       _ ->
         case data.current_execution do
@@ -968,20 +961,6 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   end
 
   defp current_execution(_task_run, _step_id), do: nil
-
-  @spec latest_waiting_execution(FSMData.t()) :: StepExecution.t() | nil
-  defp latest_waiting_execution(data) do
-    Repo.one(
-      from(e in StepExecution,
-        where:
-          e.task_id == ^data.task.id and e.step_id == ^data.task.current_step_id and
-            e.user_id == ^data.user_id and e.project_id == ^data.project_id and
-            e.status == "waiting",
-        order_by: [desc: e.inserted_at],
-        limit: 1
-      )
-    )
-  end
 
   defp release_task_group(%{task_run_id: task_run_id, concurrency_scope: %{id: task_run_id}}),
     do: ExecutionPool.release_task_group(task_run_id)

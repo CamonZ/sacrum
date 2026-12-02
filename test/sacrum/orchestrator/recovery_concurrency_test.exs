@@ -7,10 +7,82 @@ defmodule Sacrum.Orchestrator.RecoveryConcurrencyTest do
   alias Ecto.Adapters.SQL.Sandbox
   alias Sacrum.Accounts
   alias Sacrum.OrchestratorFixtures, as: Fixtures
-  alias Sacrum.Orchestrator.Routing.HumanInput
+  alias Sacrum.Orchestrator.{FSMData, TaskCompletion}
+  alias Sacrum.Orchestrator.Routing.{HumanInput, WaitChildren}
   alias Sacrum.Orchestrator.ExecutionDispatcher
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{Artifact, ArtifactLink, StepExecution, TaskRun}
+
+  test "parent entry observes a child completion committed while acquiring its lock" do
+    {data, child} = parent_and_child()
+
+    supervisor = start_supervised!({Task.Supervisor, []})
+
+    {_, result} =
+      overlap(
+        supervisor,
+        child.__struct__,
+        child.id,
+        fn -> Repo.update!(TaskCompletion.completion_changeset(child)) end,
+        fn -> WaitChildren.handle_wait_children_entry(data) end
+      )
+
+    assert {:advance_parent, _, []} = result
+
+    committed(fn ->
+      assert [%{output: output}] =
+               Repo.all(from e in StepExecution, where: e.task_run_id == ^data.task_run_id)
+
+      assert Jason.decode!(output)["counts"]["direct_done"] == 1
+      refute Repo.exists?(from r in TaskRun, where: r.task_id == ^child.id)
+    end)
+  end
+
+  test "a child completion holding its run lock can finish before parent entry retries" do
+    {data, child} = parent_and_child()
+    supervisor = start_supervised!({Task.Supervisor, []})
+
+    child_run =
+      committed(fn ->
+        Fixtures.create_task_run(%{id: child.user_id}, child, %{
+          parent_task_run_id: data.task_run_id,
+          root_task_run_id: data.task_run_id
+        })
+      end)
+
+    committed(fn ->
+      assert {:ok, _} =
+               Repo.transaction(fn ->
+                 Repo.one!(from r in TaskRun, where: r.id == ^child_run.id, lock: "FOR UPDATE")
+
+                 contender =
+                   Task.Supervisor.async_nolink(supervisor, fn ->
+                     committed(fn -> WaitChildren.handle_wait_children_entry(data) end)
+                   end)
+
+                 assert {:retry_entry, _, []} = Task.await(contender)
+
+                 refute Repo.exists?(
+                          from e in StepExecution, where: e.task_run_id == ^data.task_run_id
+                        )
+
+                 {:ok, :completed, _} =
+                   TaskCompletion.handle_completion(%{
+                     data
+                     | task: child,
+                       task_run_id: child_run.id,
+                       task_run: child_run
+                   })
+               end)
+
+      assert {:advance_parent, _, []} = WaitChildren.handle_wait_children_entry(data)
+
+      assert Repo.aggregate(
+               from(e in StepExecution, where: e.task_run_id == ^data.task_run_id),
+               :count
+             ) == 1
+    end)
+  end
 
   test "overlapping reconcilers share an attempt and only one terminal report wins" do
     {task, step, run} = committed(&create_workflow/0)
@@ -232,6 +304,31 @@ defmodule Sacrum.Orchestrator.RecoveryConcurrencyTest do
       %{filename: "answer.json", body: ~s({"ok":true})},
       %{subject_type: "step_execution", subject_id: gate.id, logical_name: "answer"}
     )
+  end
+
+  defp parent_and_child do
+    committed(fn ->
+      user = Fixtures.create_user()
+      on_exit(fn -> committed(fn -> Repo.delete!(user) end) end)
+      project = Fixtures.create_project(user)
+
+      {workflow, [step]} =
+        Fixtures.linear_workflow_fixture(user, project, [%{step_type: "wait_children"}])
+
+      parent = Fixtures.create_task(user, project, workflow)
+      run = Fixtures.create_task_run(user, parent)
+      child = Fixtures.create_task(user, project, workflow)
+      {:ok, child} = Accounts.Tasks.update(child, %{parent_id: parent.id})
+
+      {%FSMData{
+         user_id: user.id,
+         project_id: project.id,
+         task: parent,
+         task_run_id: run.id,
+         task_run: run,
+         steps: %{step.id => step}
+       }, child}
+    end)
   end
 
   defp waiting_gate do
