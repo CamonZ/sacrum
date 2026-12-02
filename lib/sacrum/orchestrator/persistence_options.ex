@@ -1,72 +1,32 @@
 defmodule Sacrum.Orchestrator.PersistenceOptions do
-  @moduledoc """
-  Validates and reads workflow-step persistence configuration.
-
-  The persisted value is configuration, not the output contract itself. The
-  output contract remains on `WorkflowStep.config.output_schema`.
-  """
-
-  alias Sacrum.Orchestrator.OutputValidator
-
-  @schema %{
-    "type" => "object",
-    "properties" => %{
-      "artifact" => %{
-        "type" => "object",
-        "properties" => %{
-          "logical_name" => %{
-            "type" => "string",
-            "minLength" => 1,
-            "maxLength" => 255
-          }
-        },
-        "required" => ["logical_name"],
-        "additionalProperties" => false
-      }
-    },
-    "additionalProperties" => false
-  }
-
-  @resolved_schema ExJsonSchema.Schema.resolve(@schema)
+  @moduledoc "Validates and reads a step's optional output artifact name."
 
   @spec validate(term()) :: :ok | {:error, String.t()}
   def validate(nil), do: :ok
+  def validate(options) when options == %{}, do: :ok
 
-  def validate(options) when is_map(options) do
-    case ExJsonSchema.Validator.validate(@resolved_schema, options) do
-      :ok ->
-        validate_artifact_logical_name(options)
+  def validate(%{"artifact" => %{"logical_name" => name} = artifact} = options)
+      when map_size(options) == 1 and map_size(artifact) == 1 and is_binary(name) do
+    cond do
+      String.trim(name) == "" ->
+        {:error, "artifact.logical_name: can't be blank"}
 
-      {:error, errors} ->
-        {:error, format_errors(errors)}
-    end
-  rescue
-    _error -> {:error, "must be a valid persistence options object"}
-  end
+      String.length(name) > 255 ->
+        {:error, "artifact.logical_name: must be at most 255 characters"}
 
-  def validate(_options), do: {:error, "must be a map or null"}
-
-  @spec artifact_logical_name(term()) :: String.t() | nil
-  def artifact_logical_name(%{"artifact" => %{"logical_name" => logical_name}}),
-    do: logical_name
-
-  def artifact_logical_name(_options), do: nil
-
-  defp validate_artifact_logical_name(options) do
-    case artifact_logical_name(options) do
-      logical_name when is_binary(logical_name) ->
-        if String.trim(logical_name) == "" do
-          {:error, "artifact.logical_name: can't be blank"}
-        else
-          :ok
-        end
-
-      _ ->
+      true ->
         :ok
     end
   end
 
-  defp format_errors(errors) do
-    Enum.map_join(errors, ", ", &OutputValidator.format_error/1)
-  end
+  def validate(options) when is_map(options) and not is_struct(options),
+    do: {:error, "expected only artifact.logical_name with a string value"}
+
+  def validate(_options), do: {:error, "must be a map or null"}
+
+  @spec artifact_logical_name(term()) :: String.t() | nil
+  def artifact_logical_name(%{"artifact" => %{"logical_name" => name}}) when is_binary(name),
+    do: name
+
+  def artifact_logical_name(_options), do: nil
 end

@@ -13,7 +13,6 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
     FSMData,
     OutputValidator,
     Scheduler,
-    StructuredOutput,
     TaskCompletion,
     WorkflowGraph
   }
@@ -74,20 +73,18 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
   end
 
   defp validated_predecessor_input(%{source_execution: execution, source_step: source_step}) do
-    with {:ok, output} <- decode_predecessor_output(execution.output),
-         :ok <-
-           OutputValidator.validate_output(
-             output,
+    if is_binary(execution.output) do
+      case OutputValidator.decode_and_validate(
+             execution.output,
              WorkflowStep.output_schema(source_step)
            ) do
-      {:ok, output}
+        {:error, %Jason.DecodeError{}} -> {:error, :invalid_json}
+        other -> other
+      end
+    else
+      {:error, :route_predecessor_output_missing}
     end
   end
-
-  defp decode_predecessor_output(output) when is_binary(output),
-    do: StructuredOutput.decode(output)
-
-  defp decode_predecessor_output(_output), do: {:error, :route_predecessor_output_missing}
 
   defp build_route_context(task, route_step_id, previous_output) do
     task_input = %{"level" => task.level, "tags" => task.tags || []}

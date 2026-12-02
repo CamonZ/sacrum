@@ -9,7 +9,7 @@ defmodule Sacrum.Orchestrator.ExecutionHistory do
   import Ecto.Query
   require Logger
 
-  alias Sacrum.Orchestrator.StructuredOutput
+  alias Sacrum.Orchestrator.OutputValidator
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, Task, TaskRun}
 
@@ -188,12 +188,13 @@ defmodule Sacrum.Orchestrator.ExecutionHistory do
   end
 
   defp decode(%{structured?: true, output: output, id: id}, data) when is_binary(output) do
-    case StructuredOutput.decode(output) do
+    case OutputValidator.decode_and_validate(output, nil) do
       {:ok, decoded} ->
         {decoded, data}
 
-      {:error, reason} ->
-        {output, %{data | diagnostics: [%{execution_id: id, reason: reason} | data.diagnostics]}}
+      {:error, %Jason.DecodeError{}} ->
+        {output,
+         %{data | diagnostics: [%{execution_id: id, reason: :invalid_json} | data.diagnostics]}}
     end
   end
 

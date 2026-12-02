@@ -1,138 +1,121 @@
 defmodule Sacrum.Orchestrator.OutputArtifact do
-  @moduledoc """
-  Persists configured structured step output as a task artifact.
-
-  This is intentionally orchestrator-owned. The daemon only produces the
-  structured output; it does not need to know where that output is stored.
-  """
+  @moduledoc "Prepares structured output and appends its scoped task artifact write to a transition."
 
   import Ecto.Query
 
-  alias Sacrum.Accounts.Artifacts
-  alias Sacrum.Orchestrator.{FSMData, OutputValidator, PersistenceOptions, StructuredOutput}
+  alias Ecto.Multi
+  alias Sacrum.Orchestrator.{FSMData, OutputValidator, PersistenceOptions}
   alias Sacrum.Repo
-  alias Sacrum.Repo.Schemas.{StepExecution, WorkflowStep}
+  alias Sacrum.Repo.{ArtifactLinks, Artifacts}
+  alias Sacrum.Repo.Schemas.{StepExecution, Task, WorkflowStep}
 
-  @spec persist(FSMData.t(), WorkflowStep.t()) ::
-          :ok | {:error, term()}
-  def persist(%FSMData{} = data, %WorkflowStep{} = step) do
+  defguardp scoped_task(data)
+            when is_binary(data.user_id) and is_binary(data.project_id) and
+                   is_binary(data.task.id)
+
+  @type prepared :: {:ok, :skip | %{logical_name: String.t(), body: binary()}} | {:error, term()}
+
+  @spec prepare(WorkflowStep.t(), term()) :: prepared()
+  def prepare(%WorkflowStep{} = step, raw_output) do
     case PersistenceOptions.artifact_logical_name(step.persistence_options) do
-      nil ->
-        :ok
-
-      logical_name ->
-        with {:ok, execution} <- fetch_completed_execution(data, step) do
-          persist_artifact(data, step, execution, logical_name)
-        end
+      nil -> {:ok, :skip}
+      name -> prepare_named(name, WorkflowStep.output_schema(step), raw_output)
     end
   end
 
-  @spec persist(FSMData.t(), WorkflowStep.t(), binary() | StepExecution.t()) ::
-          :ok | {:error, term()}
-  def persist(%FSMData{} = data, %WorkflowStep{} = step, %StepExecution{} = execution) do
-    case PersistenceOptions.artifact_logical_name(step.persistence_options) do
-      nil -> :ok
-      logical_name -> persist_artifact(data, step, execution, logical_name)
+  defp prepare_named(_name, schema, _output) when not is_map(schema),
+    do: {:error, :missing_output_schema}
+
+  defp prepare_named(_name, _schema, output) when not is_binary(output),
+    do: {:error, :missing_output}
+
+  defp prepare_named(name, schema, output) do
+    with {:ok, value} <- OutputValidator.decode_and_validate(output, schema),
+         {:ok, body} <- Jason.encode(value) do
+      {:ok, %{logical_name: name, body: body}}
+    else
+      {:error, %Jason.DecodeError{}} -> {:error, :invalid_json}
+      {:error, _} = error -> error
     end
   end
 
-  def persist(%FSMData{} = data, %WorkflowStep{} = step, execution_id)
-      when is_binary(execution_id) do
-    case PersistenceOptions.artifact_logical_name(step.persistence_options) do
-      nil ->
-        :ok
-
-      logical_name ->
-        with {:ok, execution} <- fetch_completed_execution(data, step, execution_id) do
-          persist_artifact(data, step, execution, logical_name)
-        end
+  @spec prepare_completed(FSMData.t(), WorkflowStep.t()) :: prepared()
+  def prepare_completed(data, step) do
+    if PersistenceOptions.artifact_logical_name(step.persistence_options) do
+      case fetch_completed_execution(data, step) do
+        nil -> {:error, :completed_execution_not_found}
+        execution -> prepare(step, execution.output)
+      end
+    else
+      {:ok, :skip}
     end
   end
 
-  defp persist_artifact(data, step, execution, logical_name) do
-    output_schema = WorkflowStep.output_schema(step)
+  defp fetch_completed_execution(data, step)
+       when scoped_task(data) and is_binary(data.task_run_id) and is_binary(step.id) do
+    query = completed_executions(data, step)
 
-    with :ok <- require_output_schema(output_schema),
-         {:ok, decoded_output} <- decode_output(execution.output),
-         :ok <- OutputValidator.validate_output(decoded_output, output_schema),
-         {:ok, body} <- Jason.encode(decoded_output) do
-      upsert_task_artifact(data, logical_name, body)
+    case data.current_execution_id do
+      nil -> Repo.one(query)
+      id -> Repo.one(where(query, [e], e.id == ^id))
     end
   end
 
-  defp upsert_task_artifact(data, logical_name, body) do
-    artifact_attrs = %{filename: "#{logical_name}.json", body: body}
+  defp fetch_completed_execution(_data, _step), do: nil
 
-    case Artifacts.get_for_subject_by_logical_name(
-           data.user_id,
-           data.project_id,
-           "task",
-           data.task.id,
-           logical_name
-         ) do
+  defp completed_executions(data, step) do
+    from e in StepExecution,
+      where:
+        e.user_id == ^data.user_id and e.project_id == ^data.project_id and
+          e.task_id == ^data.task.id and e.task_run_id == ^data.task_run_id and
+          e.step_id == ^step.id and e.status == "completed",
+      select: %{output: e.output},
+      order_by: [desc: e.inserted_at, desc: e.id],
+      limit: 1
+  end
+
+  @spec append_upsert_multi(Multi.t(), FSMData.t(), prepared(), term()) :: Multi.t()
+  def append_upsert_multi(multi, data, prepared, operation \\ :output_artifact)
+
+  def append_upsert_multi(multi, _data, {:ok, :skip}, _operation), do: multi
+
+  def append_upsert_multi(multi, _data, {:error, reason}, operation),
+    do: Multi.error(multi, operation, reason)
+
+  def append_upsert_multi(multi, data, {:ok, %{logical_name: name, body: body}}, operation)
+      when scoped_task(data) do
+    Multi.run(multi, operation, fn repo, _changes ->
+      # Serialize even the first write, when there is no link row to lock yet.
+      scope =
+        from t in Task,
+          where:
+            t.id == ^data.task.id and t.user_id == ^data.user_id and
+              t.project_id == ^data.project_id,
+          select: t.id,
+          lock: "FOR UPDATE"
+
+      case repo.one(scope) do
+        nil -> {:error, :subject_scope_mismatch}
+        task_id -> upsert(data, task_id, name, %{filename: name <> ".json", body: body})
+      end
+    end)
+  end
+
+  def append_upsert_multi(multi, _data, {:ok, %{}}, operation),
+    do: Multi.error(multi, operation, :subject_scope_mismatch)
+
+  defp upsert(%{user_id: user, project_id: project}, task_id, name, attrs) do
+    case Artifacts.get_for_subject_by_logical_name(user, project, "task", task_id, name) do
       {:ok, artifact} ->
-        case Artifacts.update(data.user_id, artifact.id, artifact_attrs) do
-          {:ok, _updated_artifact} -> :ok
-          {:error, reason} -> {:error, reason}
-        end
+        Artifacts.update(artifact, attrs)
 
       {:error, :not_found} ->
-        case Artifacts.create_and_link(
-               data.user_id,
-               data.project_id,
-               artifact_attrs,
-               %{subject_type: "task", subject_id: data.task.id, logical_name: logical_name}
-             ) do
-          {:ok, _result} -> :ok
-          {:error, reason} -> {:error, reason}
+        link_attrs = %{subject_type: "task", subject_id: task_id, logical_name: name}
+
+        with {:ok, artifact} <- Artifacts.insert(user, project, attrs),
+             {:ok, _link} <- ArtifactLinks.insert(user, project, artifact.id, link_attrs) do
+          {:ok, artifact}
         end
     end
   end
-
-  defp fetch_completed_execution(data, step) do
-    case data.current_execution_id do
-      execution_id when is_binary(execution_id) ->
-        fetch_completed_execution(data, step, execution_id)
-
-      _ ->
-        execution =
-          Repo.one(
-            from(execution in StepExecution,
-              where:
-                execution.task_id == ^data.task.id and
-                  execution.task_run_id == ^data.task_run_id and
-                  execution.step_id == ^step.id and
-                  execution.status == "completed",
-              order_by: [desc: execution.inserted_at, desc: execution.id],
-              limit: 1
-            )
-          )
-
-        case execution do
-          %StepExecution{} = execution -> {:ok, execution}
-          nil -> {:error, :completed_execution_not_found}
-        end
-    end
-  end
-
-  defp fetch_completed_execution(data, step, execution_id) do
-    case Repo.get_by(StepExecution,
-           id: execution_id,
-           task_id: data.task.id,
-           task_run_id: data.task_run_id,
-           step_id: step.id,
-           user_id: data.user_id,
-           project_id: data.project_id,
-           status: "completed"
-         ) do
-      %StepExecution{} = execution -> {:ok, execution}
-      nil -> {:error, :completed_execution_not_found}
-    end
-  end
-
-  defp require_output_schema(schema) when is_map(schema), do: :ok
-  defp require_output_schema(_schema), do: {:error, :missing_output_schema}
-
-  defp decode_output(output) when is_binary(output), do: StructuredOutput.decode(output)
-  defp decode_output(_output), do: {:error, :missing_output}
 end

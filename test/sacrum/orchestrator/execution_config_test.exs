@@ -1,9 +1,75 @@
 defmodule Sacrum.Orchestrator.ExecutionConfigTest do
   use ExUnit.Case, async: true
 
+  use ExUnitProperties
+
   alias Sacrum.Orchestrator.{ExecutionConfig, PromptContext, PromptRenderer, ScriptRenderer}
   alias Sacrum.Repo.Schemas.WorkflowStep
   alias Sacrum.Repo.Schemas.WorkflowStep.Config
+
+  property "executed output nodes reject collections" do
+    check all(
+            value <- one_of([list_of(integer()), map_of(string(:alphanumeric), integer())]),
+            key <- string(:alphanumeric, min_length: 1)
+          ) do
+      for node <- ["{{ item }}", "{% echo item %}", "{% cycle item %}"] do
+        script = "{% if enabled %}{% for item in values %}" <> node <> "{% endfor %}{% endif %}"
+        step = %WorkflowStep{id: key, config: %Config.Execute{script: script}}
+        context = %{"enabled" => true, "values" => [value]}
+
+        assert {:error, %{path: "$.script", stage: :render, step_id: ^key, message: message}} =
+                 ExecutionConfig.render(step, context)
+
+        assert message =~ "cannot be interpolated"
+      end
+    end
+  end
+
+  property "context strings render exactly once" do
+    check all(key <- string(:alphanumeric, min_length: 1)) do
+      for node <- ["{{ item }}", "{% echo item %}", "{% cycle item %}"] do
+        step = %WorkflowStep{config: %Config.Execute{script: node}}
+        literal = "{{ " <> key <> " }}"
+
+        assert {:ok, %{script: ^literal}} =
+                 ExecutionConfig.render(step, %{"item" => literal})
+      end
+    end
+  end
+
+  property "blank scripts are rejected" do
+    check all(blank <- list_of(member_of([" ", "\t", "\n"]))) do
+      assert {:error, %{path: "$.script"}} = ScriptRenderer.render(Enum.join(blank), %{})
+    end
+  end
+
+  property "context diagnostics identify the invalid array element" do
+    check all(index <- integer(0..10)) do
+      assert {:error, %{path: path}} =
+               Config.Execute.validate_context(%{
+                 "items" => List.duplicate(nil, index) ++ [:invalid]
+               })
+
+      assert path == "$.context.items[#{index}]"
+    end
+  end
+
+  test "Solid collection coercion errors remain render diagnostics" do
+    assert {:error, %{stage: :render}} =
+             ScriptRenderer.render("{% for pair in obj %}{{ pair }}{% endfor %}", %{
+               "obj" => %{"a" => %{}}
+             })
+
+    assert {:error, %{stage: :render}} =
+             ScriptRenderer.render("{{ items | sort_natural }}", %{"items" => [%{}, %{}]})
+  end
+
+  test "rejects a missing script and an unsupported config" do
+    assert {:error, %{path: "$.script"}} = ScriptRenderer.render(nil, %{})
+
+    assert {:error, %{path: "$.config"}} =
+             ExecutionConfig.render(%WorkflowStep{config: %URI{}}, %{})
+  end
 
   test "execute snapshots the entire typed context unchanged and renders only its script" do
     output = %{

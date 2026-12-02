@@ -277,6 +277,24 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
 
       execution = dispatch_judge(user, task, judge)
 
+      result = Jason.encode!(@answers)
+
+      assert %{"status" => "completed", "output" => ^result} =
+               StructuredInference.prepare_update(execution, %{
+                 "status" => "started",
+                 status: "completed",
+                 output: result
+               })
+
+      at_limit = result <> String.duplicate(" ", 1_048_576 - byte_size(result))
+      assert %{"output" => ^at_limit} = StructuredInference.complete(execution, at_limit)
+
+      assert %{
+               "status" => "failed",
+               "output" => "structured output rejected: answers exceed 1048576 bytes"
+             } =
+               StructuredInference.complete(execution, at_limit <> " ")
+
       invalid = [
         Map.delete(@answers, "approved"),
         Map.put(@answers, "extra", %{"type" => "noul", "noul" => 0.5}),

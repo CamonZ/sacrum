@@ -33,21 +33,40 @@ defmodule Sacrum.Orchestrator.ExecutionConfig do
     end
   end
 
-  def render(%WorkflowStep{config: %Config.StructuredInference{} = config}, context) do
-    with {:ok, %{"state" => state}} <-
-           HandoffTemplate.resolve_config(%{"state" => config.state}, context, "$") do
-      {:ok, %{config | state: state}}
+  def render(%WorkflowStep{config: %Config.StructuredInference{} = config} = step, context) do
+    case HandoffTemplate.resolve_config(%{"state" => config.state}, context, "$") do
+      {:ok, %{"state" => state}} ->
+        {:ok, %{config | state: state}}
+
+      {:error, error} ->
+        {:error, error |> Map.put_new(:stage, :render) |> Map.put(:step_id, step.id)}
     end
   end
 
-  def render(%WorkflowStep{config: %Config.Execute{} = config}, context) do
+  def render(%WorkflowStep{config: %Config.Execute{} = config} = step, context) do
     with :ok <- Config.Execute.validate_context(context),
          {:ok, script} <- ScriptRenderer.render(config.script, context) do
       {:ok, %{config | context: context, script: script}}
+    else
+      {:error, error} ->
+        {:error, error |> Map.put_new(:stage, :render) |> Map.put(:step_id, step.id)}
     end
   end
 
-  def render(%WorkflowStep{config: config}, _context), do: {:ok, config}
+  def render(%WorkflowStep{config: nil}, _context), do: {:ok, nil}
+  def render(%WorkflowStep{config: %Config.Route{} = config}, _context), do: {:ok, config}
+  def render(%WorkflowStep{config: %Config.WaitChildren{} = config}, _context), do: {:ok, config}
+
+  def render(%WorkflowStep{id: id}, _context),
+    do:
+      {:error,
+       %{
+         code: :step_config_render_failed,
+         stage: :render,
+         step_id: id,
+         path: "$.config",
+         message: "unsupported step configuration"
+       }}
 
   defp render_field(step, field, context) do
     case PromptRenderer.render(Map.fetch!(step.config, field), context) do
