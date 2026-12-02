@@ -180,7 +180,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
       updated_task =
         Task
         |> Repo.get!(fixture.task.id)
-        |> Sacrum.Orchestrator.PromptRenderer.preload_for_rendering()
+        |> Sacrum.Repo.Tasks.preload_for_rendering()
 
       assert {:ok, destination_execution} =
                ExecutionDispatcher.create_and_dispatch(
@@ -227,7 +227,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
       updated_task =
         Task
         |> Repo.get!(fixture.task.id)
-        |> Sacrum.Orchestrator.PromptRenderer.preload_for_rendering()
+        |> Sacrum.Repo.Tasks.preload_for_rendering()
 
       assert {:ok, destination_execution} =
                ExecutionDispatcher.create_and_dispatch(
@@ -392,7 +392,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
       updated_task =
         Task
         |> Repo.get!(fixture.task.id)
-        |> Sacrum.Orchestrator.PromptRenderer.preload_for_rendering()
+        |> Sacrum.Repo.Tasks.preload_for_rendering()
 
       assert updated_task.workflow_id == fixture.destination_workflow.id
 
@@ -474,7 +474,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
         updated_task =
           Task
           |> Repo.get!(fixture.task.id)
-          |> Sacrum.Orchestrator.PromptRenderer.preload_for_rendering()
+          |> Sacrum.Repo.Tasks.preload_for_rendering()
 
         assert {:ok, destination_execution} =
                  ExecutionDispatcher.create_and_dispatch(

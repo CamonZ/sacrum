@@ -17,9 +17,9 @@ defmodule Sacrum.Orchestrator.ExecutionConfig do
   alias Sacrum.Routing.HandoffTemplate
 
   @spec render(WorkflowStep.t(), map()) :: {:ok, Config.t()} | {:error, term()}
-  def render(%WorkflowStep{config: %Config.LlmInference{} = config}, context) do
+  def render(%WorkflowStep{config: %Config.LlmInference{} = config} = step, context) do
     with :ok <- Config.McpConfig.validate(config.agent_config),
-         {:ok, prompt} <- PromptRenderer.render(config.prompt, context) do
+         {:ok, prompt} <- render_field(step, :prompt, context) do
       {:ok, %{config | prompt: prompt}}
     end
   end
@@ -27,8 +27,8 @@ defmodule Sacrum.Orchestrator.ExecutionConfig do
   def render(%WorkflowStep{config: %Config.HumanInput{question: nil} = config}, _context),
     do: {:ok, config}
 
-  def render(%WorkflowStep{config: %Config.HumanInput{} = config}, context) do
-    with {:ok, question} <- PromptRenderer.render(config.question, context) do
+  def render(%WorkflowStep{config: %Config.HumanInput{} = config} = step, context) do
+    with {:ok, question} <- render_field(step, :question, context) do
       {:ok, %{config | question: question}}
     end
   end
@@ -48,4 +48,19 @@ defmodule Sacrum.Orchestrator.ExecutionConfig do
   end
 
   def render(%WorkflowStep{config: config}, _context), do: {:ok, config}
+
+  defp render_field(step, field, context) do
+    case PromptRenderer.render(Map.fetch!(step.config, field), context) do
+      {:ok, _text} = success ->
+        success
+
+      {:error, diagnostic} ->
+        {:error,
+         Map.merge(diagnostic, %{
+           code: :step_config_render_failed,
+           step_id: step.id,
+           path: "$.#{field}"
+         })}
+    end
+  end
 end

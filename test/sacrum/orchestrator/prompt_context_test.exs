@@ -1,431 +1,129 @@
 defmodule Sacrum.Orchestrator.PromptContextTest do
   use Sacrum.DataCase, async: true
 
-  import Sacrum.OrchestratorFixtures,
-    only: [create_user: 0, create_project: 1, create_task: 3, linear_workflow_fixture: 3]
+  import Sacrum.OrchestratorFixtures
 
   alias Sacrum.Accounts
   alias Sacrum.Orchestrator.{PromptContext, PromptRenderer}
-  alias Sacrum.Repo
+  alias Sacrum.QueryCounter
 
-  setup do
+  test "one scoped query matches the in-memory identity projection for every tenant and run" do
+    scopes = create_scopes()
+    links = create_links(scopes)
+    all_ids = [Ecto.UUID.generate() | Enum.map(scopes, & &1.execution.id)]
+
+    for scope <- Enum.uniq_by(scopes, & &1.run.id), ids <- [[], Enum.reverse(all_ids)] do
+      history = Enum.map(ids, &%{id: &1})
+
+      {context, [statement]} =
+        QueryCounter.capture(fn ->
+          PromptContext.build_context(scope.task, %{history: history}, nil, scope.run)
+        end)
+
+      assert context["artifacts"] == expected_namespaces(scope, ids, scopes, links)
+      assert String.contains?(statement, "step_executions") == (ids != [])
+      refute statement =~ ~s("body")
+      refute inspect(context) =~ "private artifact body"
+    end
+
+    first = hd(scopes)
+    foreign = List.last(scopes)
+    base = Map.take(expected_namespaces(first, [], scopes, links), ["project", "task"])
+    assert PromptContext.build_context(first.task, %{}, nil)["artifacts"] == base
+
+    assert PromptContext.build_context(
+             first.task,
+             %{history: [%{id: foreign.execution.id}]},
+             nil,
+             foreign.run
+           )["artifacts"] ==
+             Map.merge(base, %{"task_run" => %{}, "step_execution" => %{"history" => []}})
+  end
+
+  test "Liquid bracket access resolves a hyphenated task artifact" do
     user = create_user()
     project = create_project(user)
-    {workflow, [step]} = linear_workflow_fixture(user, project, [%{}])
-    task = create_task(user, project, workflow)
-    %{user: user, project: project, task: task, workflow: workflow, step: step}
+    {:ok, task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Bracket access"})
+    link = create_link(user, project, "task", task.id, "build-output")
+    context = PromptContext.build_context(task, %{}, nil)
+
+    assert PromptRenderer.render(~s|{{ artifacts["task"]["build-output"].id }}|, context) ==
+             {:ok, link.artifact_id}
   end
 
-  describe "build_context/3" do
-    test "combines task, execution, and workflow contexts", %{
-      workflow: workflow,
-      step: step,
-      task: task
-    } do
-      step_with_workflow = Repo.preload(step, :workflow)
-      task_with_workflow = Repo.preload(task, :workflow)
+  defp create_scopes do
+    for user <- [create_user(), create_user()],
+        project <- [create_project(user), create_project(user)],
+        {workflow, [step]} = linear_workflow_fixture(user, project, [%{}]),
+        task <- [create_task(user, project, workflow), create_task(user, project, workflow)],
+        run <- [
+          create_task_run(user, task, %{status: :completed}),
+          create_task_run(user, task, %{status: :completed})
+        ],
+        _attempt <- 1..2 do
+      execution =
+        create_step_execution(user, task, workflow, step, %{
+          "task_run_id" => run.id,
+          "status" => "completed"
+        })
 
-      execution_data = %{
-        previous: %{output: "some output"},
-        run_count: 2,
-        completed_count: 1,
-        failed_count: 1
-      }
-
-      context =
-        PromptContext.build_context(task_with_workflow, execution_data, step_with_workflow)
-
-      assert is_map(context)
-      assert Map.has_key?(context, "task")
-      assert Map.has_key?(context, "execution")
-      assert Map.has_key?(context, "workflow")
-      assert context["artifacts"] == %{"project" => %{}, "task" => %{}}
-
-      assert context["task"]["id"] == to_string(task.id)
-      assert context["task"]["title"] == task.title
-      assert context["execution"]["run_count"] == 2
-      assert context["workflow"]["name"] == workflow.name
-    end
-
-    test "build_context/4 adds a scoped identity-only TaskRun namespace", %{
-      user: user,
-      project: project,
-      task: task
-    } do
-      {:ok, task_run} = Accounts.TaskRuns.insert(user.id, project.id, task.id, %{status: :queued})
-
-      {:ok, %{artifact: artifact}} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          project.id,
-          %{filename: "task-run-result.json", body: "private task-run body"},
-          %{subject_type: "task_run", subject_id: task_run.id, logical_name: "result"}
-        )
-
-      context = PromptContext.build_context(task, %{}, nil, task_run)
-
-      assert context["artifacts"]["task_run"] == %{"result" => %{"id" => artifact.id}}
-      refute inspect(context) =~ "private task-run body"
-
-      {:ok, other_task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Other Task"})
-      {:ok, other_run} = Accounts.TaskRuns.insert(user.id, project.id, other_task.id)
-
-      assert PromptContext.build_context(task, %{}, nil, other_run)["artifacts"]["task_run"] ==
-               %{}
-    end
-
-    test "handles nil workflow_step gracefully", %{task: task} do
-      execution_data = %{
-        inputs: %{review: %{"required" => true}},
-        history: [
-          %{
-            step_name: "review",
-            status: "completed",
-            output: "raw",
-            typed_output: %{"score" => 9}
-          },
-          %{step_name: "ignored", status: "failed", output: "no"}
-        ]
-      }
-
-      context = PromptContext.build_context(task, execution_data, nil)
-
-      assert context["task"]["id"] == to_string(task.id)
-      assert context["workflow"] == %{}
-      assert context["inputs"] == %{"review" => %{"required" => true}}
-      assert context["steps"] == %{"review" => %{"output" => %{"score" => 9}}}
+      %{user: user, project: project, task: task, run: run, execution: execution}
     end
   end
 
-  describe "build_artifacts_context/1" do
-    test "maps task logical names to identity-only values with bracket-compatible keys", %{
-      user: user,
-      project: project,
-      task: task
-    } do
-      {:ok, %{artifact: result}} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          project.id,
-          %{filename: "result.json", body: "private result body"},
-          %{subject_type: "task", subject_id: task.id, logical_name: "result"}
-        )
+  defp create_links(scopes) do
+    subjects =
+      for scope <- scopes,
+          {type, subject} <- [
+            {"project", scope.project},
+            {"task", scope.task},
+            {"task_run", scope.run},
+            {"step_execution", scope.execution}
+          ],
+          do: {scope.user, scope.project, type, subject.id}
 
-      {:ok, %{artifact: hyphenated}} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          project.id,
-          %{filename: "build-output.json", body: "private build body"},
-          %{subject_type: "task", subject_id: task.id, logical_name: "build-output"}
-        )
-
-      context = PromptContext.build_artifacts_context(task)
-
-      assert context == %{
-               "result" => %{"id" => result.id},
-               "build-output" => %{"id" => hyphenated.id}
-             }
-
-      refute inspect(context) =~ "private result body"
-      refute inspect(context) =~ "private build body"
-
-      assert {:ok, rendered} =
-               PromptRenderer.render(
-                 ~s|result={{ artifacts["task"]["result"].id }} build={{ artifacts["task"]["build-output"].id }}|,
-                 %{"artifacts" => %{"task" => context}}
-               )
-
-      assert rendered == "result=#{result.id} build=#{hyphenated.id}"
-    end
-
-    test "returns an empty task namespace when no named artifacts are attached", %{task: task} do
-      assert PromptContext.build_artifacts_context(task) == %{}
-
-      assert {:ok, rendered} =
-               PromptRenderer.render(
-                 ~s|missing={{ artifacts["task"]["missing"].id }}|,
-                 %{"artifacts" => %{"task" => %{}}}
-               )
-
-      assert rendered == "missing="
-    end
-
-    test "does not expose artifacts attached to another task", %{
-      user: user,
-      project: project,
-      workflow: workflow,
-      task: task
-    } do
-      other_task = create_task(user, project, workflow)
-
-      {:ok, %{artifact: _unrelated}} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          project.id,
-          %{filename: "unrelated.txt", body: "unrelated body"},
-          %{subject_type: "task", subject_id: other_task.id, logical_name: "result"}
-        )
-
-      context = PromptContext.build_artifacts_context(task)
-
-      assert context == %{}
-      refute Map.has_key?(context, "result")
-    end
-
-    test "resolves project and task artifacts in explicit namespaces", %{
-      user: user,
-      project: project,
-      task: task
-    } do
-      {:ok, %{artifact: project_result}} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          project.id,
-          %{filename: "project-result.json", body: "private project body"},
-          %{subject_type: "project", subject_id: project.id, logical_name: "result"}
-        )
-
-      {:ok, %{artifact: task_result}} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          project.id,
-          %{filename: "task-result.json", body: "private task body"},
-          %{subject_type: "task", subject_id: task.id, logical_name: "result"}
-        )
-
-      context = PromptContext.build_context(task, %{}, nil)
-
-      assert context["artifacts"] == %{
-               "project" => %{"result" => %{"id" => project_result.id}},
-               "task" => %{"result" => %{"id" => task_result.id}}
-             }
-
-      refute inspect(context["artifacts"]) =~ "private project body"
-      refute inspect(context["artifacts"]) =~ "private task body"
-
-      assert {:ok, rendered} =
-               PromptRenderer.render(
-                 ~s|project={{ artifacts["project"]["result"].id }} task={{ artifacts["task"]["result"].id }}|,
-                 context
-               )
-
-      assert rendered == "project=#{project_result.id} task=#{task_result.id}"
-    end
-
-    test "requires an explicit subject for the reusable resolver", %{
-      user: user,
-      project: project,
-      task: task
-    } do
-      {:ok, %{artifact: artifact}} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          project.id,
-          %{filename: "result.json", body: "private result body"},
-          %{subject_type: "task", subject_id: task.id, logical_name: "result"}
-        )
-
-      assert PromptContext.build_artifacts_context(
-               user.id,
-               project.id,
-               "task",
-               task.id
-             ) == %{"result" => %{"id" => artifact.id}}
-    end
-
-    test "does not resolve project or task artifacts from another project or user", %{
-      user: user,
-      task: task
-    } do
-      other_project = create_project(user)
-      {other_workflow, _} = linear_workflow_fixture(user, other_project, [%{}])
-      other_task = create_task(user, other_project, other_workflow)
-      other_user = create_user()
-      other_user_project = create_project(other_user)
-
-      {:ok, _} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          other_project.id,
-          %{filename: "other-project.json", body: "other project body"},
-          %{subject_type: "project", subject_id: other_project.id, logical_name: "result"}
-        )
-
-      {:ok, _} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          other_project.id,
-          %{filename: "other-task.json", body: "other task body"},
-          %{subject_type: "task", subject_id: other_task.id, logical_name: "result"}
-        )
-
-      {:ok, _} =
-        Accounts.Artifacts.create_and_link(
-          other_user.id,
-          other_user_project.id,
-          %{filename: "other-user.json", body: "other user body"},
-          %{subject_type: "project", subject_id: other_user_project.id, logical_name: "result"}
-        )
-
-      context = PromptContext.build_context(task, %{}, nil)
-
-      assert context["artifacts"] == %{"project" => %{}, "task" => %{}}
-
-      assert {:ok, rendered} =
-               PromptRenderer.render(
-                 ~s|project={{ artifacts["project"]["result"].id }} task={{ artifacts["task"]["result"].id }}|,
-                 context
-               )
-
-      assert rendered == "project= task="
-      refute inspect(context) =~ "other project body"
-      refute inspect(context) =~ "other task body"
-      refute inspect(context) =~ "other user body"
-    end
-
-    test "keeps hyphenated logical names isolated within each namespace", %{
-      user: user,
-      project: project,
-      task: task
-    } do
-      {:ok, %{artifact: project_artifact}} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          project.id,
-          %{filename: "project-build.json", body: "project build body"},
-          %{
-            subject_type: "project",
-            subject_id: project.id,
-            logical_name: "build-output"
-          }
-        )
-
-      {:ok, %{artifact: task_artifact}} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          project.id,
-          %{filename: "task-build.json", body: "task build body"},
-          %{subject_type: "task", subject_id: task.id, logical_name: "build-output"}
-        )
-
-      context = PromptContext.build_context(task, %{}, nil)
-
-      assert {:ok, rendered} =
-               PromptRenderer.render(
-                 ~s|project={{ artifacts["project"]["build-output"].id }} task={{ artifacts["task"]["build-output"].id }}|,
-                 context
-               )
-
-      assert rendered == "project=#{project_artifact.id} task=#{task_artifact.id}"
-    end
+    for {user, project, type, id} <- Enum.uniq(subjects),
+        name <- ["build-output", nil],
+        do: create_link(user, project, type, id, name)
   end
 
-  describe "historical StepExecution artifact context" do
-    test "aligns identity-only artifacts to nearest-first history indexes", %{
-      user: user,
-      project: project,
-      workflow: workflow,
-      task: task
-    } do
-      {:ok, task_run} = Accounts.TaskRuns.insert(user.id, project.id, task.id, %{status: :queued})
+  defp create_link(user, project, type, id, name) do
+    {:ok, %{link: link}} =
+      Accounts.Artifacts.create_and_link(
+        user.id,
+        project.id,
+        %{filename: "result.json", body: "private artifact body"},
+        %{subject_type: type, subject_id: id, logical_name: name}
+      )
 
-      {:ok, older_execution} =
-        Accounts.StepExecutions.insert(user.id, %{
-          task_id: task.id,
-          project_id: project.id,
-          task_run_id: task_run.id,
-          workflow_id: workflow.id,
-          step_name: "older",
-          status: "completed"
-        })
+    link
+  end
 
-      {:ok, newer_execution} =
-        Accounts.StepExecutions.insert(user.id, %{
-          task_id: task.id,
-          project_id: project.id,
-          task_run_id: task_run.id,
-          workflow_id: workflow.id,
-          step_name: "newer",
-          status: "completed"
-        })
+  defp expected_namespaces(scope, ids, scopes, links) do
+    visible =
+      Enum.filter(links, &(&1.user_id == scope.user.id and &1.project_id == scope.project.id))
 
-      {:ok, %{artifact: older_artifact}} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          project.id,
-          %{filename: "older.json", body: "private older body"},
-          %{
-            subject_type: "step_execution",
-            subject_id: older_execution.id,
-            logical_name: "result"
-          }
-        )
+    run_ids = for other <- scopes, other.run.id == scope.run.id, do: other.execution.id
 
-      {:ok, %{artifact: newer_artifact}} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          project.id,
-          %{filename: "newer.json", body: "private newer body"},
-          %{
-            subject_type: "step_execution",
-            subject_id: newer_execution.id,
-            logical_name: "result"
-          }
-        )
+    history =
+      for id <- ids do
+        if id in run_ids, do: namespace(visible, "step_execution", id), else: %{}
+      end
 
-      {:ok, other_task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Other Task"})
-      {:ok, other_run} = Accounts.TaskRuns.insert(user.id, project.id, other_task.id)
+    %{
+      "project" => namespace(visible, "project", scope.project.id),
+      "task" => namespace(visible, "task", scope.task.id),
+      "task_run" => namespace(visible, "task_run", scope.run.id),
+      "step_execution" => %{"history" => history}
+    }
+  end
 
-      {:ok, other_execution} =
-        Accounts.StepExecutions.insert(user.id, %{
-          task_id: other_task.id,
-          project_id: project.id,
-          task_run_id: other_run.id,
-          workflow_id: workflow.id,
-          step_name: "other",
-          status: "completed"
-        })
-
-      {:ok, _} =
-        Accounts.Artifacts.create_and_link(
-          user.id,
-          project.id,
-          %{filename: "other.json", body: "private other body"},
-          %{
-            subject_type: "step_execution",
-            subject_id: other_execution.id,
-            logical_name: "result"
-          }
-        )
-
-      execution_data = %{
-        history: [
-          %{id: newer_execution.id},
-          %{id: older_execution.id},
-          %{id: Ecto.UUID.generate()}
-        ]
-      }
-
-      context = PromptContext.build_context(task, execution_data, nil, task_run)
-
-      assert context["artifacts"]["step_execution"]["history"] == [
-               %{"result" => %{"id" => newer_artifact.id}},
-               %{"result" => %{"id" => older_artifact.id}},
-               %{}
-             ]
-
-      refute inspect(context) =~ "private older body"
-      refute inspect(context) =~ "private newer body"
-      refute inspect(context) =~ "private other body"
-
-      assert {:ok, rendered} =
-               PromptRenderer.render(
-                 ~s|newer={{ artifacts["step_execution"]["history"][0]["result"].id }} older={{ artifacts["step_execution"]["history"][1]["result"].id }} missing={{ artifacts["step_execution"]["history"][2]["result"].id }}|,
-                 context
-               )
-
-      assert rendered ==
-               "newer=#{newer_artifact.id} older=#{older_artifact.id} missing="
-    end
+  defp namespace(links, type, id) do
+    for link <- links,
+        link.subject_type == type,
+        link.subject_id == id,
+        link.logical_name,
+        into: %{},
+        do: {link.logical_name, %{"id" => link.artifact_id}}
   end
 end

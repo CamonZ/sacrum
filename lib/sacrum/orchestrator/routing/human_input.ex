@@ -24,7 +24,6 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
     FSMData,
     OutputValidator,
     PromptContext,
-    PromptRenderer,
     Scheduler
   }
 
@@ -33,6 +32,7 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{ArtifactLink, StepExecution, Task, TaskRun, WorkflowStep}
   alias Sacrum.Repo.Schemas.WorkflowStep.Config
+  alias Sacrum.Repo.Tasks
   alias Sacrum.Tasks.Status
 
   @type resume_result :: {:ok, StepExecution.t()} | {:error, term()}
@@ -239,7 +239,7 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
   @spec render_config(FSMData.t(), Task.t(), WorkflowStep.t(), TaskRun.t()) ::
           {:ok, Config.t()} | {:error, term()}
   defp render_config(data, task, step, task_run) do
-    task = PromptRenderer.preload_for_rendering(task)
+    task = Tasks.preload_for_rendering(task)
 
     execution = %StepExecution{
       task_id: task.id,

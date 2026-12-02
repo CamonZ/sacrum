@@ -11,6 +11,7 @@ defmodule Sacrum.Repo.Artifacts do
   alias Sacrum.Repo.Schemas.Artifact
   alias Sacrum.Repo.Schemas.ArtifactLink
   alias Sacrum.Repo.Schemas.Project
+  alias Sacrum.Repo.Schemas.StepExecution
 
   defguardp is_user_project_scope(user_id, project_id)
             when is_binary(user_id) and is_binary(project_id)
@@ -98,6 +99,60 @@ defmodule Sacrum.Repo.Artifacts do
     |> Repo.all()
   end
 
+  @doc "Projects named identities for all prompt namespaces in a single scoped query."
+  @spec list_prompt_identities(String.t(), String.t(), String.t(), String.t() | nil, [String.t()]) ::
+          [map()]
+  def list_prompt_identities(user_id, project_id, task_id, run_id, execution_ids) do
+    base =
+      dynamic(
+        [_, link],
+        (link.subject_type == "project" and link.subject_id == ^project_id) or
+          (link.subject_type == "task" and link.subject_id == ^task_id)
+      )
+
+    subjects = include_run(base, run_id)
+    subjects = include_executions(subjects, user_id, project_id, task_id, run_id, execution_ids)
+
+    user_id
+    |> scoped_links(project_id)
+    |> where(^subjects)
+    |> where([_, link], not is_nil(link.logical_name))
+    |> select([artifact, link], %{
+      id: artifact.id,
+      logical_name: link.logical_name,
+      subject_type: link.subject_type,
+      subject_id: link.subject_id
+    })
+    |> Repo.all()
+  end
+
+  defp include_run(subjects, nil), do: subjects
+
+  defp include_run(subjects, id),
+    do:
+      dynamic(
+        [_, link],
+        ^subjects or (link.subject_type == "task_run" and link.subject_id == ^id)
+      )
+
+  defp include_executions(subjects, _, _, _, run_id, ids) when is_nil(run_id) or ids == [],
+    do: subjects
+
+  defp include_executions(subjects, user_id, project_id, task_id, run_id, ids) do
+    executions =
+      from e in StepExecution,
+        where:
+          e.id in ^ids and e.user_id == ^user_id and e.project_id == ^project_id and
+            e.task_id == ^task_id and e.task_run_id == ^run_id,
+        select: e.id
+
+    dynamic(
+      [_, link],
+      ^subjects or
+        (link.subject_type == "step_execution" and link.subject_id in subquery(executions))
+    )
+  end
+
   @spec get_for_subject_by_logical_name(
           String.t(),
           String.t(),
@@ -120,10 +175,16 @@ defmodule Sacrum.Repo.Artifacts do
   end
 
   defp subject_artifacts_query(user_id, project_id, subject_type, subject_id) do
+    user_id
+    |> scoped_links(project_id)
+    |> where([_, link], link.subject_type == ^subject_type and link.subject_id == ^subject_id)
+  end
+
+  defp scoped_links(user_id, project_id) do
     Artifact
     |> join(:inner, [artifact], link in ArtifactLink, on: link.artifact_id == artifact.id)
     |> where_in_scope(user_id, project_id)
-    |> where_subject_link_in_scope(user_id, project_id, subject_type, subject_id)
+    |> where([_, link], link.user_id == ^user_id and link.project_id == ^project_id)
   end
 
   defp where_in_scope(query, user_id, project_id) do
@@ -143,15 +204,6 @@ defmodule Sacrum.Repo.Artifacts do
       nil -> {:error, :not_found}
       artifact -> {:ok, artifact}
     end
-  end
-
-  defp where_subject_link_in_scope(query, user_id, project_id, subject_type, subject_id) do
-    where(
-      query,
-      [_artifact, link],
-      link.user_id == ^user_id and link.project_id == ^project_id and
-        link.subject_type == ^subject_type and link.subject_id == ^subject_id
-    )
   end
 
   defp apply_artifact_order(query) do

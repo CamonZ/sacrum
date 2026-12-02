@@ -32,6 +32,35 @@ defmodule Sacrum.Repo.TasksTest do
     |> Tasks.update()
   end
 
+  test "reloads the current step in full and projects only sibling identities in four queries" do
+    project = create_project(create_user())
+    {:ok, workflow} = Workflows.insert(project, %{name: "Render"})
+
+    {:ok, current} =
+      WorkflowSteps.insert(workflow, workflow_step_attrs(%{name: "Current", step_order: 1}))
+
+    {:ok, sibling} =
+      WorkflowSteps.insert(workflow, workflow_step_attrs(%{name: "Sibling", step_order: 2}))
+
+    {:ok, workflow} = Workflows.update(workflow, %{initial_step_id: current.id})
+    {:ok, task} = Tasks.insert(project, %{title: "Render me"})
+    {:ok, task} = TaskWorkflows.assign_workflow(task, workflow)
+
+    # Keep Ecto preloads on this process for the telemetry counter.
+    {:ok, {{:ok, loaded}, statements}} =
+      Repo.transaction(fn ->
+        Sacrum.QueryCounter.capture(fn -> Tasks.get_for_rendering(task.id) end)
+      end)
+
+    assert length(statements) == 4
+    assert loaded.current_step.config == current.config
+
+    assert MapSet.new(loaded.workflow.workflow_steps, & &1.id) ==
+             MapSet.new([current.id, sibling.id])
+
+    assert Enum.all?(loaded.workflow.workflow_steps, &is_nil(&1.config))
+  end
+
   describe "insert/2" do
     test "creates task with valid attrs" do
       user = create_user()

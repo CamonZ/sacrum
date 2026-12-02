@@ -6,7 +6,7 @@ defmodule Sacrum.Orchestrator.RecoveryConcurrencyTest do
 
   alias Ecto.Adapters.SQL.Sandbox
   alias Sacrum.Accounts
-  alias Sacrum.Orchestrator.{ExecutionDispatcher, PromptRenderer}
+  alias Sacrum.Orchestrator.ExecutionDispatcher
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun}
 
@@ -145,7 +145,7 @@ defmodule Sacrum.Orchestrator.RecoveryConcurrencyTest do
 
     {:ok, task} = Repo.TaskWorkflows.assign_workflow(task, workflow)
     {:ok, run} = Accounts.TaskRuns.insert(user.id, project.id, task.id, %{status: :queued})
-    {PromptRenderer.preload_for_rendering(task), Repo.preload(step, :workflow), run}
+    {Sacrum.Repo.Tasks.preload_for_rendering(task), Repo.preload(step, :workflow), run}
   end
 
   # Hold the row until PostgreSQL confirms the second connection is blocked.

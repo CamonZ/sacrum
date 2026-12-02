@@ -2,7 +2,7 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
   use Sacrum.DataCase, async: true
 
   alias Sacrum.Accounts
-  alias Sacrum.Orchestrator.{ExecutionDispatcher, PromptRenderer}
+  alias Sacrum.Orchestrator.ExecutionDispatcher
   alias Sacrum.Repo.Schemas.{StepExecution, Task, WorkflowStep}
   alias Sacrum.Repo.Schemas.WorkflowStep.Config.LlmInference
 
@@ -314,7 +314,7 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
     # A workflow needs a step before it can be assigned.
     _first = create_step(%{user: user, project: project, workflow: workflow}, "First")
     {:ok, task} = Sacrum.Repo.TaskWorkflows.assign_workflow(task, workflow)
-    task = PromptRenderer.preload_for_rendering(task)
+    task = Sacrum.Repo.Tasks.preload_for_rendering(task)
 
     daemon_id = Task.workspace_daemon(task)
     :ok = connect_daemon(daemon_id, user.id)

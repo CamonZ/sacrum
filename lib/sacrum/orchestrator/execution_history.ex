@@ -1,218 +1,201 @@
 defmodule Sacrum.Orchestrator.ExecutionHistory do
   @moduledoc """
-  Builds execution history and context data for prompt rendering.
-
-  Collects previous execution output, handoff data, and run counts for a step.
+  Builds a nearest-first prompt history from executions in the validated TaskRun.
+  At most 100 prior executions enter the history. The last completed output and
+  the current step's terminal counts cover the entire run. The current execution
+  cannot supply its own previous output.
   """
 
   import Ecto.Query
-
-  alias Sacrum.Accounts.TaskRuns
-  alias Sacrum.Orchestrator.StructuredOutput
-  alias Sacrum.Repo
-  alias Sacrum.Repo.Schemas.{StepExecution, WorkflowStep}
-
   require Logger
 
-  @doc """
-  Builds execution data for a step execution in a validated TaskRun.
+  alias Sacrum.Orchestrator.StructuredOutput
+  alias Sacrum.Repo
+  alias Sacrum.Repo.Schemas.{StepExecution, Task, TaskRun}
 
-  History is collected from the current TaskRun only. The database query is
-  ordered oldest-first with an id tie-breaker, then exposed nearest-first for
-  prompt rendering. The execution currently being rendered is excluded when it
-  already has a persisted id.
-  """
-  @spec build_execution_data(
-          Sacrum.Repo.Schemas.Task.t(),
-          struct(),
-          Sacrum.Repo.Schemas.TaskRun.t()
-        ) :: map()
-  def build_execution_data(task, dispatched_execution, task_run) do
-    history = list_prior_executions(task, dispatched_execution, task_run)
+  @history_limit 100
 
-    %{}
-    |> Map.put(:history, history)
-    |> put_previous_output(task, task_run, dispatched_execution.id)
-    |> put_handoff(dispatched_execution.handoff)
-    |> put_run_counts(task, task_run, dispatched_execution.step_id)
-  end
-
-  @doc """
-  Adds the most recent completed output from the current TaskRun.
-  """
-  @spec put_previous_output(
-          map(),
-          Sacrum.Repo.Schemas.Task.t(),
-          Sacrum.Repo.Schemas.TaskRun.t(),
-          binary() | nil
-        ) :: map()
-  def put_previous_output(data, task, task_run, current_execution_id) do
-    query =
+  @spec build_execution_data(Task.t(), StepExecution.t(), TaskRun.t()) :: map()
+  def build_execution_data(task, execution, task_run) do
+    scope =
       from(e in StepExecution,
         where:
           e.user_id == ^task.user_id and e.project_id == ^task.project_id and
-            e.task_id == ^task.id and e.task_run_id == ^task_run.id and
-            e.status == "completed",
-        order_by: [desc: e.inserted_at, desc: e.id],
-        limit: 1
+            e.task_id == ^task.id and e.task_run_id == ^task_run.id
       )
 
-    query = exclude_current_execution(query, current_execution_id)
+    visible =
+      from(e in scope,
+        where: ^prior_predicate(execution),
+        order_by: [desc: e.inserted_at, desc: e.id],
+        limit: @history_limit,
+        select: %{id: e.id}
+      )
 
-    case Repo.one(query) do
-      nil ->
+    # Materialize only the limited IDs. Fetch their payloads by primary key.
+    # A single summary row represents the remaining executions, including any
+    # newer than a persisted cursor. Its payload is their latest completion.
+    visible_ids = from(h in "visible_history", select: h.id)
+
+    kept =
+      from(e in projected(scope),
+        where: e.id in subquery(visible_ids),
+        select_merge: %{visible: true, remaining_completed: 0, remaining_failed: 0}
+      )
+
+    others = hidden_summary(scope, visible_ids, execution)
+    combined = union_all(kept, ^others)
+
+    ordered = from(r in subquery(combined), order_by: [desc: r.inserted_at, desc: r.id])
+    query = with_cte(ordered, "visible_history", as: ^visible)
+    data = build(Repo.all(query), execution)
+
+    for diagnostic <- data.diagnostics do
+      Logger.warning(
+        "Structured output decode failed for task #{task.id}, run #{task_run.id}, " <>
+          "step #{execution.step_id}, source execution #{diagnostic.execution_id}: #{diagnostic.reason}"
+      )
+    end
+
+    data
+  end
+
+  defp projected(scope) do
+    from(e in scope,
+      select: %{
+        id: e.id,
+        step_id: e.step_id,
+        step_name: e.step_name,
+        status: e.status,
+        output: e.output,
+        duration_ms: e.duration_ms,
+        inserted_at: e.inserted_at,
+        # Mirror WorkflowStep.output_schema/1 without transferring each step's config JSONB.
+        structured?:
+          type(
+            fragment(
+              """
+              CASE WHEN ? = 'structured_inference'
+                THEN jsonb_typeof(?->'questions') = 'object' AND ?->'questions' <> '{}'::jsonb
+                ELSE jsonb_typeof(?->'output_schema') = 'object' END
+              """,
+              e.step_type,
+              e.config,
+              e.config,
+              e.config
+            ),
+            :boolean
+          )
+      }
+    )
+  end
+
+  defp hidden_summary(scope, visible_ids, execution) do
+    same_step = matching_step(execution)
+    completed = dynamic([e], over(filter(count(), ^same_step and e.status == "completed"), []))
+    failed = dynamic([e], over(filter(count(), ^same_step and e.status == "failed"), []))
+
+    summary =
+      from(e in projected(scope),
+        where: e.status in ["completed", "failed"] and e.id not in subquery(visible_ids),
+        order_by: ^[desc: previous_candidate(execution), desc: :inserted_at, desc: :id],
+        limit: 1,
+        select_merge: ^%{visible: false, remaining_completed: completed, remaining_failed: failed}
+      )
+
+    from(r in subquery(summary), select: r)
+  end
+
+  defp prior_predicate(%{id: id, inserted_at: timestamp})
+       when is_binary(id) and not is_nil(timestamp) do
+    dynamic([e], e.inserted_at < ^timestamp or (e.inserted_at == ^timestamp and e.id < ^id))
+  end
+
+  defp prior_predicate(_), do: dynamic(true)
+
+  defp previous_candidate(%{id: nil}), do: dynamic([e], e.status == "completed")
+  defp previous_candidate(%{id: id}), do: dynamic([e], e.status == "completed" and e.id != ^id)
+
+  defp matching_step(%{step_id: id, step_name: name}) do
+    dynamic(
+      [e],
+      e.step_id == type(^id, :binary_id) or
+        (is_nil(e.step_id) and e.step_name == type(^name, :string))
+    )
+  end
+
+  @doc "Folds projected rows in nearest-first order, reporting malformed structured output by execution ID."
+  @spec build([map()], StepExecution.t()) :: map()
+  def build(rows, execution) do
+    data = %{history: [], diagnostics: [], completed_count: 0, failed_count: 0}
+
+    data =
+      if is_map(execution.handoff), do: Map.put(data, :handoff, execution.handoff), else: data
+
+    data = Enum.reduce(rows, data, &add_row(&1, &2, execution))
+
+    Map.merge(data, %{
+      history: Enum.reverse(data.history),
+      diagnostics: Enum.reverse(data.diagnostics),
+      run_count: data.completed_count + data.failed_count
+    })
+  end
+
+  defp add_row(row, data, execution) do
+    visible? = row.visible
+
+    previous? =
+      row.status == "completed" and row.id != execution.id and not Map.has_key?(data, :previous)
+
+    data = add_counts(row, data, execution)
+
+    if visible? or previous? do
+      {output, data} = decode(row, data)
+      data = if previous?, do: Map.put(data, :previous, %{output: output}), else: data
+
+      if visible? do
+        entry =
+          Map.take(row, [:id, :step_id, :step_name, :status, :output, :duration_ms, :inserted_at])
+
+        %{data | history: [Map.put(entry, :typed_output, output) | data.history]}
+      else
         data
-
-      execution ->
-        output = decode_prior_output(execution.output, WorkflowStep.output_schema(execution))
-        Map.put(data, :previous, %{output: output})
+      end
+    else
+      data
     end
   end
 
-  @doc """
-  Decodes prior execution output as JSON when an output schema is present.
-  Falls back to the raw string on decode failure.
-  """
-  @spec decode_prior_output(String.t() | nil, map() | nil) :: term()
-  def decode_prior_output(output, schema) when is_binary(output) and is_map(schema) do
-    case StructuredOutput.decode(output) do
-      {:ok, decoded} ->
-        decoded
-
-      {:error, reason} ->
-        Logger.error(
-          "[ExecutionDispatcher] Failed to decode prior output as JSON: #{inspect(reason)}. Returning raw string."
-        )
-
-        output
-    end
-  end
-
-  def decode_prior_output(output, _schema), do: output
-
-  @doc """
-  Stores handoff data under the `:handoff` key when it is a map.
-  """
-  @spec put_handoff(map(), map() | nil) :: map()
-  def put_handoff(data, handoff) when is_map(handoff), do: Map.put(data, :handoff, handoff)
-  def put_handoff(data, _), do: data
-
-  @doc """
-  Adds `:completed_count`, `:failed_count`, and `:run_count` (their sum) for
-  the step's terminal executions.
-  """
-  @spec put_run_counts(map(), String.t(), String.t()) :: map()
-  def put_run_counts(data, task_id, step_id) do
-    step_name =
-      Repo.one(from(ws in WorkflowStep, where: ws.id == ^step_id, select: ws.name, limit: 1))
-
-    query = run_counts_query(task_id, step_id, step_name)
-
-    counts = query |> Repo.all() |> Map.new()
-    completed = Map.get(counts, "completed", 0)
-    failed = Map.get(counts, "failed", 0)
-
-    data
-    |> Map.put(:completed_count, completed)
-    |> Map.put(:failed_count, failed)
-    |> Map.put(:run_count, completed + failed)
-  end
-
-  @doc """
-  Adds terminal execution counts for a workflow step within one TaskRun.
-  """
-  @spec put_run_counts(
-          map(),
-          Sacrum.Repo.Schemas.Task.t(),
-          Sacrum.Repo.Schemas.TaskRun.t(),
-          String.t()
-        ) :: map()
-  def put_run_counts(data, task, task_run, step_id) do
-    step_name =
-      Repo.one(from(ws in WorkflowStep, where: ws.id == ^step_id, select: ws.name, limit: 1))
-
-    query = run_counts_query(task, task_run, step_id, step_name)
-
-    counts = query |> Repo.all() |> Map.new()
-    completed = Map.get(counts, "completed", 0)
-    failed = Map.get(counts, "failed", 0)
-
-    data
-    |> Map.put(:completed_count, completed)
-    |> Map.put(:failed_count, failed)
-    |> Map.put(:run_count, completed + failed)
-  end
-
-  defp list_prior_executions(task, dispatched_execution, task_run) do
-    task.user_id
-    |> TaskRuns.list_step_executions_for_run(task.project_id, task.id, task_run.id)
-    |> Enum.take_while(fn execution -> execution.id != dispatched_execution.id end)
-    |> Enum.reverse()
-    |> Enum.map(&execution_to_history/1)
-  end
-
-  defp execution_to_history(%StepExecution{} = execution) do
-    output_schema = WorkflowStep.output_schema(execution)
-
+  defp add_counts(%{visible: false} = row, data, _execution) do
     %{
-      id: execution.id,
-      step_id: execution.step_id,
-      step_name: execution.step_name,
-      status: execution.status,
-      output: execution.output,
-      typed_output: decode_prior_output(execution.output, output_schema),
-      duration_ms: execution.duration_ms,
-      inserted_at: execution.inserted_at
+      data
+      | completed_count: data.completed_count + row.remaining_completed,
+        failed_count: data.failed_count + row.remaining_failed
     }
   end
 
-  defp run_counts_query(task_id, step_id, nil) do
-    from(e in StepExecution,
-      where:
-        e.task_id == ^task_id and e.step_id == ^step_id and
-          e.status in ["completed", "failed", "cancelled"],
-      group_by: e.status,
-      select: {e.status, count(e.id)}
-    )
+  defp add_counts(row, data, execution) do
+    if (not is_nil(row.step_id) and row.step_id == execution.step_id) or
+         (is_nil(row.step_id) and row.step_name == execution.step_name) do
+      case row.status do
+        "completed" -> %{data | completed_count: data.completed_count + 1}
+        "failed" -> %{data | failed_count: data.failed_count + 1}
+        _ -> data
+      end
+    else
+      data
+    end
   end
 
-  defp run_counts_query(task_id, step_id, step_name) do
-    from(e in StepExecution,
-      where:
-        e.task_id == ^task_id and
-          (e.step_id == ^step_id or (is_nil(e.step_id) and e.step_name == ^step_name)) and
-          e.status in ["completed", "failed", "cancelled"],
-      group_by: e.status,
-      select: {e.status, count(e.id)}
-    )
+  defp decode(%{structured?: true, output: output, id: id}, data) when is_binary(output) do
+    case StructuredOutput.decode(output) do
+      {:ok, decoded} ->
+        {decoded, data}
+
+      {:error, reason} ->
+        {output, %{data | diagnostics: [%{execution_id: id, reason: reason} | data.diagnostics]}}
+    end
   end
 
-  defp run_counts_query(task, task_run, step_id, nil) do
-    from(e in StepExecution,
-      where:
-        e.user_id == ^task.user_id and e.project_id == ^task.project_id and
-          e.task_id == ^task.id and e.task_run_id == ^task_run.id and e.step_id == ^step_id and
-          e.status in ["completed", "failed", "cancelled"],
-      group_by: e.status,
-      select: {e.status, count(e.id)}
-    )
-  end
-
-  defp run_counts_query(task, task_run, step_id, step_name) do
-    from(e in StepExecution,
-      where:
-        e.user_id == ^task.user_id and e.project_id == ^task.project_id and
-          e.task_id == ^task.id and e.task_run_id == ^task_run.id and
-          (e.step_id == ^step_id or (is_nil(e.step_id) and e.step_name == ^step_name)) and
-          e.status in ["completed", "failed", "cancelled"],
-      group_by: e.status,
-      select: {e.status, count(e.id)}
-    )
-  end
-
-  defp exclude_current_execution(query, nil), do: query
-
-  defp exclude_current_execution(query, current_execution_id) do
-    where(query, [e], e.id != ^current_execution_id)
-  end
+  defp decode(row, data), do: {row.output, data}
 end

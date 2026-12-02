@@ -18,9 +18,34 @@ defmodule Sacrum.Repo.Tasks do
   alias Sacrum.Repo.Schemas.Task
   alias Sacrum.Repo.Schemas.TaskDependency
   alias Sacrum.Repo.Schemas.TaskRun
+  alias Sacrum.Repo.Schemas.WorkflowStep
   alias Sacrum.Repo.TaskHierarchy
   alias Sacrum.Repo.UuidPrefixResolver
   alias Sacrum.Tasks.Placement
+
+  @doc "Loads the task associations used to build a prompt context."
+  @spec preload_for_rendering(Task.t()) :: Task.t()
+  def preload_for_rendering(task) do
+    step_ids = from(s in WorkflowStep, select: struct(s, [:id, :workflow_id]))
+
+    Repo.preload(task, [
+      :sections,
+      :code_refs,
+      :current_step,
+      workflow: [workflow_steps: step_ids]
+    ])
+  end
+
+  @doc "Reloads the task and its rendering context, joining the single-valued associations."
+  @spec get_for_rendering(binary()) :: {:ok, Task.t()} | {:error, :task_not_found}
+  def get_for_rendering(task_id) do
+    query = apply_join_preloads(Task, [:current_step, :workflow])
+
+    case Repo.get(query, task_id) do
+      nil -> {:error, :task_not_found}
+      task -> {:ok, preload_for_rendering(task)}
+    end
+  end
 
   @doc """
   Lists tasks with optional filters.

@@ -10,6 +10,7 @@ defmodule Sacrum.Accounts.WorkflowSteps do
     preloads: [],
     default_order: [asc: :step_order, asc: :inserted_at]
 
+  alias Sacrum.MapKeys
   alias Sacrum.Repo.Schemas.WorkflowStep
   alias Sacrum.Repo.WorkflowSteps, as: WorkflowStepsRepo
 
@@ -29,7 +30,7 @@ defmodule Sacrum.Accounts.WorkflowSteps do
   def insert(%{id: workflow_id, project_id: project_id, user_id: user_id}, attrs) do
     attrs =
       attrs
-      |> stringify_keys()
+      |> MapKeys.stringify_keys()
       |> Map.put("workflow_id", workflow_id)
       |> Map.put("project_id", project_id)
 
@@ -82,9 +83,5 @@ defmodule Sacrum.Accounts.WorkflowSteps do
           {:ok, list()} | {:error, Ecto.Changeset.t()} | {:error, atom()}
   def sync_transitions(%WorkflowStep{} = step, transitions) when is_list(transitions) do
     WorkflowStepsRepo.sync_transitions(step, transitions)
-  end
-
-  defp stringify_keys(map) when is_map(map) do
-    Map.new(map, fn {k, v} -> {to_string(k), v} end)
   end
 end

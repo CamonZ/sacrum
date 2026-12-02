@@ -75,8 +75,21 @@ defmodule Sacrum.Orchestrator.ExecutionConfigTest do
              ScriptRenderer.render("{% echo task.title %}", %{"task" => %{"title" => "Task"}})
 
     assert {:ok, "36"} = ScriptRenderer.render("{% cycle number %}", %{"number" => 36})
-    assert {:ok, "{% if task.title %}"} = PromptRenderer.render("{% if task.title %}", %{})
+    assert {:error, %{stage: :parse}} = PromptRenderer.render("{% if task.title %}", %{})
     assert {:ok, ""} = PromptRenderer.render("{{ missing.variable }}", %{})
+  end
+
+  test "prompt diagnostics identify the failing workflow step and config field" do
+    for {field, config} <- [
+          {"prompt", %Config.LlmInference{prompt: "{% if true %}"}},
+          {"question", %Config.HumanInput{question: "{% if true %}"}}
+        ] do
+      step = %WorkflowStep{id: Ecto.UUID.generate(), config: config}
+      assert {:error, diagnostic} = ExecutionConfig.render(step, %{})
+      assert %{code: :step_config_render_failed, stage: :parse} = diagnostic
+      assert diagnostic.path == "$.#{field}"
+      assert diagnostic.step_id == step.id
+    end
   end
 
   test "typed previous output distinguishes missing from JSON null and scalars for any consumer" do
@@ -132,28 +145,5 @@ defmodule Sacrum.Orchestrator.ExecutionConfigTest do
              Config.Execute.validate_context(%{key => [1, :unexpected]})
 
     assert path == "$.context[#{inspect(key)}][1]"
-  end
-
-  test "LLM previous-output interpolation and Liquid conditions retain legacy semantics" do
-    for template <- [
-          "{{ execution.previous_output }}",
-          "{% if execution.previous_output %}yes{% else %}no{% endif %}",
-          "{% if execution.previous_output == empty %}empty{% else %}value{% endif %}"
-        ] do
-      for {data, legacy_output} <- [
-            {%{}, ""},
-            {%{previous: %{output: nil}}, ""},
-            {%{previous: %{output: false}}, ""},
-            {%{previous: %{output: 36}}, "36"}
-          ] do
-        {:ok, parsed} = Solid.parse(template)
-
-        {:ok, legacy, []} =
-          Solid.render(parsed, %{"execution" => %{"previous_output" => legacy_output}})
-
-        context = %{"execution" => PromptContext.build_execution_context(data)}
-        assert {:ok, IO.iodata_to_binary(legacy)} == PromptRenderer.render(template, context)
-      end
-    end
   end
 end
