@@ -6,6 +6,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   - :initializing - Load workflow graph from DB, build steps/transitions maps
   - :awaiting_execution - Request pool slot, wait for grant
   - :executing - Create StepExecution, subscribe to PubSub, wait for daemon completion
+  - :retry_backoff - Wait without holding a slot before retrying a failed step
   - :transitioning - Select next step, advance task, release pool slot
   - :completing - Mark task complete
   - :completed - Notify scheduler, stop
@@ -46,7 +47,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   alias Sacrum.Repo.TaskHierarchy
   alias Sacrum.Repo.Tasks
   alias Sacrum.Repo.TaskWorkflows
-  alias Sacrum.Routing.RouteMode
+  alias Sacrum.Routing.{RouteMode, SessionDirective}
 
   require Sacrum.Repo.Schemas.StepExecution, as: Execution
 
@@ -55,6 +56,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
            | {:keep_state, FSMData.t()}
            | {:keep_state, FSMData.t(), list()}
            | {:next_state, atom(), FSMData.t()}
+           | {:next_state, atom(), FSMData.t(), list()}
            | {:stop, atom(), FSMData.t()}
 
   @spec start_link(keyword()) :: {:ok, pid()} | {:error, term()}
@@ -186,6 +188,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
     {:keep_state_and_data, [{:state_timeout, 0, :run}]}
   end
 
+  def handle_event(:enter, _prev_state, :retry_backoff, _data), do: :keep_state_and_data
+
   def handle_event(:enter, prev_state, :executing, data) do
     task_id = data.task.id
 
@@ -248,34 +252,42 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   def handle_event(:state_timeout, :run, :initializing, data) do
     task_id = data.task.id
 
-    case WorkflowGraph.load_validated_workflow_and_graph(data.user_id, data.task) do
-      {:ok, workflow, steps, transitions, transition_sessions} ->
-        Logger.info(
-          "[TaskOrchestrator:#{task_id}] Loaded workflow #{workflow.id} with #{map_size(steps)} steps"
-        )
+    with {:ok, data} <- EntrySession.seed(data),
+         {:ok, workflow, steps, transitions, sessions} <-
+           WorkflowGraph.load_validated_workflow_and_graph(data.user_id, data.task) do
+      Logger.info(
+        "[TaskOrchestrator:#{task_id}] Loaded workflow #{workflow.id} with #{map_size(steps)} steps"
+      )
 
-        data =
-          EntrySession.seed(%{
-            data
-            | workflow: workflow,
-              steps: steps,
-              transitions: transitions,
-              transition_sessions: transition_sessions
-          })
+      data = %{
+        data
+        | workflow: workflow,
+          steps: steps,
+          transitions: transitions,
+          transition_sessions: sessions
+      }
 
-        case data.current_execution do
-          %StepExecution{id: id, status: status}
-          when status in ["failed", "cancelled", "stopped", "invalidated"] ->
-            handle_execution_status_changed(id, status, data)
+      case data.current_execution do
+        %StepExecution{id: id, status: status}
+        when status in ["failed", "cancelled", "stopped", "invalidated"] ->
+          handle_execution_status_changed(id, status, data)
 
-          _ ->
-            {:next_state, :awaiting_execution, data}
-        end
+        _ ->
+          {:next_state, :awaiting_execution, data}
+      end
+    else
+      {:error, {:invalid_session_directive, _} = reason} ->
+        mark_run_failed_if_active(data, {:dispatch_failed, reason}, %{})
+        {:next_state, :failed, data}
 
       {:error, reason} ->
         Logger.error("[TaskOrchestrator:#{task_id}] Failed to enter workflow: #{inspect(reason)}")
         {:next_state, :failed, data}
     end
+  end
+
+  def handle_event(:state_timeout, :retry, :retry_backoff, data) do
+    {:next_state, :awaiting_execution, data}
   end
 
   def handle_event(:state_timeout, :run, :awaiting_execution, data) do
@@ -313,28 +325,28 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
 
   def handle_event(
         :info,
-        %Phoenix.Socket.Broadcast{
-          event: "step_execution_status_changed",
-          payload: %{id: execution_id, status: status}
-        },
-        :executing,
+        %Phoenix.Socket.Broadcast{event: "step_execution_status_changed", payload: payload},
+        state,
         data
       ) do
-    handle_execution_status_changed(execution_id, status, data)
+    handle_event(:info, {:step_execution_status_changed, payload}, state, data)
   end
+
+  def handle_event(:info, {:step_execution_status_changed, %{id: id}}, :retry_backoff, %{
+        current_execution_id: id
+      }),
+      do: :keep_state_and_data
 
   def handle_event(
         :info,
-        {:step_execution_status_changed, %{id: execution_id, status: status}},
+        {:step_execution_status_changed, %{id: id, status: status}},
         :executing,
         data
-      ) do
-    handle_execution_status_changed(execution_id, status, data)
-  end
+      ),
+      do: handle_execution_status_changed(id, status, data)
 
   def handle_event(:info, _message, :executing, _data), do: :keep_state_and_data
 
-  # Catch-all for unhandled events in any state
   def handle_event(event_type, event_content, state, data) do
     Logger.warning(
       "[TaskOrchestrator:#{data.task.id}] Unhandled event type=#{inspect(event_type)} content=#{inspect(event_content)} state=#{inspect(state)}"
@@ -376,6 +388,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
     next_transitions = WorkflowGraph.get_outgoing_transitions(data, current_step.id)
 
     with {:ok, next_step_id} <- WorkflowGraph.select_single_transition(next_transitions),
+         {:ok, session} <- WorkflowGraph.transition_session(data, current_step.id, next_step_id),
          {:ok, %{task: updated_task}} <-
            commit_wait_children_transition(data, current_step, next_step_id) do
       ExecutionPool.release_slot(data.slot_id)
@@ -384,7 +397,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
         data
         | task: updated_task,
           slot_id: nil,
-          pending_session: WorkflowGraph.transition_session(data, current_step.id, next_step_id)
+          pending_session: session
       })
     else
       {:error, :no_outgoing_transitions} ->
@@ -419,6 +432,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
     next_transitions = WorkflowGraph.get_outgoing_transitions(data, current_step.id)
 
     with {:ok, next_step_id} <- WorkflowGraph.select_single_transition(next_transitions),
+         {:ok, session} <- WorkflowGraph.transition_session(data, current_step.id, next_step_id),
          {:ok, %{task: updated_task}} <-
            commit_task_step_transition(data, current_step, next_step_id) do
       ExecutionPool.release_slot(data.slot_id)
@@ -427,7 +441,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
         data
         | task: updated_task,
           slot_id: nil,
-          pending_session: WorkflowGraph.transition_session(data, current_step.id, next_step_id)
+          pending_session: session
       })
     else
       {:error, :stale_cursor} ->
@@ -549,7 +563,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
     next_transitions = WorkflowGraph.get_outgoing_transitions(data, stop_step_id)
 
     with {:ok, next_step_id} <- WorkflowGraph.select_single_transition(next_transitions),
-         entry_session = EntrySession.stop_bypass(data, stop_step_id, next_step_id),
+         {:ok, entry_session} <- EntrySession.stop_bypass(data, stop_step_id, next_step_id),
          {:ok, %{task: updated_task}} <- commit_stop_bypass(data, next_step_id, entry_session) do
       Logger.info(
         "[TaskOrchestrator:#{task_id}] New TaskRun bypassed stop step=#{stop_step_id} to step=#{next_step_id}"
@@ -616,7 +630,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   defp put_entry_session(data, entry_session, changes) do
     with {:ok, task_run} <- Lookup.fetch(data.task_run_id) do
       task_run
-      |> TaskRun.entry_session_changeset(entry_session)
+      |> TaskRun.entry_session_changeset(SessionDirective.encode(entry_session))
       |> Repo.update()
       |> put_transaction_change(changes, :task_run)
     end
@@ -646,8 +660,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
       Map.merge(
         %{
           task_id: data.task.id,
-          current_execution_id: data.current_execution_id,
-          run_retry_attempt: data.run_retry_attempt
+          current_execution_id: data.current_execution_id
         },
         context
       )
@@ -694,7 +707,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
       "[TaskOrchestrator:#{data.task.id}] Execution #{execution_id} completed step_type=#{step.step_type}"
     )
 
-    {:next_state, :transitioning, %{data | run_retry_attempt: 0}}
+    {:next_state, :transitioning, data}
   end
 
   defp handle_execution_status_changed(execution_id, "failed", data) do
@@ -851,18 +864,11 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
     end
   end
 
-  # A resume or fork that reaches a step outside llm_inference (a child's
-  # entry step, or an inter_workflow destination) fails the run rather than
-  # silently dropping the conversation. A new-conversation directive is moot.
+  # Non-LLM steps can drop a new-conversation directive, but cannot honor a continuation.
   @spec reject_pending_session(FSMData.t(), WorkflowStep.t()) :: fsm_transition()
   defp reject_pending_session(data, step) do
     if SessionBinding.continues?(data.pending_session) do
       reason = {:session_requires_llm_inference, step.id}
-
-      Logger.error(
-        "[TaskOrchestrator:#{data.task.id}] Cannot enter step=#{step.id}: #{inspect(reason)}"
-      )
-
       mark_run_failed_if_active(data, {:dispatch_failed, reason}, %{})
       {:next_state, :failed, data}
     else
@@ -876,10 +882,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
       {:ok, recovered} ->
         resume_awaiting_execution(task_id, recovered)
 
-      {:error, :route_recovery_inconsistent} ->
-        Logger.error(
-          "[TaskOrchestrator:#{task_id}] Failed deterministic route recovery: :route_recovery_inconsistent"
-        )
+      {:error, reason} ->
+        Logger.error("[TaskOrchestrator:#{task_id}] Failed route recovery: #{inspect(reason)}")
 
         {:next_state, :failed, data}
     end

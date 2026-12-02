@@ -253,17 +253,14 @@ defmodule Sacrum.Orchestrator.StructuredInferenceTest do
       # Different bytes can yield the same validation message.
       assert {:error, _changeset} = complete_execution(execution, rejected <> " ")
 
-      # The orchestrator either retries the step or fails the run; the next
-      # step never starts.
-      receive do
-        %Phoenix.Socket.Broadcast{event: "run_step", payload: %{id: retry_id}} ->
-          assert Repo.get!(StepExecution, retry_id).step_id == judge.id
+      assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, 2000
+      run = Repo.get!(TaskRun, execution.task_run_id)
+      assert run.status == :failed
+      assert run.outcome_context["failure_code"] == "invalid_structured_output"
+      assert run.outcome_context["current_attempt"] == 1
 
-        {:DOWN, ^monitor, :process, _, _} ->
-          assert Repo.get!(TaskRun, execution.task_run_id).status == :failed
-      after
-        2000 -> flunk("expected a retry dispatch or a failed run")
-      end
+      assert Repo.aggregate(from(e in StepExecution, where: e.task_run_id == ^run.id), :count) ==
+               1
 
       assert execution_for(task, consume) == nil
 

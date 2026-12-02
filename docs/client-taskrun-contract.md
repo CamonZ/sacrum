@@ -609,6 +609,16 @@ first result. A structured result rejected by server validation is
 acknowledged with the stored failed disposition. Replaying a result does
 not advance the workflow a second time.
 
+When reporting a failed attempt through `updateStepExecution`, the daemon can
+set `context.failure_code` to describe whether the work can safely run again.
+
+| Failure code | TaskRun behavior |
+| --- | --- |
+| `transient`, `rate_limited`, `unavailable` | Retry with capped exponential backoff and jitter, up to five total attempts for the current step visit. |
+| Omitted (legacy reports) | Apply the same bounded retry budget. |
+| `uncertain_outcome`, `timeout_after_submission` | Fail the run and record an uncertain disposition. Reconcile the external effect before replay. |
+| Any other code, or a structured output rejected by Sacrum | Fail the run on this attempt and record a permanent disposition. |
+
 `task_run_created` and `task_run_updated` payloads include:
 
 ```ts

@@ -176,7 +176,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
            |> Repo.update(),
          {:ok, updated_task} <- Repo.update(Status.changeset(data.task)),
          incomplete_children = incomplete_children(children),
-         entry_session = EntrySession.child(wait_children_session(data), updated_task_run),
+         {:ok, entry_session} <- EntrySession.child(wait_children_session(data), updated_task_run),
          {:ok, child_runs} <-
            get_or_create_child_runs(
              incomplete_children,

@@ -475,7 +475,7 @@ defmodule Sacrum.Orchestrator.ExecuteDispatchTest do
         )
       )
 
-    assert length(attempts) == Sacrum.Orchestrator.Retry.max_retries()
+    assert length(attempts) == Sacrum.Orchestrator.Retry.Policy.max_attempts()
     assert Enum.all?(attempts, &(&1.status == "failed"))
   end
 

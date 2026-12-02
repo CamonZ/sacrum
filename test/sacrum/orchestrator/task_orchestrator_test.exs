@@ -20,8 +20,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
   import ExUnit.CaptureLog
 
   alias Sacrum.Accounts
-  alias Sacrum.Orchestrator.FSMData
-  alias Sacrum.Orchestrator.ExecutionPool
+  alias Sacrum.Orchestrator.{ExecutionPool, FSMData, Retry, TaskOrchestrator}
 
   alias Sacrum.Orchestrator.Routing.WaitChildren
   alias Sacrum.Repo
@@ -1038,6 +1037,39 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
   end
 
   describe "execution failure retry" do
+    test "without a durable run a failure terminates immediately" do
+      data = %FSMData{user_id: nil, project_id: nil, task: %{}}
+
+      assert Retry.handle_execution_failure("failed", data) ==
+               {:next_state, :failed, data}
+    end
+
+    test "duplicate failure notifications leave the retry timer in place without warnings" do
+      payload = %{id: "failed-execution", status: "failed"}
+      data = %{task: %{id: "task"}, current_execution_id: payload.id}
+
+      logs =
+        capture_log([level: :warning], fn ->
+          for message <- [
+                {:step_execution_status_changed, payload},
+                %Phoenix.Socket.Broadcast{
+                  event: "step_execution_status_changed",
+                  payload: payload
+                }
+              ] do
+            assert :keep_state_and_data ==
+                     TaskOrchestrator.handle_event(
+                       :info,
+                       message,
+                       :retry_backoff,
+                       data
+                     )
+          end
+        end)
+
+      refute logs =~ "Unhandled event"
+    end
+
     test "failure log line includes the attempt counter" do
       %{user: user, project: project, task: task} =
         setup_linear_workflow(step_count: 1, finish_last_step: false)

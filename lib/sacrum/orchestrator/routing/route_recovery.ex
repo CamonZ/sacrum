@@ -16,7 +16,9 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecovery do
   alias Sacrum.Orchestrator.Routing.{RouteAudit, RouteProvenance}
   alias Sacrum.Orchestrator.WorkflowGraph
 
-  @type error :: :route_recovery_inconsistent
+  alias Sacrum.Routing.SessionDirective
+
+  @type error :: :route_recovery_inconsistent | SessionDirective.invalid()
 
   @doc """
   Returns FSM data with the persisted handoff and session directive when the
@@ -31,7 +33,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecovery do
       {:ok, {_task_run, execution}} ->
         if RouteAudit.deterministic?(execution),
           do: restore_deterministic(data, execution),
-          else: {:ok, restore_transition_session(data, execution)}
+          else: restore_transition_session(data, execution)
 
       {:error, _reason} ->
         {:ok, data}
@@ -41,16 +43,19 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecovery do
   # A directive already held in memory came from the same edge.
   defp restore_transition_session(%{pending_session: nil} = data, %{step_id: step_id})
        when is_binary(step_id) do
-    session = WorkflowGraph.transition_session(data, step_id, data.task.current_step_id)
-    %{data | pending_session: session}
+    with {:ok, session} <-
+           WorkflowGraph.transition_session(data, step_id, data.task.current_step_id) do
+      {:ok, %{data | pending_session: session}}
+    end
   end
 
-  defp restore_transition_session(data, _execution), do: data
+  defp restore_transition_session(data, _execution), do: {:ok, data}
 
   defp restore_deterministic(data, execution) do
     with :ok <- validate_destination(execution, data.task),
-         {:ok, handoff} <- fetch_handoff(execution) do
-      {:ok, %{data | pending_handoff: handoff, pending_session: fetch_session(execution)}}
+         {:ok, handoff} <- fetch_handoff(execution),
+         {:ok, session} <- SessionDirective.parse(fetch_session(execution)) do
+      {:ok, %{data | pending_handoff: handoff, pending_session: session}}
     end
   end
 
@@ -59,7 +64,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecovery do
 
   defp fetch_handoff(_execution), do: {:error, :route_recovery_inconsistent}
 
-  defp fetch_session(%{context: %{"route" => %{"session" => session}}}) when is_map(session),
+  defp fetch_session(%{context: %{"route" => %{"session" => session}}}),
     do: session
 
   defp fetch_session(_execution), do: nil

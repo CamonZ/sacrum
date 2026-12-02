@@ -533,7 +533,7 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
               Accounts.StepExecutions.update(execution, %{status: "cancelled"})
 
             status when status in ["pending", "started", "in_progress"] ->
-              with daemon_id when is_binary(daemon_id) <-
+              with {:ok, daemon_id} <-
                      TaskRunPlacement.daemon_id_for_execution(execution),
                    {:ok, updated_execution} <-
                      Accounts.StepExecutions.update(execution, %{status: "cancelling"}),

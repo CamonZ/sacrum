@@ -7,6 +7,8 @@ defmodule Sacrum.Orchestrator.FSMData do
 
   alias Sacrum.Repo.Schemas.{StepExecution, Task, TaskRun, Workflow, WorkflowStep}
 
+  alias Sacrum.Routing.SessionDirective
+
   @enforce_keys [:user_id, :task, :project_id]
   defstruct [
     :user_id,
@@ -25,8 +27,7 @@ defmodule Sacrum.Orchestrator.FSMData do
     :pending_session,
     steps: %{},
     transitions: %{},
-    transition_sessions: %{},
-    run_retry_attempt: 0
+    transition_sessions: %{}
   ]
 
   @type t :: %__MODULE__{
@@ -46,7 +47,6 @@ defmodule Sacrum.Orchestrator.FSMData do
           current_execution: StepExecution.t() | nil,
           slot_id: integer() | nil,
           pending_handoff: map() | nil,
-          pending_session: map() | nil,
-          run_retry_attempt: non_neg_integer()
+          pending_session: SessionDirective.resolved() | nil
         }
 end

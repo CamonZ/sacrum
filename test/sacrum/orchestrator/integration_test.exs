@@ -1157,6 +1157,37 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       assert task_run.outcome_context == %{}
     end
 
+    for {code, disposition} <- [
+          {"invalid_schema", "permanent"},
+          {"timeout_after_submission", "uncertain"}
+        ] do
+      test "recovery preserves a committed #{disposition} disposition without replay" do
+        %{user: user, task: task} = setup_linear_workflow(step_count: 1, finish_last_step: false)
+        subscribe_to_dispatch(task)
+        pid = start_orchestrator(task, user)
+        await_dispatch(task, pid)
+        execution = latest_started_execution(task.id)
+        :gen_statem.stop(pid)
+
+        assert {:ok, _} =
+                 Accounts.StepExecutions.update(execution, %{
+                   status: "failed",
+                   context: %{"failure_code" => unquote(code)},
+                   output: "daemon error"
+                 })
+
+        await_exit(start_orchestrator(task, user))
+        run = Repo.get!(TaskRun, execution.task_run_id)
+        assert run.status == :failed
+        assert run.outcome_kind == "execution_failed"
+        assert run.outcome_context["failure_code"] == unquote(code)
+        assert run.outcome_context["disposition"] == unquote(disposition)
+        assert run.outcome_context["current_attempt"] == 1
+        assert run.outcome_context["failed_execution_id"] == execution.id
+        assert Enum.map(executions_for_task(task.id), & &1.id) == [execution.id]
+      end
+    end
+
     test "five consecutive failures exhaust retries: FSM goes :failed and no further run_step fires" do
       %{user: user, project: project, task: task} =
         setup_linear_workflow(step_count: 1, finish_last_step: false)
@@ -1220,8 +1251,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       await_dispatch(task, pid)
       assert Repo.get!(Sacrum.Repo.Schemas.Task, task.id).current_step_id == s2.id
 
-      # If the counter didn't reset, even a single failure here would push to :failed
-      # because run_retry_attempt would already be 4 from the prior step.
+      # This new visit receives its own budget despite four failures on the prior step.
       simulate_daemon_failure(task.id, project.id)
       await_next_execution(task, 7)
       assert {:executing, _} = :sys.get_state(pid)
