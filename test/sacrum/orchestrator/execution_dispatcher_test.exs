@@ -1040,6 +1040,65 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
   describe "prompt persistence" do
     setup [:setup_dispatch_context]
 
+    for ordering <- [:completion_first, :subscription_first] do
+      @ordering ordering
+      test "adopting an existing cursor observes a fast completion (#{ordering})", ctx do
+        step = create_step(ctx.user, ctx.workflow, %{})
+        task = assign_workflow(create_task(ctx.user, ctx.project), ctx.workflow)
+        run = create_task_run(ctx, task)
+        id = Ecto.UUID.generate()
+
+        assert {:ok, %{id: ^id} = attempt} =
+                 ExecutionDispatcher.create_and_dispatch(task, step, run, nil, execution_id: id)
+
+        subscribe = fn ^id ->
+          complete = fn -> Accounts.StepExecutions.update(attempt, %{status: "completed"}) end
+
+          case @ordering do
+            :completion_first ->
+              assert {:ok, %{status: "completed"}} = complete.()
+              Sacrum.Orchestrator.ExecutionEvents.subscribe(id)
+
+            :subscription_first ->
+              :ok = Sacrum.Orchestrator.ExecutionEvents.subscribe(id)
+              assert {:ok, %{status: "completed"}} = complete.()
+              :ok
+          end
+        end
+
+        assert {:ok, %{id: ^id, status: "completed"}} =
+                 ExecutionDispatcher.create_and_dispatch(task, step, run, nil,
+                   reuse_active: true,
+                   subscribe: subscribe
+                 )
+
+        if @ordering == :subscription_first do
+          assert_received {:step_execution_status_changed, %{id: ^id, status: "completed"}}
+        end
+      end
+    end
+
+    test "failed delivery commits the failed run and execution before notifying observers", ctx do
+      step = create_step(ctx.user, ctx.workflow, %{})
+      task = assign_workflow(create_task(ctx.user, ctx.project), ctx.workflow)
+      run = create_task_run(ctx, task)
+      id = Ecto.UUID.generate()
+      :ok = Sacrum.Orchestrator.ExecutionEvents.subscribe(id)
+
+      assert {:error, :workspace_required} =
+               ExecutionDispatcher.create_and_dispatch(%{task | workspace: nil}, step, run, nil,
+                 execution_id: id
+               )
+
+      assert_received {:step_execution_status_changed, %{id: ^id, status: "failed"}}
+
+      assert %{status: :failed, latest_step_execution_id: ^id, outcome_kind: "dispatch_failed"} =
+               Sacrum.Repo.reload!(run)
+
+      assert %{status: "failed", output: "dispatch failed: :workspace_required"} =
+               Sacrum.Repo.get!(Sacrum.Repo.Schemas.StepExecution, id)
+    end
+
     test "attaches execution to TaskRun and moves the run to executing", ctx do
       step = create_step(ctx.user, ctx.workflow, %{})
       task = create_task(ctx.user, ctx.project) |> assign_workflow(ctx.workflow)

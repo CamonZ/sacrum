@@ -15,6 +15,11 @@ defmodule Sacrum.Orchestrator.ExecutionEvents do
     Phoenix.PubSub.subscribe(Sacrum.PubSub, topic(execution_id))
   end
 
+  @type event :: {:step_execution_status_changed, %{id: binary(), status: binary()}}
+  @spec unsubscribe(binary()) :: :ok
+  def unsubscribe(execution_id),
+    do: Phoenix.PubSub.unsubscribe(Sacrum.PubSub, topic(execution_id))
+
   @spec broadcast_status_changed(StepExecution.t()) :: :ok | {:error, term()}
   def broadcast_status_changed(%StepExecution{id: id, status: status})
       when is_binary(id) and is_binary(status) do

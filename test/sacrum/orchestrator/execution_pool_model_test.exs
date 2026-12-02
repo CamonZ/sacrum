@@ -248,7 +248,8 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
     {next, effects} =
       case cmd do
         {:request, _, _, _, _} ->
-          Core.request_slot(c, %{pid: id, opts: opts(cmd)}, id)
+          target = if rem(id, 2) == 0, do: {:async, id, id}, else: id
+          Core.request_slot(c, %{pid: id, opts: opts(cmd)}, target)
 
         {:limit, daemon, n} ->
           Core.update_daemon_limit(c, daemon, n)
@@ -270,6 +271,10 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
       end
 
     replies = for {:reply, caller, value} <- effects, do: {caller, value}
+
+    replies =
+      replies ++ for {:notify, caller, ref, value} <- effects, caller == ref, do: {caller, value}
+
     assert length(replies) == length(expected)
     monitors = for {:monitor, key, owner} <- effects, do: {owner, key}
     # Only a newly accepted request may establish a monitor. Promotion retains it.
@@ -295,7 +300,7 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
 
           {:ok, pid} =
             Task.Supervisor.start_child(workers, fn ->
-              result = ExecutionPool.request_slot(pool, self(), :infinity, opts(cmd))
+              result = request_slot(pool, id, opts(cmd))
               send(parent, {:reply, self(), result})
               receive do: (:stop -> :ok)
             end)
@@ -333,6 +338,16 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
       verify_reply(acc, caller, prediction, result)
     end)
   end
+
+  # Mix both public protocols in the same queue. Even after promotion or
+  # rebinding, each asynchronous answer must carry its original reference.
+  defp request_slot(pool, id, opts) when rem(id, 2) == 0 do
+    ref = ExecutionPool.request_slot_async(pool, self(), opts)
+    receive do: ({:execution_slot, ^ref, result} -> result)
+  end
+
+  defp request_slot(pool, _id, opts),
+    do: ExecutionPool.request_slot(pool, self(), :infinity, opts)
 
   defp verify_reply(d, caller, :grant, result) do
     assert {:ok, slot} = result

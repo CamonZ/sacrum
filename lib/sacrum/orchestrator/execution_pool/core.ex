@@ -25,6 +25,7 @@ defmodule Sacrum.Orchestrator.ExecutionPool.Core do
           {:monitor, key(), term()}
           | {:demonitor, key()}
           | {:reply, term(), reply()}
+          | {:notify, term(), reference(), reply()}
           | {:log, String.t()}
   @type transition :: {t(), [effect()]}
 
@@ -57,14 +58,14 @@ defmodule Sacrum.Orchestrator.ExecutionPool.Core do
 
     cond do
       duplicate ->
-        {bound, Enum.reverse(reversed, [{:reply, from, duplicate}])}
+        {bound, Enum.reverse(reversed, [reply(from, duplicate)])}
 
       slot_available?(bound, request) ->
         {admitted, grant} = grant_slot(%{bound | next_key: core.next_key + 1}, request)
         {admitted, Enum.reverse(reversed, [{:monitor, request.monitor_key, owner} | grant])}
 
       bound.queue_size >= core.max_queue_size ->
-        {core, [{:reply, from, {:error, :pool_overloaded}}]}
+        {core, [reply(from, {:error, :pool_overloaded})]}
 
       true ->
         {%{
@@ -125,7 +126,7 @@ defmodule Sacrum.Orchestrator.ExecutionPool.Core do
        when is_binary(id) do
     case Map.fetch(known, id) do
       {:ok, reply} ->
-        {waiting, [{:reply, request.from, reply}, {:demonitor, request.monitor_key} | effects],
+        {waiting, [reply(request.from, reply), {:demonitor, request.monitor_key} | effects],
          known}
 
       :error ->
@@ -214,8 +215,11 @@ defmodule Sacrum.Orchestrator.ExecutionPool.Core do
     message =
       "[ExecutionPool] Admitted slot=#{key} daemon=#{inspect(request.daemon_id)} attempt=#{inspect(request.attempt_id)}"
 
-    {core, [{:log, message}, {:reply, request.from, {:ok, key}}]}
+    {core, [{:log, message}, reply(request.from, {:ok, key})]}
   end
+
+  defp reply({:async, owner, ref}, result), do: {:notify, owner, ref, result}
+  defp reply(from, result), do: {:reply, from, result}
 
   defp adjust_usage(core, request, delta) do
     %{

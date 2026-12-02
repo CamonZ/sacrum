@@ -248,18 +248,24 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
   end
 
   test "local contention retries back off and yield to scheduler recovery" do
+    alias Sacrum.Orchestrator.TaskOrchestrator.Transitions
     data = %{task_run_id: Ecto.UUID.generate()}
 
     assert Enum.map(0..2, fn attempt ->
              next = attempt + 1
 
-             assert {:keep_state, ^data, [{:state_timeout, delay, {:wait_children, ^next}}]} =
-                      WaitChildren.retry_entry(data, attempt)
+             assert {:executing, ^data, [{:state_timeout, delay, {:wait_children, ^next}}]} =
+                      Transitions.handle(
+                        :executing,
+                        {:wait_children, :retry_entry, attempt},
+                        data
+                      )
 
              delay
            end) == [20, 40, 80]
 
-    assert {:stop, :normal, ^data} = WaitChildren.retry_entry(data, 3)
+    assert {:stopped, ^data, []} =
+             Transitions.handle(:executing, {:wait_children, :retry_entry, 3}, data)
   end
 
   test "wake checks require a complete, well-formed child list on the current execution" do

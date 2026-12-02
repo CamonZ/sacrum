@@ -114,6 +114,54 @@ defmodule Sacrum.Orchestrator.RecoveryConcurrencyTest do
     end)
   end
 
+  test "completion immediately after dispatch commits reaches the subscribed caller" do
+    {task, step, run} = committed(&create_workflow/0)
+    supervisor = start_supervised!({Task.Supervisor, []})
+    id = Ecto.UUID.generate()
+    owner = self()
+    handler = {__MODULE__, make_ref()}
+
+    # Hold the dispatching process at COMMIT until a separate connection has
+    # published the completion. Installing a subscription after return loses it.
+    complete =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        receive do
+          :committed ->
+            committed(fn ->
+              attempt = Repo.get!(StepExecution, id)
+              Accounts.StepExecutions.update(attempt, %{status: "completed", output: "fast"})
+            end)
+        end
+      end)
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:sacrum, :repo, :query],
+        fn _, _, %{query: query}, _ ->
+          if self() == owner and query == "commit" do
+            :telemetry.detach(handler)
+            send(complete.pid, :committed)
+            send(owner, {:completion_at_commit, Task.await(complete)})
+          end
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert {:ok, %{id: ^id, status: "started"}} =
+             committed(fn ->
+               ExecutionDispatcher.create_and_dispatch(task, step, run, nil,
+                 execution_id: id,
+                 subscribe: &Sacrum.Orchestrator.ExecutionEvents.subscribe/1
+               )
+             end)
+
+    assert_received {:completion_at_commit, {:ok, %{id: ^id, status: "completed"}}}
+    assert_received {:step_execution_status_changed, %{id: ^id, status: "completed"}}
+  end
+
   test "stop preserves a completion committed while cancellation waits on the attempt" do
     {task, step, run} = committed(&create_workflow/0)
     supervisor = start_supervised!({Task.Supervisor, []})

@@ -10,6 +10,11 @@ defmodule Sacrum.ExecutionPoolObserver do
     test
   end
 
+  defp notify(test, {:in, {:"$gen_cast", {:request_slot, pid, _ref, _opts}}}, _state) do
+    send(test, {:pool_event, :request, pid})
+    test
+  end
+
   defp notify(test, {:in, {:DOWN, _, :process, pid, _}}, _state) do
     send(test, {:pool_event, :down, pid})
     test

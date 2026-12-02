@@ -56,22 +56,6 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
     end
   end
 
-  # Retry locally three times, then leave the durable cursor to scheduler recovery.
-  @spec retry_entry(FSMData.t(), non_neg_integer()) ::
-          {:keep_state, FSMData.t(), list()} | {:stop, :normal, FSMData.t()}
-  def retry_entry(data, attempt) when attempt < 3 do
-    {:keep_state, data,
-     [{:state_timeout, 20 * Integer.pow(2, attempt), {:wait_children, attempt + 1}}]}
-  end
-
-  def retry_entry(data, _attempt) do
-    Logger.warning(
-      "[WaitChildren] Deferring contended run #{data.task_run_id} to scheduler recovery"
-    )
-
-    {:stop, :normal, data}
-  end
-
   @spec prepare_advance(FSMData.t(), tuple()) :: {:ok, map()} | {:error, term()}
   def prepare_advance(data, {:next_state, :awaiting_execution}) do
     with {:ok, run} <- Lookup.fetch_locked(data.task_run_id),

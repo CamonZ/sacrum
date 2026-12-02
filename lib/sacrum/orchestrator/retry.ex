@@ -7,20 +7,17 @@ defmodule Sacrum.Orchestrator.Retry do
   import Ecto.Query
   require Logger
 
-  alias Sacrum.Orchestrator.{ExecutionPool, FSMData}
+  alias Sacrum.Orchestrator.FSMData
   alias Sacrum.Orchestrator.Retry.Policy
   alias Sacrum.Orchestrator.TaskRuns.{Failure, RetryExhaustion}
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.StepExecution
 
-  @spec handle_execution_failure(binary(), FSMData.t()) ::
-          {:next_state, :failed, FSMData.t()}
-          | {:next_state, :retry_backoff, FSMData.t(), list()}
-          | :keep_state_and_data
-  def handle_execution_failure(_execution_id, %{task_run_id: nil} = data),
-    do: {:next_state, :failed, data}
+  @spec decision(binary(), FSMData.t()) ::
+          :stale | {:retry, non_neg_integer()} | {:retry_stopped, term()}
+  def decision(_execution_id, %{task_run_id: nil}), do: {:retry_stopped, nil}
 
-  def handle_execution_failure(execution_id, data) do
+  def decision(execution_id, data) do
     case consecutive_failures(data) do
       [%{id: ^execution_id} = latest | _] = failures ->
         attempt = length(failures)
@@ -32,18 +29,14 @@ defmodule Sacrum.Orchestrator.Retry do
 
         case Policy.decide(attempt, reason, jitter: &:rand.uniform/1) do
           {:retry, delay} ->
-            ExecutionPool.release_slot(data.slot_id)
-
-            {:next_state, :retry_backoff, %{data | slot_id: nil},
-             [{:state_timeout, delay, :retry}]}
+            {:retry, delay}
 
           {:stop, disposition} ->
-            finish(disposition, data, execution_id, attempt, reason)
-            {:next_state, :failed, data}
+            {:retry_stopped, {:execution_failure, disposition, execution_id, attempt, reason}}
         end
 
       _stale_event ->
-        :keep_state_and_data
+        :stale
     end
   end
 
@@ -69,7 +62,8 @@ defmodule Sacrum.Orchestrator.Retry do
     |> Enum.take_while(&(&1.step == data.task.current_step_id and &1.status == "failed"))
   end
 
-  defp finish(disposition, data, execution_id, attempt, reason) do
+  @spec finish(FSMData.t(), tuple()) :: :ok
+  def finish(data, {:execution_failure, disposition, execution_id, attempt, reason}) do
     context = %{
       task_id: data.task.id,
       current_step_id: data.task.current_step_id,

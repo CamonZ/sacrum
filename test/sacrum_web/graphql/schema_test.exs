@@ -2,6 +2,7 @@ defmodule SacrumWeb.Graphql.SchemaTest do
   use SacrumWeb.ConnCase
 
   alias Sacrum.Accounts
+  alias Sacrum.OrchestratorFixtures
   alias Sacrum.Orchestrator.TaskFSMSupervisor
   alias Sacrum.Orchestrator.TaskRegistry
   alias Sacrum.Repo.ArtifactLinks
@@ -2305,10 +2306,11 @@ defmodule SacrumWeb.Graphql.SchemaTest do
       {:ok, task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Task"})
       task = assign_workspace(task, user.id)
 
+      OrchestratorFixtures.subscribe_to_dispatch(task)
       child_spec = {Sacrum.Orchestrator.TaskOrchestrator, task_id: task.id, user_id: user.id}
       {:ok, pid} = TaskFSMSupervisor.start_child(child_spec)
       Ecto.Adapters.SQL.Sandbox.allow(Sacrum.Repo, self(), pid)
-      :sys.get_state(pid)
+      OrchestratorFixtures.await_dispatch(task, pid)
 
       assert [] !== Registry.lookup(TaskRegistry, task.id)
 
@@ -2329,7 +2331,7 @@ defmodule SacrumWeb.Graphql.SchemaTest do
       assert result["data"]["stopOrchestrator"]["id"] == task.id
       assert result["data"]["stopOrchestrator"]["title"] == "Task"
 
-      Process.sleep(50)
+      OrchestratorFixtures.await_exit(pid)
       assert [] = Registry.lookup(TaskRegistry, task.id)
     end
 
@@ -2367,20 +2369,13 @@ defmodule SacrumWeb.Graphql.SchemaTest do
       task1 = assign_workspace(task1, user.id)
       task2 = assign_workspace(task2, user.id)
 
-      child_spec1 = {Sacrum.Orchestrator.TaskOrchestrator, task_id: task1.id, user_id: user.id}
-      {:ok, pid1} = TaskFSMSupervisor.start_child(child_spec1)
-
-      child_spec2 = {Sacrum.Orchestrator.TaskOrchestrator, task_id: task2.id, user_id: user.id}
-      {:ok, pid2} = TaskFSMSupervisor.start_child(child_spec2)
-
-      # Allow the orchestrators on the test sandbox so their auto-dispatch
-      # state_timeout (TaskOrchestrator.dispatch_execution → WorkflowSteps.get_by)
-      # can run, then sync via :sys.get_state to wait for that dispatch to finish
-      # before any stopOrchestrator call kills the process mid-checkout.
-      Ecto.Adapters.SQL.Sandbox.allow(Sacrum.Repo, self(), pid1)
-      Ecto.Adapters.SQL.Sandbox.allow(Sacrum.Repo, self(), pid2)
-      :sys.get_state(pid1, 30_000)
-      :sys.get_state(pid2, 30_000)
+      for task <- [task1, task2] do
+        OrchestratorFixtures.subscribe_to_dispatch(task)
+        child_spec = {Sacrum.Orchestrator.TaskOrchestrator, task_id: task.id, user_id: user.id}
+        {:ok, pid} = TaskFSMSupervisor.start_child(child_spec)
+        Ecto.Adapters.SQL.Sandbox.allow(Sacrum.Repo, self(), pid)
+        OrchestratorFixtures.await_dispatch(task, pid)
+      end
 
       auth_conn = authenticate(conn, user)
 

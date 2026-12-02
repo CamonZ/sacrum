@@ -28,22 +28,6 @@ defmodule Sacrum.Orchestrator.Scheduler do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
   end
 
-  @spec schedule_task(map()) :: :ok | {:error, term()}
-  def schedule_task(task) do
-    GenServer.call(__MODULE__, {:schedule_task, task})
-  end
-
-  @spec schedule_task_run(binary(), binary()) :: :ok | {:error, term()}
-  def schedule_task_run(task_id, task_run_id)
-      when is_binary(task_id) and is_binary(task_run_id) do
-    GenServer.call(__MODULE__, {:schedule_task_run, task_id, task_run_id})
-  end
-
-  @spec notify_task_completed(binary(), map()) :: :ok | {:error, term()}
-  def notify_task_completed(task_id, result) do
-    GenServer.call(__MODULE__, {:notify_task_completed, task_id, result})
-  end
-
   @impl true
   def init(_opts) do
     Logger.info("[Scheduler] Initialized")
@@ -53,33 +37,6 @@ defmodule Sacrum.Orchestrator.Scheduler do
     end
 
     {:ok, %{}}
-  end
-
-  @impl true
-  def handle_call({:schedule_task, task}, _from, state) do
-    result = validate_and_schedule(task)
-    {:reply, result, state}
-  end
-
-  @impl true
-  def handle_call({:schedule_task_run, task_id, task_run_id}, _from, state) do
-    result = validate_and_schedule_existing_run(task_id, task_run_id)
-    {:reply, result, state}
-  end
-
-  @impl true
-  def handle_call({:notify_task_completed, task_id, _result}, _from, state) do
-    case notify_dependents(task_id) do
-      :ok ->
-        {:reply, :ok, state}
-
-      {:error, reason} ->
-        Logger.error(
-          "[Scheduler] Error notifying dependents of task #{task_id}: #{inspect(reason)}"
-        )
-
-        {:reply, {:error, reason}, state}
-    end
   end
 
   # Scan on startup and after process loss. Waiting runs belong to their
@@ -101,7 +58,7 @@ defmodule Sacrum.Orchestrator.Scheduler do
       blocked = MapSet.new(TaskDependencies.incomplete_direct_blocker_task_ids(child_ids))
 
       for run <- orphaned, not MapSet.member?(blocked, run.task_id) do
-        validate_and_schedule_existing_run(run.task_id, run.id)
+        schedule_task_run(run.task_id, run.id)
       end
     end
 
@@ -130,8 +87,8 @@ defmodule Sacrum.Orchestrator.Scheduler do
 
   # ===== PRIVATE HELPERS =====
 
-  @spec validate_and_schedule(map()) :: :ok | {:error, term()}
-  defp validate_and_schedule(task) do
+  @spec schedule_task(map()) :: :ok | {:error, term()}
+  def schedule_task(task) do
     Logger.info("[Scheduler] validate_and_schedule called with #{inspect(Map.keys(task))}")
 
     with {:ok, task_id} <- extract_task_id(task),
@@ -153,8 +110,9 @@ defmodule Sacrum.Orchestrator.Scheduler do
     end
   end
 
-  @spec validate_and_schedule_existing_run(binary(), binary()) :: :ok | {:error, term()}
-  defp validate_and_schedule_existing_run(task_id, task_run_id) do
+  @spec schedule_task_run(binary(), binary()) :: :ok | {:error, term()}
+  def schedule_task_run(task_id, task_run_id)
+      when is_binary(task_id) and is_binary(task_run_id) do
     with {:ok, task_record} <- fetch_task(task_id),
          :ok <- validate_workflow(task_record),
          :ok <- validate_not_completed(task_record),
@@ -184,9 +142,15 @@ defmodule Sacrum.Orchestrator.Scheduler do
     do: validate_root_placement(task)
 
   defp validate_root_placement(task) do
-    case Placement.resolve_for_dispatch(task) do
-      {:ok, _task} -> :ok
-      error -> error
+    # Admission locks and revalidates the placement in TaskRunPlacement.
+    # This preflight only needs to report an invalid root to the caller.
+    with daemon_id when is_binary(daemon_id) <- Task.workspace_daemon(task),
+         {:ok, _daemon} <-
+           Placement.validate_workspace_owner(task.user_id, %{daemon_id: daemon_id}) do
+      :ok
+    else
+      nil -> {:error, :workspace_required}
+      {:error, _} = error -> error
     end
   end
 
@@ -230,12 +194,12 @@ defmodule Sacrum.Orchestrator.Scheduler do
     end
   end
 
-  @spec notify_dependents(binary()) :: :ok | {:error, term()}
-  defp notify_dependents(task_id) do
+  @spec notify_task_completed(binary(), map()) :: :ok | {:error, term()}
+  def notify_task_completed(task_id, _result) do
     with {:ok, task} <- fetch_task(task_id) do
       task
-      |> TaskDependencies.get_blocking()
-      |> Enum.each(&try_start_orchestrator_for_task/1)
+      |> TaskDependencies.list_unblocked_dependents()
+      |> Enum.each(&start_orchestrator_if_not_running/1)
 
       try_wake_parent(task)
       :ok
@@ -274,39 +238,11 @@ defmodule Sacrum.Orchestrator.Scheduler do
     end
   end
 
-  @spec try_start_orchestrator_for_task(Task.t()) :: :ok | :skip | {:error, term()}
-  defp try_start_orchestrator_for_task(dependent_task) do
-    cond do
-      dependent_task.completed_at ->
-        :skip
-
-      !dependent_task.workflow_id ->
-        :skip
-
-      !all_blockers_complete?(dependent_task) ->
-        :skip
-
-      true ->
-        start_orchestrator_if_not_running(dependent_task)
-    end
-  end
-
-  @spec all_blockers_complete?(Task.t()) :: boolean()
-  defp all_blockers_complete?(task) do
-    task
-    |> TaskDependencies.get_direct_blockers()
-    |> Enum.all?(&(not is_nil(&1.completed_at)))
-  end
-
   @spec start_orchestrator_if_not_running(Task.t()) :: :ok | {:error, term()}
   defp start_orchestrator_if_not_running(task) do
-    if fsm_running?(task.id) do
-      :ok
-    else
-      with {:ok, task_run} <- Root.get_or_create(task) do
-        start_orchestrator(task.id, task.user_id, task_run.id)
-      end
-    end
+    if fsm_running?(task.id),
+      do: :ok,
+      else: start_orchestrator(task.id, task.user_id, nil, dependent?: true)
   end
 
   @spec fsm_running?(binary()) :: boolean()
@@ -314,10 +250,11 @@ defmodule Sacrum.Orchestrator.Scheduler do
     Registry.lookup(TaskRegistry, task_id) != []
   end
 
-  @spec start_orchestrator(binary(), binary(), binary()) :: :ok | {:error, term()}
-  defp start_orchestrator(task_id, user_id, task_run_id) do
+  @spec start_orchestrator(binary(), binary(), binary() | nil, keyword()) ::
+          :ok | {:error, term()}
+  defp start_orchestrator(task_id, user_id, task_run_id, opts \\ []) do
     alias Sacrum.Orchestrator.TaskFSMSupervisor
-    child_opts = [task_id: task_id, user_id: user_id, task_run_id: task_run_id]
+    child_opts = [task_id: task_id, user_id: user_id, task_run_id: task_run_id] ++ opts
 
     Logger.info(
       "[Scheduler] Starting orchestrator: task=#{task_id} user=#{user_id} task_run=#{task_run_id}"

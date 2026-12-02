@@ -124,6 +124,29 @@ defmodule Sacrum.Repo.TaskDependencies do
     |> Repo.all()
   end
 
+  @doc "Workflow-assigned, unfinished dependents whose direct blockers have all completed."
+  @spec list_unblocked_dependents(Task.t()) :: [Task.t()]
+  def list_unblocked_dependents(%Task{id: task_id}) do
+    incomplete_blockers =
+      from d in TaskDependency,
+        join: blocker in Task,
+        on: blocker.id == d.depends_on_id,
+        where: d.task_id == parent_as(:dependent).id and is_nil(blocker.completed_at),
+        select: 1
+
+    Repo.all(
+      from d in TaskDependency,
+        where: d.depends_on_id == ^task_id,
+        join: dependent in Task,
+        as: :dependent,
+        on: dependent.id == d.task_id,
+        where: is_nil(dependent.completed_at) and not is_nil(dependent.workflow_id),
+        where: not exists(subquery(incomplete_blockers)),
+        order_by: dependent.inserted_at,
+        select: dependent
+    )
+  end
+
   @spec get_blocking(Task.t()) :: [Task.t()]
   def get_blocking(%Task{id: task_id}) do
     Repo.all(

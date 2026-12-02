@@ -1040,8 +1040,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
     test "without a durable run a failure terminates immediately" do
       data = %FSMData{user_id: nil, project_id: nil, task: %{}}
 
-      assert Retry.handle_execution_failure("failed", data) ==
-               {:next_state, :failed, data}
+      assert Retry.decision("failed", data) == {:retry_stopped, nil}
     end
 
     test "duplicate failure notifications leave the retry timer in place without warnings" do

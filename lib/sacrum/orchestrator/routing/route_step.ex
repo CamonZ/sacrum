@@ -10,17 +10,11 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
 
   alias Ecto.Multi
 
-  alias Sacrum.Orchestrator.{
-    ExecutionPool,
-    FSMData,
-    OutputValidator,
-    Scheduler,
-    TaskCompletion,
-    WorkflowGraph
-  }
+  alias Sacrum.Orchestrator.{FSMData, OutputValidator, TaskCompletion, WorkflowGraph}
 
   alias Sacrum.Orchestrator.Routing.{InterWorkflow, RouteAudit, RouteProvenance}
-  alias Sacrum.Orchestrator.TaskRuns.StateTransitions
+  alias Sacrum.Orchestrator.TaskCompletion.Commits
+  alias Sacrum.Orchestrator.TaskOrchestrator.{Effects, Transitions}
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun, WorkflowStep}
   alias Sacrum.Repo.TaskWorkflows
@@ -52,7 +46,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
         "[TaskOrchestrator:#{data.task.id}] route decision execution=#{committed.route_execution.id} destination=#{committed.task.current_step_id}"
       )
 
-      ExecutionPool.release_slot(data.slot_id)
+      {_, data, cleanup} = Transitions.leave(:awaiting_execution, data)
 
       next_data = %{
         WorkflowGraph.install(data, plan.dest_graph)
@@ -63,7 +57,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
           pending_session: RouteAudit.session(result)
       }
 
-      Enum.each(plan.effects, &perform_effect/1)
+      Effects.run(cleanup ++ plan.effects)
       TaskCompletion.to_fsm_transition(plan.decision, next_data)
     else
       {:error, reason} ->
@@ -71,8 +65,9 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
           "[TaskOrchestrator:#{data.task.id}] Error in deterministic route transition: #{inspect(reason)}"
         )
 
-        ExecutionPool.release_slot(data.slot_id)
-        {:next_state, :failed, %{data | slot_id: nil}}
+        {_, data, cleanup} = Transitions.leave(:failed, data)
+        Effects.run(cleanup)
+        {:next_state, :failed, data}
     end
   end
 
@@ -174,21 +169,8 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
     |> StepExecution.put_config(step.config)
   end
 
-  defp run_changeset(run, id, {:stop, :normal, %{outcome_kind: "run_boundary"} = attrs}, now),
-    do:
-      StateTransitions.run_boundary_changeset(
-        run,
-        Map.put(attrs, :latest_step_execution_id, id),
-        now
-      )
-
   defp run_changeset(run, id, {:stop, :normal, attrs}, now),
-    do:
-      StateTransitions.completed_changeset(
-        run,
-        Map.put(attrs, :latest_step_execution_id, id),
-        now
-      )
+    do: Commits.terminal_changeset(run, Map.put(attrs, :latest_step_execution_id, id), now)
 
   defp run_changeset(run, id, {:next_state, _}, _now),
     do: TaskRun.update_changeset(run, %{latest_step_execution_id: id})
@@ -197,9 +179,6 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
     do: [{:notify_task_completed, id}]
 
   defp effects(_decision, _id), do: []
-
-  defp perform_effect({:notify_task_completed, id}),
-    do: :ok = Scheduler.notify_task_completed(id, %{status: "completed"})
 
   @dialyzer {:no_opaque, commit: 4}
   defp commit(data, provenance, visit, plan) do
