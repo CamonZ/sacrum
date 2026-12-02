@@ -15,14 +15,15 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput.Draft do
   interleave with each other or with an artifact attach.
   """
 
-  import Ecto.Query
-
+  alias Ecto.Multi
   alias Sacrum.Accounts.Artifacts
   alias Sacrum.Orchestrator.OutputValidator
   alias Sacrum.Orchestrator.Routing.HumanInput
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.StepExecution
   alias Sacrum.Repo.Schemas.WorkflowStep.Config.HumanInput, as: Config
+
+  @dialyzer {:no_opaque, submit: 2}
 
   @type violation :: %{path: String.t(), message: String.t()}
   @type view :: %{
@@ -39,7 +40,7 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput.Draft do
   """
   @spec get(binary(), binary()) :: {:ok, view()} | {:error, term()}
   def get(user_id, execution_id) when is_binary(user_id) and is_binary(execution_id) do
-    with {:ok, execution} <- fetch(user_id, execution_id, false),
+    with {:ok, execution} <- fetch_for_read(user_id, execution_id),
          {:ok, _schema} <- draftable_schema(execution) do
       {:ok, view(execution)}
     end
@@ -55,15 +56,20 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput.Draft do
   @spec set(binary(), binary(), map()) :: {:ok, view()} | {:error, term()}
   def set(user_id, execution_id, values)
       when is_binary(user_id) and is_binary(execution_id) and is_map(values) do
-    transact(fn ->
-      with {:ok, execution} <- fetch_waiting(user_id, execution_id),
-           {:ok, schema} <- draftable_schema(execution),
-           :ok <- ensure_known_fields(values, schema),
-           :ok <- validate_values(values, schema),
-           {:ok, updated} <- store(execution, merge(execution.draft, values)) do
-        {:ok, view(updated)}
-      end
-    end)
+    result =
+      Repo.transact(fn ->
+        with {:ok, execution} <- HumanInput.fetch_locked_waiting(user_id, execution_id),
+             {:ok, schema} <- draftable_schema(execution),
+             :ok <- ensure_known_fields(values, schema),
+             :ok <- validate_values(values, schema) do
+          store(execution, merge(execution.draft, values))
+        end
+      end)
+
+    case result do
+      {:ok, updated} -> {:ok, view(updated)}
+      {:error, _} = error -> error
+    end
   end
 
   @doc """
@@ -75,21 +81,45 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput.Draft do
   """
   @spec submit(binary(), binary()) :: {:ok, view()} | {:error, term()}
   def submit(user_id, execution_id) when is_binary(user_id) and is_binary(execution_id) do
-    result =
-      transact(fn ->
-        with {:ok, execution} <- fetch_waiting(user_id, execution_id),
-             {:ok, _schema} <- draftable_schema(execution),
-             {:ok, artifact} <- artifact_name(execution),
-             :ok <- ensure_complete(view(execution)),
-             {:ok, body} <- Jason.encode(execution.draft),
-             {:ok, %{execution: resolved} = resumed} <- attach(user_id, execution, artifact, body) do
-          {:ok, {view(resolved), resumed}}
-        end
-      end)
+    Multi.new()
+    |> HumanInput.append_completion_multi(user_id, execution_id, :draft)
+    |> Artifacts.append_create_and_link_multi(user_id, &artifact_params/1, &link_attrs/1)
+    |> Repo.transaction()
+    |> case do
+      {:ok, %{completion: %{execution: execution} = completion}} ->
+        HumanInput.schedule_resumed_run(completion)
+        {:ok, view(execution, [], [])}
 
-    with {:ok, {view, resumed}} <- result do
-      Artifacts.schedule_resumed_run(resumed)
-      {:ok, view}
+      {:error, _, reason, _} ->
+        {:error, reason}
+    end
+  end
+
+  defp artifact_params(%{completion: %{execution: execution}}) do
+    {execution.project_id,
+     %{filename: execution.config.artifact <> ".json", body: execution.output}}
+  end
+
+  defp link_attrs(%{completion: %{execution: execution}}) do
+    %{
+      subject_type: "step_execution",
+      subject_id: execution.id,
+      logical_name: execution.config.artifact
+    }
+  end
+
+  @doc "Prepares the locked draft for full-schema validation by the completion transaction."
+  @spec submission(StepExecution.t()) :: {:ok, map()} | {:error, term()}
+  def submission(execution) do
+    values = execution.draft || %{}
+
+    with {:ok, schema} <- draftable_schema(execution),
+         {:ok, _name} <- artifact_name(execution),
+         [] <- missing(values, schema) do
+      {:ok, values}
+    else
+      [_ | _] = fields -> {:error, {:draft_incomplete, fields}}
+      {:error, _} = error -> error
     end
   end
 
@@ -119,16 +149,19 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput.Draft do
   def view(%StepExecution{config: %Config{output_schema: schema}} = execution) do
     values = execution.draft || %{}
 
-    missing =
-      schema
-      |> Map.get("required", [])
-      |> Enum.reject(&Map.has_key?(values, &1))
+    view(execution, missing(values, schema), violations(values, Map.delete(schema, "required")))
+  end
 
-    invalid = violations(values, Map.delete(schema, "required"))
+  defp missing(values, schema) do
+    schema
+    |> Map.get("required", [])
+    |> Enum.reject(&Map.has_key?(values, &1))
+  end
 
+  defp view(execution, missing, invalid) do
     %{
       execution_id: execution.id,
-      values: values,
+      values: execution.draft || %{},
       missing: missing,
       invalid: invalid,
       complete: missing == [] and invalid == [],
@@ -136,32 +169,11 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput.Draft do
     }
   end
 
-  defp transact(fun) do
-    Repo.transaction(fn ->
-      case fun.() do
-        {:ok, result} -> result
-        {:error, reason} -> Repo.rollback(reason)
-      end
-    end)
-  end
-
-  defp fetch(user_id, execution_id, lock?) do
-    query =
-      from(e in StepExecution, where: e.user_id == ^user_id and e.id == ^execution_id)
-
-    execution = if lock?, do: Repo.StepExecutions.lock_with_task_run(query), else: Repo.one(query)
-
-    case execution do
+  defp fetch_for_read(user_id, execution_id) do
+    case Repo.get_by(StepExecution, user_id: user_id, id: execution_id) do
       nil -> {:error, :not_found}
-      %StepExecution{step_type: :human_input} = e -> {:ok, Repo.preload(e, :task_run)}
+      %StepExecution{step_type: :human_input} = execution -> {:ok, execution}
       %StepExecution{} -> {:error, :not_human_input_execution}
-    end
-  end
-
-  defp fetch_waiting(user_id, execution_id) do
-    with {:ok, execution} <- fetch(user_id, execution_id, true),
-         :ok <- HumanInput.ensure_awaiting_response(execution) do
-      {:ok, execution}
     end
   end
 
@@ -223,27 +235,5 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput.Draft do
 
   defp store(execution, draft) do
     execution |> StepExecution.put_draft(draft) |> Repo.update()
-  end
-
-  defp ensure_complete(%{missing: [_ | _] = missing}),
-    do: {:error, {:draft_incomplete, missing}}
-
-  defp ensure_complete(%{invalid: [_ | _] = invalid}) do
-    messages = Enum.map(invalid, &"#{&1.path}: #{&1.message}")
-    {:error, {:invalid_human_input, {:validation_failed, messages}}}
-  end
-
-  defp ensure_complete(%{complete: true}), do: :ok
-
-  defp attach(user_id, execution, artifact, body) do
-    with {:ok, {_result, resumed}} <-
-           Artifacts.create_and_link_in_transaction(
-             user_id,
-             execution.project_id,
-             %{filename: artifact <> ".json", body: body},
-             %{subject_type: "step_execution", subject_id: execution.id, logical_name: artifact}
-           ) do
-      {:ok, resumed}
-    end
   end
 end

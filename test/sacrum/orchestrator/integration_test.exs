@@ -14,6 +14,11 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
   import Sacrum.OrchestratorFixtures,
     only: [
       await_exit: 1,
+      create_workspace_task: 2,
+      start_orchestrator: 2,
+      start_orchestrator: 3,
+      wait_for_registry_clear: 1,
+      executions_for_task: 1,
       await_dispatch: 2,
       await_dispatch_payload: 2,
       subscribe_to_dispatch: 1,
@@ -24,18 +29,16 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       create_workflow: 2
     ]
 
+  import Sacrum.HumanInputFixtures
   import Ecto.Query
 
   alias Sacrum.Accounts
   alias Sacrum.Orchestrator
   alias Sacrum.Orchestrator.ExecutionPool
   alias Sacrum.Orchestrator.Routing.HumanInput
-  alias Sacrum.Orchestrator.TaskFSMSupervisor
-  alias Sacrum.Orchestrator.TaskOrchestrator
   alias Sacrum.Orchestrator.TaskRegistry
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun}
-  alias Sacrum.Orchestrator.Routing.HumanInput.Draft
   alias Sacrum.Repo.Schemas.WorkflowStep.Config.HumanInput, as: HumanInputConfig
 
   # ===== Setup helpers =====
@@ -45,28 +48,6 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
     "properties" => %{"approved" => %{"type" => "boolean"}},
     "required" => ["approved"]
   }
-
-  @review_schema %{
-    "type" => "object",
-    "properties" => %{
-      "decision" => %{"type" => "string", "enum" => ["revise", "done"]},
-      "notes" => %{"type" => "string"}
-    },
-    "required" => ["decision", "notes"]
-  }
-
-  defp create_task(user, project) do
-    {:ok, task} =
-      Accounts.Tasks.insert(user.id, project.id, %{
-        title: "Integration Task",
-        description: "test",
-        level: "task",
-        priority: "medium",
-        tags: ["test"]
-      })
-
-    assign_workspace(task, user.id)
-  end
 
   defp setup_linear_workflow(opts) do
     step_count = Keyword.get(opts, :step_count, 3)
@@ -87,117 +68,10 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
     {workflow, steps} =
       Sacrum.OrchestratorFixtures.linear_workflow_fixture(user, project, step_attrs)
 
-    task = create_task(user, project)
+    task = create_workspace_task(user, project)
     {:ok, task} = Sacrum.Repo.TaskWorkflows.assign_workflow(task, workflow)
 
     %{user: user, project: project, workflow: workflow, steps: steps, task: task}
-  end
-
-  defp setup_human_input_workflow(opts) do
-    next_final? = Keyword.get(opts, :next_final?, false)
-    next_prompt = Keyword.get(opts, :next_prompt, "After human input")
-    human_config = Keyword.get(opts, :human_config, %{})
-
-    user = create_user()
-    project = create_project(user)
-    workflow = create_workflow(user, project)
-
-    human_step =
-      create_step(user, workflow, %{
-        name: "human_input",
-        step_order: 1,
-        step_type: "human_input",
-        config: human_config
-      })
-
-    next_step =
-      if next_final? do
-        create_step(user, workflow, %{
-          name: "after_human_input",
-          step_order: 2,
-          step_type: "finish"
-        })
-      else
-        create_step(user, workflow, %{
-          name: "after_human_input",
-          step_order: 2,
-          config: %{"prompt" => next_prompt}
-        })
-      end
-
-    create_transition(user, human_step, next_step)
-    {:ok, _} = Accounts.Workflows.update(workflow, %{initial_step_id: human_step.id})
-
-    task = create_task(user, project)
-    {:ok, task} = Sacrum.Repo.TaskWorkflows.assign_workflow(task, workflow)
-
-    %{
-      user: user,
-      project: project,
-      workflow: workflow,
-      human_step: human_step,
-      next_step: next_step,
-      task: task
-    }
-  end
-
-  defp setup_human_input_review_loop do
-    user = create_user()
-    project = create_project(user)
-    workflow = create_workflow(user, project)
-
-    human_step =
-      create_step(user, workflow, %{
-        name: "review",
-        step_order: 1,
-        step_type: "human_input",
-        config: %{
-          "question" => "Visit {{ execution.step_visit_count }}: {{ execution.handoff.notes }}",
-          "artifact" => "resolution",
-          "output_schema" => @review_schema
-        }
-      })
-
-    finish_step =
-      create_step(user, workflow, %{name: "done", step_order: 3, step_type: "finish"})
-
-    route_step =
-      create_step(user, workflow, %{
-        name: "triage",
-        step_order: 2,
-        step_type: "route",
-        config: %{
-          "route_config" => %{
-            "version" => 1,
-            "match_policy" => "exactly_one",
-            "rules" => [
-              %{
-                "id" => "revise",
-                "when" => %{
-                  "ref" => "previous_output.decision",
-                  "op" => "eq",
-                  "value" => "revise"
-                },
-                "transition" => %{"type" => "intra_workflow", "step_id" => human_step.id},
-                "handoff" => %{"notes" => "{{ previous_output.notes }}"}
-              }
-            ],
-            "default" => %{
-              "transition" => %{"type" => "intra_workflow", "step_id" => finish_step.id}
-            }
-          }
-        }
-      })
-
-    create_transition(user, human_step, route_step)
-    create_transition(user, route_step, human_step)
-    create_transition(user, route_step, finish_step)
-    {:ok, _} = Accounts.Workflows.update(workflow, %{initial_step_id: human_step.id})
-
-    task = create_task(user, project)
-    {:ok, task} = Sacrum.Repo.TaskWorkflows.assign_workflow(task, workflow)
-
-    %{user: user, task: task, human_step: human_step}
   end
 
   defp setup_stop_boundary_workflow do
@@ -229,7 +103,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
     create_transition(user, loop_step, stop_step)
     {:ok, _} = Accounts.Workflows.update(workflow, %{initial_step_id: work_step.id})
 
-    task = create_task(user, project)
+    task = create_workspace_task(user, project)
     {:ok, task} = Sacrum.Repo.TaskWorkflows.assign_workflow(task, workflow)
 
     %{
@@ -245,27 +119,8 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
   # ===== Orchestration helpers =====
 
-  # The public stop API terminates children of this application supervisor.
-  defp start_orchestrator(task, user, opts \\ []) do
-    child_spec = {TaskOrchestrator, [task_id: task.id, user_id: user.id] ++ opts}
-    {:ok, pid} = TaskFSMSupervisor.start_child(child_spec)
-    ExUnit.Callbacks.on_exit(fn -> ensure_terminated(pid) end)
-    pid
-  end
-
-  defp ensure_terminated(pid) do
-    _ = TaskFSMSupervisor.terminate_child(pid)
-    await_exit(pid)
-  end
-
   defp wait_for_state(pid, expected) do
     assert {^expected, _} = :sys.get_state(pid)
-  end
-
-  defp wait_for_registry_clear(task_id) do
-    name = {:via, Registry, {TaskRegistry, task_id}}
-    if pid = GenServer.whereis(name), do: await_exit(pid)
-    assert GenServer.whereis(name) == nil
   end
 
   defp simulate_daemon_completion(task_id, _project_id, output) do
@@ -310,15 +165,6 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
         where: e.task_id == ^task_id and e.status == "started",
         order_by: [desc: e.inserted_at],
         limit: 1
-      )
-    )
-  end
-
-  defp executions_for_task(task_id) do
-    Repo.all(
-      from(e in StepExecution,
-        where: e.task_id == ^task_id,
-        order_by: [asc: e.inserted_at]
       )
     )
   end
@@ -499,7 +345,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
       create_transition(user, plan, gate)
       {:ok, _} = Accounts.Workflows.update(workflow, %{initial_step_id: plan.id})
-      task = create_task(user, project)
+      task = create_workspace_task(user, project)
       {:ok, task} = Sacrum.Repo.TaskWorkflows.assign_workflow(task, workflow)
 
       pid = start_orchestrator(task, user)
@@ -621,34 +467,38 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
       )
     end
 
-    defp park_at_gate(%{user: user, task: task}) do
-      pid = start_orchestrator(task, user)
-      await_exit(pid)
-      [waiting_execution] = executions_for_task(task.id)
-      waiting_execution
-    end
-
-    defp attach_artifact(user, project, subject_type, subject_id, logical_name, body) do
-      Accounts.Artifacts.create_and_link(
-        user.id,
-        project.id,
-        %{filename: "#{logical_name}.json", body: body},
-        %{subject_type: subject_type, subject_id: subject_id, logical_name: logical_name}
-      )
-    end
-
     defp artifact_count do
       Repo.aggregate(Sacrum.Repo.Schemas.Artifact, :count)
     end
 
-    defp assert_still_waiting(task, waiting_execution) do
-      reloaded_execution = Repo.get!(StepExecution, waiting_execution.id)
-      assert reloaded_execution.status == "waiting"
-      assert reloaded_execution.output == nil
+    test "a rejected attachment rolls back the artifact and gate completion" do
+      %{user: user, project: project, task: task} =
+        context = setup_artifact_gate(next_final?: true)
 
-      task_run = Repo.one!(from(run in TaskRun, where: run.task_id == ^task.id))
-      assert task_run.status == :waiting
-      assert task_run.latest_step_execution_id == waiting_execution.id
+      execution = park_at_gate(context)
+
+      assert {:error, %Ecto.Changeset{valid?: false}} =
+               Accounts.Artifacts.create_and_link(
+                 user.id,
+                 project.id,
+                 %{filename: "resolution.json", body: ~s({"approved":true})},
+                 %{
+                   subject_type: "step_execution",
+                   subject_id: execution.id,
+                   logical_name: "resolution",
+                   metadata: "invalid"
+                 }
+               )
+
+      assert_still_waiting(task, execution)
+
+      refute Repo.exists?(
+               from a in Sacrum.Repo.Schemas.Artifact, where: a.project_id == ^project.id
+             )
+
+      refute Repo.exists?(
+               from l in Sacrum.Repo.Schemas.ArtifactLink, where: l.project_id == ^project.id
+             )
     end
 
     test "a conforming artifact completes the execution and advances the TaskRun" do
@@ -1550,170 +1400,6 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
     {:ok, _first} = Accounts.StepExecutions.update(first, %{native_session_id: native_session_id})
     simulate_daemon_completion(task.id, task.project_id, "step 1 output")
-  end
-
-  describe "human_input resolution drafts" do
-    @draft_schema %{
-      "type" => "object",
-      "properties" => %{
-        "approved" => %{"type" => "boolean"},
-        "reason" => %{"type" => "string"},
-        "labels" => %{"type" => "array", "items" => %{"type" => "string", "enum" => ["a", "b"]}}
-      },
-      "required" => ["approved", "reason"]
-    }
-
-    defp park_draft_gate(opts \\ []) do
-      schema = Keyword.get(opts, :schema, @draft_schema)
-
-      context =
-        setup_human_input_workflow(
-          next_final?: true,
-          human_config: %{"artifact" => "resolution", "output_schema" => schema}
-        )
-
-      Map.put(context, :execution, park_at_gate(context))
-    end
-
-    test "set stores a field and reports what is still missing" do
-      %{user: user, execution: execution} = park_draft_gate()
-
-      assert {:ok, view} = Draft.set(user.id, execution.id, %{"approved" => true})
-      assert view.values == %{"approved" => true}
-      assert view.missing == ["reason"]
-      assert view.invalid == []
-      refute view.complete
-      assert view.updated_at
-
-      stored = Repo.get!(StepExecution, execution.id)
-      assert stored.draft == %{"approved" => true}
-      assert stored.draft_updated_at
-    end
-
-    test "null removes a key and the draft is readable" do
-      %{user: user, execution: execution} = park_draft_gate()
-      {:ok, _} = Draft.set(user.id, execution.id, %{"approved" => true, "reason" => "ok"})
-
-      assert {:ok, %{values: %{"reason" => "ok"}, missing: ["approved"]}} =
-               Draft.set(user.id, execution.id, %{"approved" => nil})
-
-      assert {:ok, %{values: %{"reason" => "ok"}}} = Draft.get(user.id, execution.id)
-    end
-
-    test "an invalid value fails the whole patch with a path-prefixed violation" do
-      %{user: user, execution: execution} = park_draft_gate()
-
-      assert {:error, {:invalid_human_input, {:validation_failed, [violation]}}} =
-               Draft.set(user.id, execution.id, %{"approved" => "yes", "reason" => "ok"})
-
-      assert violation =~ "/approved"
-      assert Repo.get!(StepExecution, execution.id).draft == %{}
-    end
-
-    test "a key that is not a schema property is rejected" do
-      %{user: user, execution: execution} = park_draft_gate()
-
-      assert {:error, {:unknown_draft_field, ["nope"]}} =
-               Draft.set(user.id, execution.id, %{"nope" => 1, "approved" => true})
-
-      assert Repo.get!(StepExecution, execution.id).draft == %{}
-    end
-
-    test "submit on an incomplete draft reports the missing fields and keeps waiting" do
-      %{user: user, task: task, execution: execution} = park_draft_gate()
-      {:ok, _} = Draft.set(user.id, execution.id, %{"approved" => true})
-
-      assert {:error, {:draft_incomplete, ["reason"]}} = Draft.submit(user.id, execution.id)
-      assert_still_waiting(task, execution)
-    end
-
-    test "submit resolves the gate with the draft as the artifact body" do
-      %{user: user, task: task, execution: execution} = park_draft_gate()
-      values = %{"approved" => true, "reason" => "fine", "labels" => ["a"]}
-      {:ok, _} = Draft.set(user.id, execution.id, values)
-
-      assert {:ok, %{complete: true}} = Draft.submit(user.id, execution.id)
-
-      wait_for_registry_clear(task.id)
-      gate = Repo.get!(StepExecution, execution.id)
-      assert gate.status == "completed"
-      assert Jason.decode!(gate.output) == values
-
-      artifact = Repo.one!(Sacrum.Repo.Schemas.Artifact)
-      assert artifact.filename == "resolution.json"
-      assert Jason.decode!(artifact.body) == values
-    end
-
-    test "set and submit fail once the gate is resolved" do
-      %{user: user, project: project, task: task, execution: execution} = park_draft_gate()
-
-      assert {:ok, _} =
-               attach_artifact(
-                 user,
-                 project,
-                 "step_execution",
-                 execution.id,
-                 "resolution",
-                 ~s({"approved": true, "reason": "r"})
-               )
-
-      wait_for_registry_clear(task.id)
-
-      assert {:error, :human_input_execution_not_waiting} =
-               Draft.set(user.id, execution.id, %{"approved" => false})
-
-      assert {:error, :human_input_execution_not_waiting} = Draft.submit(user.id, execution.id)
-    end
-
-    test "a gate with a nested property is not draftable but still resolves by attach" do
-      nested = %{
-        "type" => "object",
-        "properties" => %{"detail" => %{"type" => "object"}},
-        "required" => ["detail"]
-      }
-
-      %{user: user, project: project, task: task, execution: execution} =
-        park_draft_gate(schema: nested)
-
-      refute HumanInputConfig.draftable?(execution.config)
-
-      assert {:error, :human_input_not_draftable} =
-               Draft.set(user.id, execution.id, %{"detail" => %{}})
-
-      assert {:ok, _} =
-               attach_artifact(
-                 user,
-                 project,
-                 "step_execution",
-                 execution.id,
-                 "resolution",
-                 ~s({"detail": {}})
-               )
-
-      wait_for_registry_clear(task.id)
-    end
-
-    test "a loop-back seeds the draft from the previous attempt, keeping valid keys" do
-      %{user: user, task: task} = setup_human_input_review_loop()
-      pid = start_orchestrator(task, user)
-      await_exit(pid)
-      [first_gate] = executions_for_task(task.id)
-      assert first_gate.draft == %{}
-
-      assert {:ok, _} =
-               HumanInput.resume(user.id, first_gate.id, %{
-                 "decision" => "revise",
-                 "notes" => "tighten the scope",
-                 "extra" => 1
-               })
-
-      wait_for_registry_clear(task.id)
-
-      assert [_first, _route, second_gate] = executions_for_task(task.id)
-
-      assert second_gate.draft == %{"decision" => "revise", "notes" => "tighten the scope"}
-      assert second_gate.draft_updated_at
-    end
   end
 
   defp assert_new_conversation(%{user: user, task: task}) do

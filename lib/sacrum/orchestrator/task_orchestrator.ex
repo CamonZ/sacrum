@@ -414,9 +414,12 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
 
   @spec handle_human_input_entry(FSMData.t(), Task.t(), struct()) :: fsm_transition()
   defp handle_human_input_entry(data, task, current_step) do
-    case HumanInput.handle_entry(data, task, current_step) do
-      {:parked, new_data} -> {:stop, :normal, new_data}
-      {:error, new_data} -> {:next_state, :failed, new_data}
+    {result, new_data, effects} = HumanInput.handle_entry(data, task, current_step)
+    Enum.each(effects, fn {:release_slot, id} -> ExecutionPool.release_slot(id) end)
+
+    case result do
+      outcome when outcome in [:parked, :stale_cursor] -> {:stop, :normal, new_data}
+      :error -> {:next_state, :failed, new_data}
     end
   end
 

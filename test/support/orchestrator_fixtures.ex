@@ -4,7 +4,10 @@ defmodule Sacrum.OrchestratorFixtures do
   import ExUnit.Assertions
   import ExUnit.Callbacks, only: [start_supervised!: 1]
 
-  alias Sacrum.Orchestrator.TaskOrchestrator
+  import Ecto.Query
+
+  alias Sacrum.Orchestrator.{TaskFSMSupervisor, TaskOrchestrator, TaskRegistry}
+  alias Sacrum.Repo.Schemas.StepExecution
   alias Sacrum.Repo.Schemas.Task
 
   alias Sacrum.{Accounts, Repo}
@@ -190,5 +193,46 @@ defmodule Sacrum.OrchestratorFixtures do
     assert_receive {:DOWN, ^ref, :process, ^pid, reason}
                    when reason in [:normal, :shutdown, :noproc],
                    2000
+  end
+
+  def create_workspace_task(user, project) do
+    {:ok, task} =
+      Accounts.Tasks.insert(user.id, project.id, %{
+        title: "Integration Task",
+        description: "test",
+        level: "task",
+        priority: "medium",
+        tags: ["test"]
+      })
+
+    Sacrum.TestWorkspace.assign_workspace(task, user.id)
+  end
+
+  # The public stop API terminates children of this application supervisor.
+  def start_orchestrator(task, user, opts \\ []) do
+    child_spec = {TaskOrchestrator, [task_id: task.id, user_id: user.id] ++ opts}
+    {:ok, pid} = TaskFSMSupervisor.start_child(child_spec)
+    ExUnit.Callbacks.on_exit(fn -> ensure_terminated(pid) end)
+    pid
+  end
+
+  defp ensure_terminated(pid) do
+    _ = TaskFSMSupervisor.terminate_child(pid)
+    await_exit(pid)
+  end
+
+  def wait_for_registry_clear(task_id) do
+    name = {:via, Registry, {TaskRegistry, task_id}}
+    if pid = GenServer.whereis(name), do: await_exit(pid)
+    assert GenServer.whereis(name) == nil
+  end
+
+  def executions_for_task(task_id) do
+    Repo.all(
+      from(e in StepExecution,
+        where: e.task_id == ^task_id,
+        order_by: [asc: e.inserted_at]
+      )
+    )
   end
 end

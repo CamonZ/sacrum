@@ -27,6 +27,14 @@ defmodule Sacrum.Orchestrator.TaskRuns.StateTransitions do
     end
   end
 
+  @spec queued_changeset(TaskRun.t(), binary()) :: Ecto.Changeset.t()
+  def queued_changeset(%TaskRun{} = task_run, latest_step_execution_id) do
+    TaskRun.update_changeset(task_run, %{
+      status: :queued,
+      latest_step_execution_id: latest_step_execution_id
+    })
+  end
+
   @spec waiting_changeset(TaskRun.t(), binary()) :: Ecto.Changeset.t()
   def waiting_changeset(%TaskRun{} = task_run, latest_step_execution_id) do
     TaskRun.update_changeset(task_run, %{

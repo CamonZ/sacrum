@@ -6,13 +6,15 @@ defmodule Sacrum.Accounts.Artifacts do
   without depending on API resolver modules.
   """
 
-  require Logger
+  alias Ecto.Multi
 
   alias Sacrum.Orchestrator.Routing.HumanInput
   alias Sacrum.Repo
   alias Sacrum.Repo.ArtifactLinks
   alias Sacrum.Repo.Artifacts, as: ArtifactsRepo
   alias Sacrum.Repo.Schemas.{Artifact, ArtifactLink, ArtifactLinkMetadata}
+
+  @dialyzer {:no_opaque, create_and_link: 4, append_artifact_completion: 5}
 
   @doc """
   Retrieve an artifact in the caller's ownership scope.
@@ -42,58 +44,57 @@ defmodule Sacrum.Accounts.Artifacts do
   def create_and_link(user_id, project_id, artifact_attrs, link_attrs)
       when is_binary(user_id) and is_binary(project_id) and is_map(artifact_attrs) and
              is_map(link_attrs) do
-    case Repo.transaction(fn ->
-           insert_and_link(user_id, project_id, artifact_attrs, link_attrs)
-         end) do
-      {:ok, {result, resumed}} ->
-        schedule_resumed_run(resumed)
-        {:ok, result}
+    Multi.new()
+    |> append_artifact_completion(user_id, project_id, artifact_attrs, link_attrs)
+    |> append_create_and_link_multi(user_id, fn _ -> {project_id, artifact_attrs} end, fn _ ->
+      link_attrs
+    end)
+    |> Repo.transaction()
+    |> case do
+      {:ok, %{artifact: artifact, link: link} = changes} ->
+        if completion = changes[:completion], do: HumanInput.schedule_resumed_run(completion)
+        {:ok, %{artifact: artifact_with_link(artifact, link), link: link}}
 
-      {:error, reason} ->
+      {:error, _, reason, _} ->
         {:error, reason}
     end
   end
 
   @doc """
-  `create_and_link/4` for a caller that already holds a transaction.
-
-  Returns the resolved gate for `schedule_resumed_run/1`, to be called after
-  the caller's transaction commits. Failures roll back the caller's
-  transaction.
+  Appends a scoped artifact insert and its attachment. Builders derive the
+  project and attributes from earlier operations in the same transaction.
   """
-  @spec create_and_link_in_transaction(String.t(), String.t(), map(), map()) ::
-          {:ok, {%{artifact: Artifact.t(), link: ArtifactLink.t()}, map() | nil}}
-          | {:error, term()}
-  def create_and_link_in_transaction(user_id, project_id, artifact_attrs, link_attrs),
-    do: {:ok, insert_and_link(user_id, project_id, artifact_attrs, link_attrs)}
+  @spec append_create_and_link_multi(
+          Multi.t(),
+          binary(),
+          (map() -> {binary(), map()}),
+          (map() -> map())
+        ) :: Multi.t()
+  def append_create_and_link_multi(multi, user_id, artifact_params, link_attrs) do
+    multi
+    |> Multi.run(:artifact, fn _, changes ->
+      {project_id, attrs} = artifact_params.(changes)
+      ArtifactsRepo.insert(user_id, project_id, attrs)
+    end)
+    |> Multi.run(:link, fn _, %{artifact: artifact} = changes ->
+      ArtifactLinks.insert(user_id, artifact.project_id, artifact.id, link_attrs.(changes))
+    end)
+  end
 
-  defp insert_and_link(user_id, project_id, artifact_attrs, link_attrs) do
-    with {:ok, artifact} <- ArtifactsRepo.insert(user_id, project_id, artifact_attrs),
-         {:ok, link} <- ArtifactLinks.insert(user_id, project_id, artifact.id, link_attrs),
-         {:ok, resumed} <- HumanInput.complete_from_artifact(user_id, link, artifact.body) do
-      {%{artifact: artifact_with_link(artifact, link), link: link}, resumed}
+  # Acquire gate locks before inserting the unique attachment, as draft submission does.
+  defp append_artifact_completion(multi, user_id, project_id, artifact, link) do
+    with "step_execution" <- attr(link, :subject_type),
+         {:ok, id} <- Ecto.UUID.cast(attr(link, :subject_id)),
+         name when is_binary(name) <- attr(link, :logical_name),
+         body when is_binary(body) <- attr(artifact, :body),
+         false <- String.trim_leading(body) == "" do
+      HumanInput.append_completion_multi(multi, user_id, id, {:artifact, project_id, name, body})
     else
-      {:error, reason} -> Repo.rollback(reason)
+      _ -> multi
     end
   end
 
-  # The gate is resolved and its TaskRun durably queued, so a scheduling
-  # failure does not fail the attach.
-  @doc "Starts the TaskRun a gate resolution queued, after its transaction commits."
-  @spec schedule_resumed_run(map() | nil) :: :ok
-  def schedule_resumed_run(nil), do: :ok
-
-  def schedule_resumed_run(%{execution: execution, task_run: task_run}) do
-    case HumanInput.schedule_resumed_run(execution.task_id, task_run.id) do
-      :ok ->
-        :ok
-
-      {:error, reason} ->
-        Logger.error(
-          "[Artifacts] Resolved human_input execution=#{execution.id} but scheduling failed: #{inspect(reason)}"
-        )
-    end
-  end
+  defp attr(attrs, key), do: Map.get(attrs, key) || Map.get(attrs, Atom.to_string(key))
 
   @doc """
   Update an artifact and optionally replace its sole attachment.
