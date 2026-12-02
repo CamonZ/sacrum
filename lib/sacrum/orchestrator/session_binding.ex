@@ -27,13 +27,16 @@ defmodule Sacrum.Orchestrator.SessionBinding do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun, WorkflowStep}
 
+  alias Sacrum.Routing.SessionDirective
+
   @type resolution :: %{
           resume_session_id: String.t() | nil,
           conversation_root_execution_id: Ecto.UUID.t() | nil,
           forked_from_execution_id: Ecto.UUID.t() | nil
         }
   @type error ::
-          {:session_not_found, Ecto.UUID.t()}
+          SessionDirective.invalid()
+          | {:session_not_found, Ecto.UUID.t()}
           | {:session_harness_mismatch,
              %{step_id: Ecto.UUID.t(), bound: String.t() | nil, step: String.t() | nil}}
           | {:session_requires_llm_inference, Ecto.UUID.t()}
@@ -49,45 +52,61 @@ defmodule Sacrum.Orchestrator.SessionBinding do
   Steps other than `llm_inference` have none, and a resume or fork directive
   on one fails rather than being dropped.
   """
-  @spec resolve(TaskRun.t(), WorkflowStep.t(), map() | nil, Ecto.UUID.t()) ::
+  @spec resolve(
+          TaskRun.t(),
+          WorkflowStep.t(),
+          SessionDirective.resolved() | map() | nil,
+          Ecto.UUID.t()
+        ) ::
           {:ok, resolution()} | {:error, error()}
-  def resolve(task_run, %WorkflowStep{step_type: :llm_inference} = step, directive, execution_id) do
-    case directive do
-      %{"mode" => mode, "step_id" => source_step_id} when mode in ["resume", "fork"] ->
-        source_run_id = Map.get(directive, "task_run_id") || task_run.id
-        continue(source_run_id, step, mode, source_step_id, execution_id)
+  def resolve(task_run, step, session, execution_id) do
+    with {:ok, directive} <- SessionDirective.parse(session) do
+      turn =
+        if step.step_type == :llm_inference and continues?(directive) do
+          fetch_latest_turn(task_run, directive.task_run_id || task_run.id, directive.step_id)
+        end
 
-      _new ->
-        {:ok, %{@none | conversation_root_execution_id: execution_id}}
+      resolve_turn(step, directive, turn, execution_id)
     end
   end
 
-  def resolve(_task_run, step, directive, _execution_id) do
-    if continues?(directive),
-      do: {:error, {:session_requires_llm_inference, step.id}},
-      else: {:ok, @none}
-  end
-
-  @doc "Whether `directive` resumes or forks an existing conversation."
-  @spec continues?(map() | nil) :: boolean()
-  def continues?(%{"mode" => mode}) when mode in ["resume", "fork"], do: true
+  @doc "Whether a parsed dispatch directive continues an existing conversation."
+  @spec continues?(SessionDirective.resolved() | nil) :: boolean()
+  def continues?(%SessionDirective{mode: mode}) when mode in [:resume, :fork], do: true
   def continues?(_directive), do: false
 
-  defp continue(source_run_id, step, mode, source_step_id, execution_id) do
-    case latest_turn(source_run_id, source_step_id) do
-      nil ->
-        {:error, {:session_not_found, source_step_id}}
+  @doc "Resolves a parsed directive against the source turn, without database access."
+  @spec resolve_turn(
+          WorkflowStep.t(),
+          SessionDirective.resolved() | nil,
+          map() | nil,
+          Ecto.UUID.t()
+        ) ::
+          {:ok, resolution()} | {:error, error()}
+  def resolve_turn(step, %SessionDirective{mode: mode, step_id: source}, turn, execution_id)
+      when mode in [:resume, :fork] do
+    cond do
+      step.step_type != :llm_inference ->
+        {:error, {:session_requires_llm_inference, step.id}}
 
-      %{harness: harness} = turn when harness == step.harness ->
+      is_nil(turn) ->
+        {:error, {:session_not_found, source}}
+
+      turn.harness == step.harness ->
         {:ok, continuation(mode, turn, execution_id)}
 
-      %{harness: bound} ->
+      true ->
         {:error,
-         {:session_harness_mismatch, %{step_id: source_step_id, bound: bound, step: step.harness}}}
+         {:session_harness_mismatch, %{step_id: source, bound: turn.harness, step: step.harness}}}
     end
   end
 
-  defp continuation("resume", turn, _execution_id) do
+  def resolve_turn(%WorkflowStep{step_type: :llm_inference}, _directive, _turn, execution_id),
+    do: {:ok, %{@none | conversation_root_execution_id: execution_id}}
+
+  def resolve_turn(_step, _directive, _turn, _execution_id), do: {:ok, @none}
+
+  defp continuation(:resume, turn, _execution_id) do
     %{
       @none
       | resume_session_id: turn.native_session_id,
@@ -95,7 +114,7 @@ defmodule Sacrum.Orchestrator.SessionBinding do
     }
   end
 
-  defp continuation("fork", turn, execution_id) do
+  defp continuation(:fork, turn, execution_id) do
     %{
       resume_session_id: turn.native_session_id,
       conversation_root_execution_id: execution_id,
@@ -138,18 +157,21 @@ defmodule Sacrum.Orchestrator.SessionBinding do
     }
   end
 
-  # The step's latest completed execution picks the conversation even when it
-  # reported no native id, so an older conversation is never resumed instead.
-  defp latest_turn(task_run_id, step_id) do
+  @doc """
+  Finds the latest provider turn in the source step's conversation, scoped to the run's tenant.
+  Its latest completed execution picks the conversation even when that execution has no native ID.
+  """
+  @spec fetch_latest_turn(TaskRun.t(), Ecto.UUID.t(), Ecto.UUID.t()) :: map() | nil
+  def fetch_latest_turn(scope, task_run_id, step_id) do
+    completed = completed(scope, task_run_id)
+
     root =
-      task_run_id
-      |> completed()
+      completed
       |> where([e], e.step_id == ^step_id)
       |> limit(1)
       |> select([e], e.conversation_root_execution_id)
 
-    task_run_id
-    |> completed()
+    completed
     |> where([e], not is_nil(e.native_session_id))
     |> where([e], e.conversation_root_execution_id in subquery(root))
     |> limit(1)
@@ -162,11 +184,12 @@ defmodule Sacrum.Orchestrator.SessionBinding do
     |> Repo.one()
   end
 
-  defp completed(task_run_id) do
+  defp completed(scope, task_run_id) do
     StepExecution
     |> where(
       [e],
-      e.task_run_id == ^task_run_id and e.status == "completed" and
+      e.user_id == ^scope.user_id and e.project_id == ^scope.project_id and
+        e.task_run_id == ^task_run_id and e.status == "completed" and
         not is_nil(e.conversation_root_execution_id)
     )
     |> order_by([e], desc: e.inserted_at, desc: e.id)

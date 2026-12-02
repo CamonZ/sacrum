@@ -60,17 +60,14 @@ defmodule Sacrum.Orchestrator.WorkflowGraph do
 
   @doc """
   The session directive the `from_step_id -> to_step_id` edge enters its
-  destination with, in the form `ExecutionDispatcher` takes (see
-  `SessionDirective.entry/2`), or nil when the edge carries none.
+  destination with. Returns a parsed directive or nil, or a validation error.
   """
-  @spec transition_session(FSMData.t(), binary(), binary()) :: map() | nil
+  @spec transition_session(FSMData.t(), binary(), binary()) ::
+          {:ok, SessionDirective.resolved() | nil} | {:error, SessionDirective.invalid()}
   def transition_session(data, from_step_id, to_step_id) do
-    with %{} = session <- Map.get(data.transition_sessions, {from_step_id, to_step_id}),
-         {:ok, directive} <- SessionDirective.decode(session, "$.session") do
-      SessionDirective.entry(directive, to_step_id)
-    else
-      _none -> nil
-    end
+    data.transition_sessions
+    |> Map.get({from_step_id, to_step_id})
+    |> SessionDirective.from_edge(to_step_id)
   end
 
   @doc """

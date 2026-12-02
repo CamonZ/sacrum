@@ -20,6 +20,8 @@ defmodule Sacrum.Orchestrator.EntrySession do
   alias Sacrum.Orchestrator.{FSMData, SessionBinding, WorkflowGraph}
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.TaskRun
+  alias Sacrum.Repo.Schemas.WorkflowStep.Config.WaitChildren
+  alias Sacrum.Routing.SessionDirective
 
   @doc """
   The entry directive for the run bypassing `stop_step_id` towards
@@ -27,13 +29,16 @@ defmodule Sacrum.Orchestrator.EntrySession do
   the task's previous run when that run ended at this stop step; without one
   the directive names no linked run and fails with `session_not_found`.
   """
-  @spec stop_bypass(FSMData.t(), binary(), binary()) :: map() | nil
+  @spec stop_bypass(FSMData.t(), binary(), binary()) ::
+          {:ok, SessionDirective.resolved() | nil} | {:error, SessionDirective.invalid()}
   def stop_bypass(data, stop_step_id, next_step_id) do
-    directive = WorkflowGraph.transition_session(data, stop_step_id, next_step_id)
-
-    case {SessionBinding.continues?(directive), boundary_run_id(data, stop_step_id)} do
-      {true, run_id} when is_binary(run_id) -> Map.put(directive, "task_run_id", run_id)
-      _other -> directive
+    with {:ok, directive} <- WorkflowGraph.transition_session(data, stop_step_id, next_step_id) do
+      if SessionBinding.continues?(directive) do
+        run_id = boundary_run_id(data, stop_step_id)
+        {:ok, %{directive | task_run_id: run_id}}
+      else
+        {:ok, directive}
+      end
     end
   end
 
@@ -41,32 +46,51 @@ defmodule Sacrum.Orchestrator.EntrySession do
   The entry directive for a child run of `parent_task_run` created by a
   `wait_children` step whose config carries `session`, or nil.
   """
-  @spec child(map() | nil, TaskRun.t()) :: map() | nil
-  def child(%{"mode" => "fork", "step_id" => step_id}, %TaskRun{id: parent_run_id}),
-    do: %{"mode" => "fork", "step_id" => step_id, "task_run_id" => parent_run_id}
+  @spec child(map() | nil, TaskRun.t()) ::
+          {:ok, map() | nil} | {:error, SessionDirective.invalid()}
+  def child(nil, _parent_task_run), do: {:ok, nil}
 
-  def child(_session, _parent_task_run), do: nil
+  def child(session, %TaskRun{id: parent_run_id}) do
+    case WaitChildren.decode_session(session) do
+      {:ok, %{step_id: step_id}} ->
+        {:ok,
+         SessionDirective.encode(%SessionDirective{
+           mode: :fork,
+           step_id: step_id,
+           task_run_id: parent_run_id
+         })}
+
+      {:error, reason} ->
+        {:error, {:invalid_session_directive, reason}}
+    end
+  end
 
   @doc """
   Seeds `pending_session` from the run's entry directive while the run has
   not dispatched anything yet.
   """
-  @spec seed(FSMData.t()) :: FSMData.t()
+  @spec seed(FSMData.t()) :: {:ok, FSMData.t()} | {:error, SessionDirective.invalid()}
   def seed(
         %FSMData{
           pending_session: nil,
-          task_run: %TaskRun{latest_step_execution_id: nil, entry_session: %{} = entry}
+          task_run: %TaskRun{latest_step_execution_id: nil, entry_session: entry}
         } = data
-      ),
-      do: %{data | pending_session: entry}
+      ) do
+    with {:ok, session} <- SessionDirective.parse(entry) do
+      {:ok, %{data | pending_session: session}}
+    end
+  end
 
-  def seed(data), do: data
+  def seed(data), do: {:ok, data}
 
   # The task's latest run before this one, when it ended at `stop_step_id`.
+  defp boundary_run_id(%{task_run_id: nil}, _stop_step_id), do: nil
+
   defp boundary_run_id(data, stop_step_id) do
     previous =
       Repo.one(
         from(r in TaskRun,
+          where: r.user_id == ^data.user_id and r.project_id == ^data.project_id,
           where: r.task_id == ^data.task.id and r.id != ^data.task_run_id,
           order_by: [desc: r.inserted_at, desc: r.id],
           limit: 1

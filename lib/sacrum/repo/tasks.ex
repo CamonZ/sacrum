@@ -472,20 +472,11 @@ defmodule Sacrum.Repo.Tasks do
 
   def assign_default_workflow_attrs(attrs, _project_id), do: attrs
 
-  defp validate_workspace_owner(nil, attrs) do
-    workspace = Map.get(attrs, :workspace)
-
-    case Placement.validate_workspace_owner(nil, workspace) do
-      :ok -> :ok
-      {:error, reason} -> invalid_workspace_changeset(reason)
-    end
-  end
-
   defp validate_workspace_owner(user_id, attrs) do
     workspace = Map.get(attrs, :workspace)
 
     case Placement.validate_workspace_owner(user_id, workspace) do
-      :ok -> :ok
+      {:ok, _daemon} -> :ok
       {:error, reason} -> invalid_workspace_changeset(reason)
     end
   end

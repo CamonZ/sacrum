@@ -135,7 +135,7 @@ defmodule Sacrum.Orchestrator do
     Logger.info("[Orchestrator.stop] Broadcasting cancel_step for execution #{execution.id}")
 
     case TaskRunPlacement.daemon_id_for_execution(execution) do
-      daemon_id when is_binary(daemon_id) ->
+      {:ok, daemon_id} ->
         CommandBroadcaster.broadcast_cancel_step(execution, daemon_id)
 
       error ->

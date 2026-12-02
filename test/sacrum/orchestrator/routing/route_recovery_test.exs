@@ -51,7 +51,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecoveryTest do
     task_run = update_cursor(task_run, route_execution.id)
 
     assert {:ok, recovered} = RouteRecovery.restore(fsm_data(user, project, task, task_run))
-    assert recovered.pending_session == session
+    assert {:ok, recovered.pending_session} == Sacrum.Routing.SessionDirective.parse(session)
     assert recovered.pending_handoff == nil
   end
 
@@ -136,7 +136,11 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecoveryTest do
       assert {:ok, recovered} =
                RouteRecovery.restore(fsm_data(user, project, task, task_run, sessions))
 
-      assert recovered.pending_session == %{"mode" => "resume", "step_id" => destination.id}
+      assert recovered.pending_session == %Sacrum.Routing.SessionDirective{
+               mode: :resume,
+               step_id: destination.id
+             }
+
       assert recovered.pending_handoff == nil
     end
 
@@ -161,7 +165,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecoveryTest do
       execution = create_completed_execution(user, task, source, task_run)
       {:ok, task} = Repo.update(Ecto.Changeset.change(task, current_step_id: destination.id))
       task_run = update_cursor(task_run, execution.id)
-      pending = %{"mode" => "fork", "step_id" => source.id}
+      pending = %Sacrum.Routing.SessionDirective{mode: :fork, step_id: source.id}
 
       data = %{
         fsm_data(user, project, task, task_run, %{

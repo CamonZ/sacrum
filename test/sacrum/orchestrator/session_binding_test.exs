@@ -1,10 +1,15 @@
 defmodule Sacrum.Orchestrator.SessionBindingTest do
   use Sacrum.DataCase, async: true
 
+  use ExUnitProperties
+
   alias Sacrum.Accounts
-  alias Sacrum.Orchestrator.ExecutionDispatcher
+  alias Sacrum.Orchestrator.{EntrySession, ExecutionDispatcher, FSMData, SessionBinding}
+  alias Sacrum.QueryCounter
   alias Sacrum.Repo.Schemas.{StepExecution, Task, WorkflowStep}
   alias Sacrum.Repo.Schemas.WorkflowStep.Config.LlmInference
+
+  alias Sacrum.Routing.SessionDirective
 
   @config %{"agent_config" => %{"model" => "test-model"}, "prompt" => "do the work"}
 
@@ -24,6 +29,138 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
 
   describe "dispatch" do
     setup :setup_context
+
+    test "malformed dispatch directives fail before any query", ctx do
+      step = create_step(ctx, "Destination")
+
+      for {directive, path} <- [
+            {%{"mode" => "resume"}, "$.session.step_id"},
+            {%SessionDirective{mode: :resume}, "$.session.step_id"},
+            {%SessionDirective{mode: :fork, step_id: step.id, task_run_id: ""},
+             "$.session.task_run_id"},
+            {%{"mode" => "fork", "step_id" => step.id, "task_run_id" => ""},
+             "$.session.task_run_id"}
+          ] do
+        assert {{:error, {:invalid_session_directive, %{path: ^path}}}, []} =
+                 QueryCounter.capture(fn ->
+                   SessionBinding.resolve(ctx.task_run, step, directive, Ecto.UUID.generate())
+                 end)
+      end
+    end
+
+    test "a malformed directive fails dispatch and records its reason", ctx do
+      step = create_step(ctx, "Destination")
+
+      assert {:error, {:invalid_session_directive, %{path: "$.session.step_id"}}} =
+               dispatch(ctx, step, %{"mode" => "resume"})
+
+      run = Repo.reload!(ctx.task_run)
+      assert run.status == :failed
+      assert run.outcome_kind == "dispatch_failed"
+      assert run.outcome_context["reason"] =~ "$.session.step_id"
+    end
+
+    test "stop bypass only looks for a preceding run with a continuation and current run", ctx do
+      edge = {ctx.task.current_step_id, Ecto.UUID.generate()}
+      {source, destination} = edge
+
+      data = %FSMData{
+        task: ctx.task,
+        user_id: ctx.user.id,
+        project_id: ctx.project.id,
+        task_run_id: ctx.task_run.id
+      }
+
+      for {run_id, session, expected} <- [
+            {data.task_run_id, nil, nil},
+            {data.task_run_id, %{"mode" => "new"}, %SessionDirective{mode: :new}},
+            {nil, %{"mode" => "resume"}, %SessionDirective{mode: :resume, step_id: destination}}
+          ] do
+        data = %{data | task_run_id: run_id, transition_sessions: %{edge => session}}
+
+        assert {{:ok, ^expected}, []} =
+                 QueryCounter.capture(fn ->
+                   EntrySession.stop_bypass(data, source, destination)
+                 end)
+      end
+    end
+
+    property "completed conversation turns match a newest-first scan after each history change",
+             ctx do
+      steps = [create_step(ctx, "Source"), create_step(ctx, "Other", harness: "claude")]
+
+      command =
+        tuple(
+          {integer(0..1), integer(0..1), member_of([:new, :resume, :retry]),
+           member_of(["completed", "failed"]), member_of([nil, "native"])}
+        )
+
+      check all(commands <- list_of(command, min_length: 1, max_length: 12), max_runs: 30) do
+        runs = [create_task_run(ctx), create_task_run(ctx)]
+
+        Enum.reduce(commands, [], fn {run_index, step_index, mode, status, native}, history ->
+          run = Enum.at(runs, run_index)
+          step = Enum.at(steps, step_index)
+          id = Ecto.UUID.generate()
+          previous = Enum.find(history, &(&1.task_run_id == run.id and &1.step_id == step.id))
+          root = model_root(mode, previous, id, history, run.id)
+
+          if mode == :retry and match?(%{status: "failed"}, previous) do
+            assert SessionBinding.retry(step, previous, id).conversation_root_execution_id == root
+          end
+
+          turn =
+            Repo.insert!(%StepExecution{
+              id: id,
+              inserted_at: DateTime.add(~U[2026-01-01 00:00:00.000000Z], div(length(history), 3)),
+              project_id: run.project_id,
+              user_id: run.user_id,
+              task_id: run.task_id,
+              task_run_id: run.id,
+              step_id: step.id,
+              step_name: step.name,
+              harness: step.harness,
+              status: status,
+              native_session_id: native && "native-#{id}",
+              conversation_root_execution_id: root
+            })
+
+          history = [turn | history]
+
+          for source_run <- runs, source_step <- steps do
+            expected = oracle_turn(history, source_run.id, source_step.id)
+
+            actual = SessionBinding.fetch_latest_turn(run, source_run.id, source_step.id)
+            assert actual == expected
+            next_id = Ecto.UUID.generate()
+
+            for destination <- steps, mode <- [:resume, :fork] do
+              directive = %SessionDirective{mode: mode, step_id: source_step.id}
+
+              assert SessionBinding.resolve_turn(destination, directive, actual, next_id) ==
+                       oracle_resolution(expected, destination.harness, directive, next_id)
+            end
+          end
+
+          history
+        end)
+      end
+    end
+
+    test "a source run is invisible outside either tenant identifier", ctx do
+      step = create_step(ctx, "Source")
+      complete(dispatch!(ctx, step), "private")
+      directive = Map.put(resume(step), "task_run_id", ctx.task_run.id)
+
+      for field <- [:user_id, :project_id] do
+        scope = Map.put(ctx.task_run, field, Ecto.UUID.generate())
+
+        assert {:error, {:session_not_found, source}} =
+                 SessionBinding.resolve(scope, step, directive, Ecto.UUID.generate())
+
+        assert source == step.id
+      end
+    end
 
     test "without a directive starts a new conversation rooted at the execution", ctx do
       step = create_step(ctx, "Implement")
@@ -290,6 +427,65 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
       assert %{resume_session_id: "native-1", forked_from_execution_id: nil} =
                Repo.get!(StepExecution, active.id)
     end
+  end
+
+  # New and retried root attempts start at themselves. A continued turn joins
+  # an existing conversation; retries of those turns keep the pinned root.
+  defp model_root(
+         :retry,
+         %{status: "failed", id: prior, conversation_root_execution_id: root},
+         id,
+         _,
+         _
+       ),
+       do: if(root == prior, do: id, else: root)
+
+  defp model_root(:resume, _, id, history, run_id) do
+    case Enum.find(
+           history,
+           &(&1.task_run_id == run_id and &1.status == "completed" and &1.native_session_id)
+         ) do
+      nil -> id
+      source -> source.conversation_root_execution_id
+    end
+  end
+
+  defp model_root(_, _, id, _, _), do: id
+
+  defp oracle_turn(history, run_id, step_id) do
+    completed =
+      history
+      |> Enum.filter(&(&1.task_run_id == run_id and &1.status == "completed"))
+      |> Enum.sort_by(&{DateTime.to_unix(&1.inserted_at, :microsecond), &1.id}, :desc)
+
+    with %{conversation_root_execution_id: root} <- Enum.find(completed, &(&1.step_id == step_id)),
+         %{} = turn <-
+           Enum.find(
+             completed,
+             &(&1.conversation_root_execution_id == root and &1.native_session_id)
+           ) do
+      %{id: turn.id, harness: turn.harness, native_session_id: turn.native_session_id, root: root}
+    end
+  end
+
+  defp oracle_resolution(nil, _harness, directive, _id),
+    do: {:error, {:session_not_found, directive.step_id}}
+
+  defp oracle_resolution(turn, harness, directive, _id) when turn.harness != harness,
+    do:
+      {:error,
+       {:session_harness_mismatch,
+        %{bound: turn.harness, step: harness, step_id: directive.step_id}}}
+
+  defp oracle_resolution(turn, _harness, directive, id) do
+    {root, fork} = if directive.mode == :resume, do: {turn.root, nil}, else: {id, turn.id}
+
+    {:ok,
+     %{
+       conversation_root_execution_id: root,
+       forked_from_execution_id: fork,
+       resume_session_id: turn.native_session_id
+     }}
   end
 
   defp resume(step), do: %{"mode" => "resume", "step_id" => step.id}

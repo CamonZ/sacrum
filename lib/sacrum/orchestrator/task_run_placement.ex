@@ -24,79 +24,80 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
   @spec resolve_admission_options(Task.t(), TaskRun.t()) ::
           {:ok, Task.t(), keyword()} | {:error, atom() | tuple()}
   def resolve_admission_options(%Task{} = task, %TaskRun{} = task_run) do
-    task = refresh_task(task)
+    case Repo.transact(fn -> place(task, task_run) end) do
+      {:ok, {placed_task, options}} -> {:ok, placed_task, options}
+      {:error, reason} -> {:error, reason}
+    end
+  end
 
-    with {:ok, root_task, root_task_run} <- placement_context(task, task_run),
-         root_daemon when is_binary(root_daemon) <- Task.workspace_daemon(root_task),
-         :ok <- Placement.validate_workspace_owner(task.user_id, %{daemon_id: root_daemon}),
-         :ok <- validate_child_daemon(task, root_task, root_daemon),
-         {:ok, task} <- maybe_place_child(task, root_task, root_daemon),
-         scope <- concurrency_scope(root_task_run) do
-      scope_options =
-        case scope do
-          %{id: root_id, max_concurrency: limit}
-          when is_integer(limit) and limit > 0 ->
-            [task_group_id: root_id, root_task_run_id: root_id, max_concurrency: limit]
-
-          %{id: root_id} ->
-            [task_group_id: root_id]
-        end
-
-      {:ok, task,
-       [
-         daemon_id: root_daemon,
-         daemon_max_concurrency: daemon_max_concurrency(root_daemon)
-       ] ++ scope_options}
+  defp place(
+         %Task{user_id: user_id, project_id: project_id} = task,
+         %TaskRun{user_id: user_id, project_id: project_id} = task_run
+       ) do
+    with {:ok, root_run} <- root_run(task_run),
+         {:ok, root_task, task} <- lock_placement_tasks(task, root_run.task_id),
+         daemon_id when is_binary(daemon_id) <- Task.workspace_daemon(root_task),
+         {:ok, %Daemon{} = daemon} <-
+           Placement.validate_workspace_owner(user_id, %{daemon_id: daemon_id}),
+         {:ok, placed_task} <- place_on_root_daemon(task, daemon_id) do
+      options = [daemon_id: daemon.id, daemon_max_concurrency: daemon.max_concurrency]
+      {:ok, {placed_task, options ++ concurrency_scope(root_run)}}
     else
       nil -> {:error, :workspace_required}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp placement_context(task, %TaskRun{root_task_run_id: nil} = task_run) do
-    if task_run.task_id == task.id do
-      {:ok, task, task_run}
-    else
-      with {:ok, root_task} <- fetch_task_by_id(task_run.task_id, task.user_id, task.project_id) do
-        {:ok, root_task, task_run}
-      end
-    end
-  end
+  defp place(_task, _task_run), do: {:error, :root_task_run_not_found}
 
-  defp placement_context(task, %TaskRun{root_task_run_id: root_task_run_id}) do
-    with %TaskRun{} = root_task_run <-
-           Repo.get_by(TaskRun,
-             id: root_task_run_id,
-             user_id: task.user_id,
-             project_id: task.project_id
-           ),
-         {:ok, root_task} <-
-           fetch_task_by_id(root_task_run.task_id, task.user_id, task.project_id) do
-      {:ok, root_task, root_task_run}
-    else
+  defp root_run(%TaskRun{root_task_run_id: nil} = run), do: {:ok, run}
+
+  defp root_run(run) do
+    case Repo.get_by(TaskRun,
+           id: run.root_task_run_id,
+           user_id: run.user_id,
+           project_id: run.project_id
+         ) do
       nil -> {:error, :root_task_run_not_found}
-      {:error, reason} -> {:error, reason}
+      root -> {:ok, root}
     end
   end
 
-  defp concurrency_scope(%TaskRun{id: id, max_concurrency: max_concurrency}),
-    do: %{id: id, max_concurrency: max_concurrency}
+  # Acquiring the root lock first matches parent-to-child writes. For root
+  # admission one write lock also avoids a shared-to-exclusive lock upgrade.
+  defp lock_placement_tasks(%Task{id: id} = task, id) do
+    with {:ok, fresh} <- refresh_task(task), do: {:ok, fresh, fresh}
+  end
+
+  defp lock_placement_tasks(task, root_id) do
+    with {:ok, root} <- fetch_task_by_id(root_id, task.user_id, task.project_id),
+         {:ok, fresh} <- refresh_task(task) do
+      {:ok, root, fresh}
+    end
+  end
+
+  defp concurrency_scope(%TaskRun{id: id, max_concurrency: limit})
+       when is_integer(limit) and limit > 0,
+       do: [task_group_id: id, root_task_run_id: id, max_concurrency: limit]
+
+  defp concurrency_scope(%TaskRun{id: id}), do: [task_group_id: id]
 
   @doc "Looks up the root daemon, or the task daemon for a legacy execution, in one scoped query."
   @spec daemon_id_for_execution(StepExecution.t()) ::
-          String.t() | {:error, atom()}
+          {:ok, binary()} | {:error, atom()}
   def daemon_id_for_execution(%StepExecution{task_run_id: nil} = execution) do
-    Repo.one(
+    query =
       from task in Task,
         where:
           task.id == ^execution.task_id and task.user_id == ^execution.user_id and
             task.project_id == ^execution.project_id,
         select: task.workspace_daemon_id
-    ) || {:error, :workspace_required}
+
+    daemon_result(Repo.one(query))
   end
 
   def daemon_id_for_execution(%StepExecution{} = execution) do
-    Repo.one(
+    query =
       from run in TaskRun,
         join: root_run in TaskRun,
         on: root_run.id == coalesce(run.root_task_run_id, run.id),
@@ -114,62 +115,52 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
             root_task.user_id == ^execution.user_id and
             root_task.project_id == ^execution.project_id,
         select: root_task.workspace_daemon_id
-    ) || {:error, :workspace_required}
+
+    daemon_result(Repo.one(query))
   end
 
-  defp refresh_task(%Task{user_id: user_id, project_id: project_id, id: task_id} = task)
-       when is_binary(user_id) and is_binary(project_id) and is_binary(task_id) do
-    case Repo.get_by(Task, id: task_id, user_id: user_id, project_id: project_id) do
-      %Task{} = fresh -> Task.with_legacy_worktree(fresh)
-      nil -> task
+  defp daemon_result(nil), do: {:error, :workspace_required}
+  defp daemon_result(daemon_id), do: {:ok, daemon_id}
+
+  defp refresh_task(task) do
+    query =
+      from t in Task,
+        where:
+          t.id == ^task.id and t.user_id == ^task.user_id and t.project_id == ^task.project_id,
+        lock: "FOR UPDATE"
+
+    case Repo.one(query) do
+      %Task{} = fresh -> {:ok, Task.with_legacy_worktree(fresh)}
+      nil -> {:error, :task_not_found}
     end
   end
 
-  defp refresh_task(task), do: task
-
-  defp maybe_place_child(%Task{id: task_id} = task, %Task{id: task_id}, _root_daemon),
-    do: {:ok, task}
-
-  defp maybe_place_child(%Task{} = task, _root_task, root_daemon) do
-    if is_binary(Task.workspace_daemon(task)) do
-      {:ok, task}
-    else
-      task
-      |> Task.update_changeset(%{
-        workspace: %{
-          daemon_id: root_daemon,
-          worktree_path: Task.workspace_worktree(task)
-        }
-      })
-      |> Repo.update()
-      |> case do
-        {:ok, updated} -> {:ok, Task.with_legacy_worktree(updated)}
-        {:error, _changeset} -> {:error, :child_placement_rejected}
-      end
-    end
-  end
-
-  defp fetch_task_by_id(task_id, user_id, project_id) do
-    case Repo.get_by(Task, id: task_id, user_id: user_id, project_id: project_id) do
-      %Task{} = task -> {:ok, Task.with_legacy_worktree(task)}
-      nil -> {:error, :root_task_not_found}
-    end
-  end
-
-  defp validate_child_daemon(%Task{id: task_id}, %Task{id: task_id}, _root_daemon), do: :ok
-
-  defp validate_child_daemon(%Task{} = task, _root_task, root_daemon) do
+  defp place_on_root_daemon(task, root_daemon) do
     case Task.workspace_daemon(task) do
-      nil -> :ok
-      ^root_daemon -> :ok
+      ^root_daemon -> {:ok, task}
+      nil -> assign_daemon(task, root_daemon)
       child_daemon -> {:error, {:child_daemon_conflict, child_daemon, root_daemon}}
     end
   end
 
-  defp daemon_max_concurrency(daemon_id) do
-    case Repo.get(Daemon, daemon_id) do
-      %Daemon{max_concurrency: max_concurrency} -> max_concurrency
-      _ -> nil
+  defp assign_daemon(task, daemon_id) do
+    workspace = %{daemon_id: daemon_id, worktree_path: Task.workspace_worktree(task)}
+
+    case Repo.update(Task.update_changeset(task, %{workspace: workspace})) do
+      {:ok, updated} -> {:ok, Task.with_legacy_worktree(updated)}
+      {:error, changeset} -> {:error, {:child_placement_rejected, changeset}}
+    end
+  end
+
+  defp fetch_task_by_id(task_id, user_id, project_id) do
+    query =
+      from t in Task,
+        where: t.id == ^task_id and t.user_id == ^user_id and t.project_id == ^project_id,
+        lock: "FOR SHARE"
+
+    case Repo.one(query) do
+      %Task{} = task -> {:ok, Task.with_legacy_worktree(task)}
+      nil -> {:error, :root_task_not_found}
     end
   end
 end

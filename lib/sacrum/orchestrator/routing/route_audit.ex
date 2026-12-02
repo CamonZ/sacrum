@@ -33,17 +33,12 @@ defmodule Sacrum.Orchestrator.Routing.RouteAudit do
 
     case session(result) do
       nil -> %{"route" => route}
-      session -> %{"route" => Map.put(route, "session", session)}
+      session -> %{"route" => Map.put(route, "session", SessionDirective.encode(session))}
     end
   end
 
-  @doc """
-  The session directive the destination is dispatched with, as recorded in
-  `context.route.session`: `%{"mode" => "new"}` or
-  `%{"mode" => "resume" | "fork", "step_id" => id}`, where an omitted
-  `step_id` names the destination step.
-  """
-  @spec session(map()) :: map() | nil
+  @doc "The resolved session directive for the destination of a route decision."
+  @spec session(map()) :: SessionDirective.resolved() | nil
   def session(%{session: %{} = session, transition: transition}),
     do: SessionDirective.entry(session, Map.get(transition, :step_id))
 

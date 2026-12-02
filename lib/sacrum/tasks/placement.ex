@@ -49,14 +49,15 @@ defmodule Sacrum.Tasks.Placement do
   end
 
   @doc "Validates a workspace on task creation without requiring a live daemon connection."
-  @spec validate_workspace_owner(String.t() | nil, workspace_attrs()) :: :ok | {:error, atom()}
+  @spec validate_workspace_owner(String.t() | nil, workspace_attrs()) ::
+          {:ok, Daemon.t() | nil} | {:error, atom()}
   def validate_workspace_owner(user_id, workspace) do
     case TaskWorkspace.normalize(workspace) do
       nil ->
-        :ok
+        {:ok, nil}
 
       %TaskWorkspace{daemon_id: nil} ->
-        :ok
+        {:ok, nil}
 
       %TaskWorkspace{daemon_id: daemon_id} ->
         validate_workspace_daemon(user_id, daemon_id)
@@ -67,9 +68,8 @@ defmodule Sacrum.Tasks.Placement do
   end
 
   defp validate_workspace_daemon(user_id, daemon_id) do
-    with {:ok, daemon_id} <- cast_uuid(daemon_id),
-         {:ok, _daemon} <- authorized_daemon(user_id, daemon_id) do
-      :ok
+    with {:ok, daemon_id} <- cast_uuid(daemon_id) do
+      authorized_daemon(user_id, daemon_id)
     end
   end
 
@@ -124,7 +124,7 @@ defmodule Sacrum.Tasks.Placement do
 
     with :ok <- validate_mutation_state(task, workspace),
          :ok <- validate_workspace_transition(task, workspace),
-         :ok <- validate_workspace_owner(task.user_id, workspace) do
+         {:ok, _daemon} <- validate_workspace_owner(task.user_id, workspace) do
       {:ok, task, workspace}
     end
   end
@@ -259,6 +259,8 @@ defmodule Sacrum.Tasks.Placement do
       _ -> Repo.rollback(:not_found)
     end
   end
+
+  defp authorized_daemon(nil, _daemon_id), do: {:error, :daemon_not_found}
 
   defp authorized_daemon(user_id, daemon_id) do
     case Repo.get_by(Daemon, id: daemon_id, user_id: user_id) do

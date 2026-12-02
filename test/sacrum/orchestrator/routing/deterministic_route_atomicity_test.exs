@@ -219,7 +219,8 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
                  fixture.program
                )
 
-      assert returned_data.pending_session == session
+      assert {:ok, returned_data.pending_session} ==
+               Sacrum.Routing.SessionDirective.parse(session)
 
       assert %StepExecution{context: %{"route" => %{"session" => ^session}}} =
                deterministic_audit(fixture.task.id, fixture.route.id)
@@ -384,7 +385,8 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
                  fixture.program
                )
 
-      assert returned_data.pending_session == session
+      assert {:ok, returned_data.pending_session} ==
+               Sacrum.Routing.SessionDirective.parse(session)
 
       assert %StepExecution{context: %{"route" => %{"session" => ^session}}} =
                deterministic_audit(fixture.task.id, fixture.route.id)
@@ -397,7 +399,9 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
       assert updated_task.workflow_id == fixture.destination_workflow.id
 
       # A restart between the route commit and dispatch restores the directive.
-      assert {:ok, %{pending_session: ^session}} =
+      expected = returned_data.pending_session
+
+      assert {:ok, %{pending_session: ^expected}} =
                RouteRecovery.restore(%{
                  returned_data
                  | task: updated_task,
