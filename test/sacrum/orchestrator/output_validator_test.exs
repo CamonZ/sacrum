@@ -1,7 +1,50 @@
 defmodule Sacrum.Orchestrator.OutputValidatorTest do
   use ExUnit.Case, async: true
 
+  use ExUnitProperties
+
   alias Sacrum.Orchestrator.OutputValidator
+
+  property "raw JSON round trips and wrappers preserve Jason's decoding diagnostic" do
+    scalar =
+      one_of([integer(), float(), string(:printable), member_of([true, false, nil, "```json"])])
+
+    json =
+      tree(scalar, fn child ->
+        one_of([
+          list_of(child, max_length: 3),
+          map_of(string(:alphanumeric), child, max_length: 3)
+        ])
+      end)
+
+    check all(value <- json) do
+      raw = Jason.encode!(value)
+      assert {:ok, ^value} = OutputValidator.decode_and_validate(raw, nil)
+
+      for wrapped <- [
+            "```json\n" <> raw <> "\n```",
+            "Result: " <> raw,
+            raw <> " (result)",
+            "{invalid"
+          ] do
+        assert {:error, %Jason.DecodeError{} = error} = Jason.decode(wrapped)
+        assert {:error, ^error} = OutputValidator.decode_and_validate(wrapped, nil)
+      end
+    end
+  end
+
+  test "decode enforces the schema and retains structured violation paths" do
+    schema = %{"type" => "array", "items" => %{"type" => "integer"}}
+    assert {:ok, [1]} = OutputValidator.decode_and_validate("[1]", schema)
+
+    assert {:error, {:validation_failed, [%{path: "/0", message: message} = violation]}} =
+             OutputValidator.decode_and_validate("[false]", schema)
+
+    assert OutputValidator.format_error(violation) == "#/0: " <> message
+
+    assert {:error, {:invalid_schema, %ExJsonSchema.Schema.InvalidSchemaError{}}} =
+             OutputValidator.decode_and_validate("1", %{"type" => "unknown"})
+  end
 
   describe "validate_output/2" do
     test "returns ok when schema is nil" do

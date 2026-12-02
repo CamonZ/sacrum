@@ -14,6 +14,8 @@ defmodule Sacrum.Orchestrator.StructuredInference do
   alias Sacrum.Orchestrator.OutputValidator
   alias Sacrum.Repo.Schemas.{StepExecution, WorkflowStep}
 
+  @max_output_bytes 1_048_576
+
   @doc """
   Prepares a `StepExecution` update. For structured_inference executions an
   update that completes the execution, or changes a completed execution's
@@ -22,7 +24,7 @@ defmodule Sacrum.Orchestrator.StructuredInference do
   """
   @spec prepare_update(StepExecution.t(), map()) :: map()
   def prepare_update(%StepExecution{step_type: :structured_inference} = execution, attrs) do
-    attrs = Map.new(attrs, fn {key, value} -> {to_string(key), value} end)
+    attrs = normalize_attrs(attrs)
 
     if completes?(execution, attrs) do
       Map.merge(attrs, complete(execution, Map.get(attrs, "output", execution.output)))
@@ -32,6 +34,18 @@ defmodule Sacrum.Orchestrator.StructuredInference do
   end
 
   def prepare_update(_execution, attrs), do: attrs
+
+  # Internal callers use atoms, wire callers use strings. Match the atom-key
+  # precedence used by StepExecutions when checking a reported completion.
+  defp normalize_attrs(attrs) do
+    Enum.reduce(attrs, attrs, fn
+      {key, value}, acc when is_atom(key) ->
+        acc |> Map.delete(key) |> Map.put(Atom.to_string(key), value)
+
+      {_key, _value}, acc ->
+        acc
+    end)
+  end
 
   defp completes?(execution, attrs) do
     Map.get(attrs, "status", execution.status) == "completed" and
@@ -47,12 +61,12 @@ defmodule Sacrum.Orchestrator.StructuredInference do
   @spec complete(WorkflowStep.with_config(), term()) :: map()
   def complete(execution, raw_output) do
     with {:ok, schema} <- fetch_schema(execution),
-         {:ok, answers} <- decode(raw_output),
-         :ok <- validate(answers, schema) do
+         :ok <- check_size(raw_output),
+         {:ok, _answers} <- OutputValidator.decode_and_validate(raw_output, schema) do
       %{"output" => raw_output}
     else
       {:error, reason} ->
-        %{"status" => "failed", "output" => "structured output rejected: #{reason}"}
+        %{"status" => "failed", "output" => "structured output rejected: #{message(reason)}"}
     end
   end
 
@@ -63,20 +77,18 @@ defmodule Sacrum.Orchestrator.StructuredInference do
     end
   end
 
-  defp decode(raw_output) when is_binary(raw_output) do
-    case Jason.decode(raw_output) do
-      {:ok, answers} -> {:ok, answers}
-      {:error, _reason} -> {:error, "answers must be valid JSON"}
-    end
-  end
+  defp check_size(raw) when is_binary(raw) and byte_size(raw) <= @max_output_bytes, do: :ok
 
-  defp decode(_raw_output), do: {:error, "answers are missing"}
+  defp check_size(raw) when is_binary(raw),
+    do: {:error, "answers exceed #{@max_output_bytes} bytes"}
 
-  defp validate(answers, schema) do
-    case OutputValidator.validate_output(answers, schema) do
-      :ok -> :ok
-      {:error, {:validation_failed, errors}} -> {:error, "answers #{Enum.join(errors, "; ")}"}
-      {:error, reason} -> {:error, "answers #{inspect(reason)}"}
-    end
-  end
+  defp check_size(_raw), do: {:error, "answers are missing"}
+
+  defp message(%Jason.DecodeError{}), do: "answers must be valid JSON"
+
+  defp message({:validation_failed, errors}),
+    do: "answers " <> Enum.map_join(errors, "; ", &OutputValidator.format_error/1)
+
+  defp message({:invalid_schema, _}), do: "answers schema is invalid"
+  defp message(reason) when is_binary(reason), do: reason
 end

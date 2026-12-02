@@ -1,5 +1,6 @@
 [
   # Ecto.Multi opaque MapSet false positives (known dialyzer/Ecto issue)
+  {"lib/sacrum/orchestrator/task_orchestrator.ex", :call_without_opaque},
   {"lib/sacrum/repo/task_workflows.ex", :call_without_opaque},
   {"lib/sacrum/orchestrator/routing/inter_workflow.ex", :call_without_opaque},
   {"lib/sacrum/orchestrator/retry.ex", :call_without_opaque},

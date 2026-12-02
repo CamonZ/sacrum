@@ -209,16 +209,8 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput.Draft do
   defp violations(value, schema) do
     case OutputValidator.validate_output(value, schema) do
       :ok -> []
-      {:error, {:validation_failed, messages}} -> Enum.map(messages, &parse_violation/1)
+      {:error, {:validation_failed, violations}} -> violations
       {:error, reason} -> [%{path: "", message: inspect(reason)}]
-    end
-  end
-
-  # OutputValidator formats violations as "#<json pointer>: <message>".
-  defp parse_violation(formatted) do
-    case String.split(formatted, ": ", parts: 2) do
-      ["#" <> path, message] -> %{path: path, message: message}
-      _other -> %{path: "", message: formatted}
     end
   end
 

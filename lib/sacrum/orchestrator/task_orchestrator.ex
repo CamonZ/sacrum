@@ -22,6 +22,8 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
 
   import Ecto.Query
 
+  alias Ecto.Multi
+
   alias Sacrum.Orchestrator.{
     EntrySession,
     ExecutionDispatcher,
@@ -452,50 +454,54 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   @spec commit_wait_children_transition(FSMData.t(), struct(), binary()) ::
           {:ok, map()} | {:error, term()}
   defp commit_wait_children_transition(data, current_step, next_step_id) do
-    decision = TaskCompletion.next_state_decision(next_step_id, data)
-
-    Repo.transaction(fn ->
-      with :ok <- WorkflowGraph.validate_stop_destination(data, next_step_id),
-           {:ok, changes} <- maybe_complete_waiting_execution(data, %{}),
-           :ok <- persist_wait_children_output(data, current_step, changes),
-           {:ok, changes} <- advance_task_step(data, next_step_id, changes),
-           {:ok, changes} <-
-             TaskCompletion.maybe_mark_task_run_completed_for_decision(data, decision, changes) do
-        changes
-      else
-        {:error, reason} -> Repo.rollback(reason)
+    Multi.new()
+    |> Multi.run(:transition, fn _, _ ->
+      with :ok <- WorkflowGraph.validate_stop_destination(data, next_step_id) do
+        maybe_complete_waiting_execution(data, %{})
       end
     end)
+    |> commit_transition(data, current_step, next_step_id)
   end
 
-  # The waiting execution may belong to an earlier run of this task (retry after
-  # a failed wake), so persist from the row completed in this transaction
-  # rather than re-fetching it scoped to the current run.
-  defp persist_wait_children_output(data, step, %{waiting_execution: %StepExecution{} = execution}) do
-    OutputArtifact.persist(data, step, execution)
-  end
-
-  defp persist_wait_children_output(data, step, _changes) do
-    OutputArtifact.persist(data, step)
-  end
-
-  @spec commit_task_step_transition(FSMData.t(), WorkflowStep.t(), binary()) ::
-          {:ok, map()} | {:error, term()}
   defp commit_task_step_transition(data, current_step, next_step_id) do
-    decision = TaskCompletion.next_state_decision(next_step_id, data)
-
-    Repo.transaction(fn ->
+    Multi.new()
+    |> Multi.run(:transition, fn _, _ ->
       with :ok <- claim_completed_cursor(data),
-           :ok <- WorkflowGraph.validate_stop_destination(data, next_step_id),
-           :ok <- OutputArtifact.persist(data, current_step),
-           {:ok, changes} <- advance_task_step(data, next_step_id, %{}),
-           {:ok, changes} <-
-             TaskCompletion.maybe_mark_task_run_completed_for_decision(data, decision, changes) do
-        changes
-      else
-        {:error, reason} -> Repo.rollback(reason)
+           :ok <- WorkflowGraph.validate_stop_destination(data, next_step_id) do
+        {:ok, %{}}
       end
     end)
+    |> commit_transition(data, current_step, next_step_id)
+  end
+
+  defp commit_transition(multi, data, current_step, next_step_id) do
+    decision = TaskCompletion.next_state_decision(next_step_id, data)
+
+    multi
+    |> Multi.merge(fn %{transition: changes} ->
+      # A waiting execution completed here may belong to a prior run of this task.
+      prepared =
+        case changes do
+          %{waiting_execution: execution} ->
+            OutputArtifact.prepare(current_step, execution.output)
+
+          _ ->
+            OutputArtifact.prepare_completed(data, current_step)
+        end
+
+      OutputArtifact.append_upsert_multi(Multi.new(), data, prepared)
+    end)
+    |> Multi.run(:advanced, fn _, %{transition: changes} ->
+      advance_task_step(data, next_step_id, changes)
+    end)
+    |> Multi.run(:completed, fn _, %{advanced: changes} ->
+      TaskCompletion.maybe_mark_task_run_completed_for_decision(data, decision, changes)
+    end)
+    |> Repo.transaction()
+    |> case do
+      {:ok, %{completed: changes}} -> {:ok, changes}
+      {:error, _operation, reason, _changes} -> {:error, reason}
+    end
   end
 
   # Consume this exact completion in the transaction that advances the task.
@@ -578,7 +584,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
 
   @spec maybe_complete_waiting_execution(FSMData.t(), map()) :: {:ok, map()} | {:error, term()}
   defp maybe_complete_waiting_execution(data, changes) do
-    case latest_waiting_execution(data.task.id) do
+    case latest_waiting_execution(data) do
       nil ->
         {:ok, changes}
 
@@ -914,7 +920,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
   defp resume_reason(data) do
     case WorkflowGraph.get_current_step(data) do
       {:ok, %{step_type: :wait_children}} ->
-        if latest_waiting_execution(data.task.id), do: :wait_children, else: :fresh
+        if latest_waiting_execution(data), do: :wait_children, else: :fresh
 
       _ ->
         case data.current_execution do
@@ -962,11 +968,14 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
 
   defp current_execution(_task_run, _step_id), do: nil
 
-  @spec latest_waiting_execution(binary()) :: StepExecution.t() | nil
-  defp latest_waiting_execution(task_id) do
+  @spec latest_waiting_execution(FSMData.t()) :: StepExecution.t() | nil
+  defp latest_waiting_execution(data) do
     Repo.one(
       from(e in StepExecution,
-        where: e.task_id == ^task_id and e.status == "waiting",
+        where:
+          e.task_id == ^data.task.id and e.step_id == ^data.task.current_step_id and
+            e.user_id == ^data.user_id and e.project_id == ^data.project_id and
+            e.status == "waiting",
         order_by: [desc: e.inserted_at],
         limit: 1
       )

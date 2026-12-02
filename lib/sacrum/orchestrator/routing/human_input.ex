@@ -182,22 +182,6 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
     end
   end
 
-  @spec canonical_json(term()) :: {:ok, String.t()} | {:error, term()}
-  defp canonical_json(output) do
-    case Jason.encode(output) do
-      {:ok, encoded} -> {:ok, encoded}
-      {:error, reason} -> {:error, {:invalid_json_compatible_output, reason}}
-    end
-  end
-
-  @spec decode_json_output(String.t()) :: {:ok, term()} | {:error, term()}
-  defp decode_json_output(encoded) do
-    case Jason.decode(encoded) do
-      {:ok, decoded} -> {:ok, decoded}
-      {:error, reason} -> {:error, {:invalid_json_compatible_output, reason}}
-    end
-  end
-
   @spec fetch_resume_execution(binary(), binary()) ::
           {:ok, StepExecution.t()} | {:error, :not_found}
   defp fetch_resume_execution(user_id, execution_id) do
@@ -219,18 +203,22 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
 
   @spec validate_and_encode_output(term(), map() | nil) :: {:ok, String.t()} | {:error, term()}
   defp validate_and_encode_output(output, output_schema) do
-    with {:ok, encoded} <- canonical_json(output),
-         {:ok, decoded} <- decode_json_output(encoded),
-         :ok <- validate_normalized_output(decoded, output_schema) do
+    with {:ok, encoded} <- Jason.encode(output),
+         {:ok, _value} <- OutputValidator.decode_and_validate(encoded, output_schema) do
       {:ok, encoded}
-    end
-  end
+    else
+      {:error, error}
+      when is_struct(error, Jason.DecodeError) or is_struct(error, Jason.EncodeError) or
+             is_struct(error, Protocol.UndefinedError) ->
+        {:error, {:invalid_json_compatible_output, error}}
 
-  @spec validate_normalized_output(term(), map() | nil) :: :ok | {:error, term()}
-  defp validate_normalized_output(output, output_schema) do
-    case OutputValidator.validate_output(output, output_schema) do
-      :ok -> :ok
-      {:error, reason} -> {:error, {:invalid_human_input, reason}}
+      {:error, {:validation_failed, errors}} ->
+        {:error,
+         {:invalid_human_input,
+          {:validation_failed, Enum.map(errors, &OutputValidator.format_error/1)}}}
+
+      {:error, reason} ->
+        {:error, {:invalid_human_input, reason}}
     end
   end
 
