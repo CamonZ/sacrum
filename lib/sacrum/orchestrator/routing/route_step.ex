@@ -8,6 +8,8 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
 
   require Logger
 
+  alias Ecto.Multi
+
   alias Sacrum.Orchestrator.{
     ExecutionPool,
     FSMData,
@@ -17,58 +19,60 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
     WorkflowGraph
   }
 
-  alias Sacrum.Orchestrator.Routing.{
-    InterWorkflow,
-    IntraWorkflow,
-    RouteAudit,
-    RouteDecision,
-    RouteProvenance
-  }
-
+  alias Sacrum.Orchestrator.Routing.{InterWorkflow, RouteAudit, RouteProvenance}
+  alias Sacrum.Orchestrator.TaskRuns.StateTransitions
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun, WorkflowStep}
   alias Sacrum.Repo.TaskWorkflows
   alias Sacrum.Routing.{RouteContext, RouteEvaluator}
+  alias Sacrum.TaskRuns.Status
 
-  @typep fsm_transition ::
-           {:next_state, atom(), FSMData.t()}
-           | {:keep_state, FSMData.t()}
-           | {:stop, atom(), FSMData.t()}
-
-  @doc """
-  Evaluates a configured route locally before any execution-pool allocation.
-  """
-  @spec handle_deterministic_route_step(FSMData.t(), struct(), map()) :: fsm_transition()
+  @spec handle_deterministic_route_step(FSMData.t(), WorkflowStep.t(), map()) ::
+          {:next_state, atom(), FSMData.t()} | {:stop, atom(), FSMData.t()}
   def handle_deterministic_route_step(data, current_step, program) do
     with {:ok, provenance} <- RouteProvenance.resolve(data, current_step),
-         {:ok, predecessor_input} <- validated_predecessor_input(provenance),
-         {:ok, context} <-
-           build_route_context(data.task, current_step.id, predecessor_input),
+         {:ok, _run} <- Status.validate_dispatchable(provenance.task_run),
+         {:ok, input} <- validated_predecessor_input(provenance),
+         {:ok, context} <- build_route_context(data.task, current_step.id, input),
          {:ok, result} <- RouteEvaluator.evaluate(program, context),
-         {:ok, {dest_id, transition_type}} <- destination(result.transition),
-         {:ok, route_plan} <- prepare_route_plan(data, dest_id, transition_type, result.handoff),
-         changeset =
-           local_route_execution_changeset(
-             data,
-             provenance,
-             program,
-             context,
-             result,
-             dest_id,
-             transition_type
-           ),
-         action = {:insert, changeset, provenance.task_run},
-         {:ok, committed} <- commit_route_transition(data, route_plan, action) do
-      complete_committed_route(
-        data,
-        committed,
-        dest_id,
-        transition_type,
-        result,
-        route_plan
+         {:ok, {graph, target}} <- load_destination(data, result.transition),
+         {:ok, plan} <-
+           plan(data, %{
+             graph: graph,
+             target: target,
+             result: result,
+             program: program,
+             context: context,
+             provenance: provenance,
+             execution_id: Ecto.UUID.generate(),
+             now: DateTime.utc_now()
+           }),
+         {:ok, committed} <- commit(data, provenance, context.execution.step_visit_count, plan) do
+      Logger.info(
+        "[TaskOrchestrator:#{data.task.id}] route decision execution=#{committed.route_execution.id} destination=#{committed.task.current_step_id}"
       )
+
+      ExecutionPool.release_slot(data.slot_id)
+
+      next_data = %{
+        WorkflowGraph.install(data, plan.dest_graph)
+        | task: committed.task,
+          task_run: committed.task_run,
+          slot_id: nil,
+          pending_handoff: result.handoff,
+          pending_session: RouteAudit.session(result)
+      }
+
+      Enum.each(plan.effects, &perform_effect/1)
+      TaskCompletion.to_fsm_transition(plan.decision, next_data)
     else
-      {:error, reason} -> fail_route(data, reason, "Error in deterministic route transition")
+      {:error, reason} ->
+        Logger.error(
+          "[TaskOrchestrator:#{data.task.id}] Error in deterministic route transition: #{inspect(reason)}"
+        )
+
+        ExecutionPool.release_slot(data.slot_id)
+        {:next_state, :failed, %{data | slot_id: nil}}
     end
   end
 
@@ -92,202 +96,132 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
     RouteContext.build(previous_output, task_input, visit_count)
   end
 
-  defp destination(%{type: :intra_workflow, step_id: step_id}),
-    do: {:ok, {step_id, "intra_workflow"}}
+  defp load_destination(data, %{type: :intra_workflow, step_id: id}) do
+    {:ok, {WorkflowGraph.from_fsm_data(data), id}}
+  end
 
-  defp destination(%{type: :inter_workflow, workflow_id: workflow_id}),
-    do: {:ok, {workflow_id, "inter_workflow"}}
+  defp load_destination(data, %{type: :inter_workflow, workflow_id: id}) do
+    with {:ok, workflow} <- InterWorkflow.validate_destination_workflow(data, id),
+         {:ok, edge} <- InterWorkflow.fetch_workflow_transition(data.task.workflow_id, id),
+         {:ok, graph} <- WorkflowGraph.load(workflow) do
+      {:ok, {graph, edge.target_step_id}}
+    end
+  end
 
-  @spec prepare_route_plan(FSMData.t(), binary(), String.t(), map() | nil) ::
-          {:ok, map()} | {:error, term()}
-  defp prepare_route_plan(data, dest_id, "intra_workflow", handoff) do
-    with {:ok, _dest_step} <- IntraWorkflow.validate_destination_step(data, dest_id),
-         :ok <- IntraWorkflow.validate_step_transition_exists(data.task.current_step_id, dest_id),
-         :ok <- WorkflowGraph.validate_stop_destination(data, dest_id),
-         {:ok, changeset} <-
-           TaskWorkflows.advance_to_step_changeset(data.task, dest_id,
-             skip_orchestrator_check: true
-           ) do
-      preview_task = Ecto.Changeset.apply_changes(changeset)
-      decision = TaskCompletion.next_state_decision(preview_task.current_step_id, data)
+  @doc "Plans the audit, run cursor, task position, and post-commit effects from a loaded route."
+  @spec plan(FSMData.t(), %{
+          graph: WorkflowGraph.t(),
+          target: binary() | nil,
+          result: RouteEvaluator.result(),
+          program: Sacrum.Routing.RouteConfig.t(),
+          context: RouteContext.t(),
+          provenance: RouteProvenance.provenance(),
+          now: DateTime.t(),
+          execution_id: binary()
+        }) :: {:ok, map()} | {:error, term()}
+  def plan(data, input) do
+    transition = input.result.transition
 
+    with {:ok, step} <- target_step(data, input.graph, transition.type, input.target),
+         decision when elem(decision, 0) != :failed <-
+           TaskCompletion.next_state_decision(step.id, input.graph),
+         :ok <- WorkflowGraph.validate_stop_destination(input.graph, step.id) do
       {:ok,
        %{
-         task_changeset: changeset,
+         dest_graph: input.graph,
          decision: decision,
-         handoff: handoff
+         effects: effects(decision, data.task.id),
+         route_execution: audit_changeset(data, input),
+         task: TaskWorkflows.position_changeset(data.task, step, input.now),
+         execution_id: input.execution_id,
+         now: input.now
        }}
+    else
+      {:failed, reason} -> {:error, reason}
+      {:error, _} = error -> error
     end
   end
 
-  defp prepare_route_plan(data, dest_id, "inter_workflow", handoff) do
-    with {:ok, dest_workflow} <- InterWorkflow.validate_destination_workflow(data, dest_id),
-         :ok <- InterWorkflow.validate_workflow_transition_exists(data.task.workflow_id, dest_id),
-         {:ok, %{changeset: changeset, target_step: _target_step}} <-
-           InterWorkflow.assign_destination_workflow_plan(
-             data.task,
-             dest_workflow,
-             InterWorkflow.get_target_step_for_workflow_transition(data, dest_id)
-           ) do
-      preview_task = Ecto.Changeset.apply_changes(changeset)
-
-      with {:ok, decision} <- inter_workflow_next_state_decision(data, preview_task) do
-        {:ok,
-         %{
-           task_changeset: changeset,
-           decision: decision,
-           handoff: handoff
-         }}
-      end
+  defp target_step(data, graph, :intra_workflow, id) do
+    with {:ok, step} <- WorkflowGraph.fetch_step(graph, id) do
+      if WorkflowGraph.transition_exists?(graph, data.task.current_step_id, id),
+        do: {:ok, step},
+        else: {:error, :no_step_transition}
     end
   end
 
-  @spec handle_route_continuation(FSMData.t(), binary(), struct(), String.t(), map()) ::
-          fsm_transition()
-  defp handle_route_continuation(
-         new_data,
-         task_id,
-         updated_task,
-         _transition_type,
-         %{decision: {:stop, :normal, %{outcome_kind: "completed"}}}
-       ) do
-    :ok = Scheduler.notify_task_completed(task_id, %{status: "completed"})
-    {:stop, :normal, %{new_data | task: updated_task}}
-  end
+  defp target_step(_data, graph, :inter_workflow, id),
+    do: InterWorkflow.resolve_target_step(graph.workflow, id)
 
-  defp handle_route_continuation(new_data, _task_id, updated_task, "intra_workflow", _route_plan) do
-    IntraWorkflow.handle_intra_route_continuation(new_data, updated_task)
-  end
+  defp audit_changeset(data, input) do
+    step = input.provenance.route_step
+    result = input.result
+    transition = result.transition
 
-  defp handle_route_continuation(new_data, task_id, updated_task, "inter_workflow", _route_plan) do
-    InterWorkflow.handle_inter_route_continuation(new_data, task_id, updated_task)
-  end
-
-  @spec inter_workflow_next_state_decision(FSMData.t(), struct()) ::
-          {:ok, tuple()} | {:error, term()}
-  defp inter_workflow_next_state_decision(data, preview_task) do
-    with {:ok, workflow, steps, transitions, transition_sessions} <-
-           WorkflowGraph.load_validated_workflow_and_graph(data.user_id, preview_task) do
-      decision_data = %{
-        data
-        | task: preview_task,
-          workflow: workflow,
-          steps: steps,
-          transitions: transitions,
-          transition_sessions: transition_sessions
-      }
-
-      with :ok <-
-             WorkflowGraph.validate_stop_destination(
-               decision_data,
-               preview_task.current_step_id
-             ) do
-        {:ok, TaskCompletion.next_state_decision(preview_task.current_step_id, decision_data)}
-      end
-    end
-  end
-
-  defp commit_route_transition(data, route_plan, persist) do
-    Repo.transaction(fn ->
-      with {:ok, acc} <- persist_route_execution(persist),
-           {:ok, updated_task} <- Repo.update(route_plan.task_changeset),
-           {:ok, changes} <-
-             maybe_finish_route_task_and_run(
-               data,
-               updated_task,
-               route_plan,
-               Map.put(acc, :task, updated_task)
-             ) do
-        changes
-      else
-        {:error, reason} -> Repo.rollback(reason)
-      end
-    end)
-  end
-
-  defp persist_route_execution({:insert, changeset, task_run}) do
-    with {:ok, route_execution} <- Repo.insert(changeset),
-         {:ok, task_run} <- update_route_cursor(task_run, route_execution.id) do
-      {:ok, %{route_execution: route_execution, task_run: task_run}}
-    end
-  end
-
-  defp local_route_execution_changeset(
-         data,
-         provenance,
-         program,
-         context,
-         result,
-         dest_id,
-         transition_type
-       ) do
-    step = provenance.route_step
-
-    %StepExecution{user_id: data.user_id, project_id: data.project_id}
+    %StepExecution{id: input.execution_id, user_id: data.user_id, project_id: data.project_id}
     |> StepExecution.create_changeset(%{
       task_id: data.task.id,
-      task_run_id: provenance.task_run.id,
+      task_run_id: input.provenance.task_run.id,
       workflow_id: data.task.workflow_id,
       step_id: step.id,
       step_name: step.name,
       step_type: :route,
       status: "completed",
-      context: RouteAudit.context(provenance, program, context, result),
-      transition_result: RouteDecision.transition_result(dest_id, transition_type),
+      context: RouteAudit.context(input.provenance, input.program, input.context, result),
+      transition_result: RouteAudit.transition_result(transition),
       handoff: result.handoff
     })
     |> StepExecution.put_config(step.config)
   end
 
-  defp update_route_cursor(task_run, route_execution_id) do
-    task_run
-    |> TaskRun.update_changeset(%{latest_step_execution_id: route_execution_id})
-    |> Repo.update()
+  defp run_changeset(run, id, {:stop, :normal, %{outcome_kind: "run_boundary"} = attrs}, now),
+    do:
+      StateTransitions.run_boundary_changeset(
+        run,
+        Map.put(attrs, :latest_step_execution_id, id),
+        now
+      )
+
+  defp run_changeset(run, id, {:stop, :normal, attrs}, now),
+    do:
+      StateTransitions.completed_changeset(
+        run,
+        Map.put(attrs, :latest_step_execution_id, id),
+        now
+      )
+
+  defp run_changeset(run, id, {:next_state, _}, _now),
+    do: TaskRun.update_changeset(run, %{latest_step_execution_id: id})
+
+  defp effects({:stop, :normal, %{outcome_kind: "completed"}}, id),
+    do: [{:notify_task_completed, id}]
+
+  defp effects(_decision, _id), do: []
+
+  defp perform_effect({:notify_task_completed, id}),
+    do: :ok = Scheduler.notify_task_completed(id, %{status: "completed"})
+
+  @dialyzer {:no_opaque, commit: 4}
+  defp commit(data, provenance, visit, plan) do
+    Multi.new()
+    |> Multi.run(:cursor, fn _, _ -> verify_visit(data.task, provenance, visit) end)
+    |> Multi.insert(:route_execution, plan.route_execution)
+    |> Multi.update(:task_run, fn %{cursor: locked} ->
+      run_changeset(locked, plan.execution_id, plan.decision, plan.now)
+    end)
+    |> Multi.update(:task, plan.task)
+    |> Repo.transaction()
+    |> case do
+      {:ok, changes} -> {:ok, changes}
+      {:error, _, reason, _} -> {:error, reason}
+    end
   end
 
-  defp complete_committed_route(
-         data,
-         %{task: updated_task, route_execution: route_execution},
-         dest_id,
-         transition_type,
-         result,
-         route_plan
-       ) do
-    RouteDecision.log_route_decision(
-      data.task.id,
-      route_execution.id,
-      dest_id,
-      transition_type,
-      result.handoff
-    )
-
-    if data.slot_id, do: ExecutionPool.release_slot(data.slot_id)
-
-    handle_route_continuation(
-      %{
-        data
-        | slot_id: nil,
-          pending_handoff: result.handoff,
-          pending_session: RouteAudit.session(result)
-      },
-      data.task.id,
-      updated_task,
-      transition_type,
-      route_plan
-    )
-  end
-
-  defp fail_route(data, reason, message) do
-    Logger.error("[TaskOrchestrator:#{data.task.id}] #{message}: #{inspect(reason)}")
-
-    if data.slot_id, do: ExecutionPool.release_slot(data.slot_id)
-
-    {:next_state, :failed, %{data | slot_id: nil}}
-  end
-
-  @spec maybe_finish_route_task_and_run(FSMData.t(), struct(), map(), map()) ::
-          {:ok, map()} | {:error, term()}
-  defp maybe_finish_route_task_and_run(data, _updated_task, route_plan, changes) do
-    TaskCompletion.maybe_mark_task_run_completed_for_decision(data, route_plan.decision, changes)
+  defp verify_visit(task, provenance, visit) do
+    with {:ok, locked} <- RouteProvenance.lock_cursor(provenance) do
+      if RouteAudit.visit_count(task, provenance.route_step.id) == visit,
+        do: {:ok, locked},
+        else: {:error, :route_visit_changed}
+    end
   end
 end

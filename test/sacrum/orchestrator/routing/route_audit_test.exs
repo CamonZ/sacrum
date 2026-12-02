@@ -19,6 +19,46 @@ defmodule Sacrum.Orchestrator.Routing.RouteAuditTest do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.StepExecution
 
+  test "persisted targets round trip through the existing JSON contract" do
+    id = Ecto.UUID.generate()
+
+    for {target, wire_mode} <- [
+          {%{type: :intra_workflow, step_id: id}, "intra_workflow"},
+          {%{type: :inter_workflow, workflow_id: id}, "inter_workflow"}
+        ] do
+      encoded = RouteAudit.transition_result(target)
+      assert Jason.decode!(encoded) == %{"dest_id" => id, "transition_type" => wire_mode}
+      assert RouteAudit.decode_transition_result(encoded) == {:ok, target}
+    end
+
+    assert {:error, %Jason.DecodeError{}} = RouteAudit.decode_transition_result("{")
+
+    assert {:error, :invalid_transition_result} =
+             RouteAudit.decode_transition_result(
+               Jason.encode!(%{"dest_id" => id, "transition_type" => "missing"})
+             )
+  end
+
+  test "session extraction accepts ordinary executions and parses directives only on route audits" do
+    for context <- [nil, %{}, %{"route" => nil}, %{"route" => false}, %{"route" => %{}}] do
+      assert {:ok, nil} = RouteAudit.extract_session(%StepExecution{context: context})
+    end
+
+    for mode <- [:new, :fork, :resume] do
+      id = if mode != :new, do: Ecto.UUID.generate()
+      session = %Sacrum.Routing.SessionDirective{mode: mode, step_id: id}
+      route = %{"session" => Sacrum.Routing.SessionDirective.encode(session)}
+
+      assert {:ok, ^session} =
+               RouteAudit.extract_session(%StepExecution{context: %{"route" => route}})
+    end
+
+    assert {:error, {:invalid_session_directive, _reason}} =
+             RouteAudit.extract_session(%StepExecution{
+               context: %{"route" => %{"session" => %{}}}
+             })
+  end
+
   describe "deterministic?/1" do
     test "requires a local route audit with a source execution" do
       assert RouteAudit.deterministic?(%StepExecution{

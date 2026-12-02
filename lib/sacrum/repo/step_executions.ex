@@ -21,6 +21,16 @@ defmodule Sacrum.Repo.StepExecutions do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun}
 
+  @doc "Completed executions for this task's visits to a particular step."
+  @spec completed_visits(Sacrum.Repo.Schemas.Task.t(), binary()) :: Ecto.Query.t()
+  def completed_visits(task, step_id) do
+    from(e in StepExecution,
+      where:
+        e.user_id == ^task.user_id and e.project_id == ^task.project_id and
+          e.task_id == ^task.id and e.step_id == ^step_id and e.status == "completed"
+    )
+  end
+
   @doc "Locks the parent run before the execution, in the same order as stop. Requires a transaction."
   @spec lock_with_task_run(Ecto.Query.t()) :: StepExecution.t() | nil
   def lock_with_task_run(query) do

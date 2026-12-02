@@ -88,18 +88,46 @@ defmodule Sacrum.Orchestrator.Routing.RouteAudit do
   """
   @spec visit_count(Sacrum.Repo.Schemas.Task.t(), String.t()) :: pos_integer()
   def visit_count(task, route_step_id) when is_binary(route_step_id) do
-    completed_count =
-      Repo.one(
-        from(e in StepExecution,
-          where:
-            e.user_id == ^task.user_id and e.project_id == ^task.project_id and
-              e.task_id == ^task.id and e.step_id == ^route_step_id and
-              e.status == "completed" and
-              fragment("?->'route'->>'mode' = ?", e.context, ^@mode),
-          select: count(e.id)
-        )
-      )
+    query = Repo.StepExecutions.completed_visits(task, route_step_id)
 
-    completed_count + 1
+    Repo.aggregate(
+      where(query, [e], fragment("?->'route'->>'mode' = ?", e.context, ^@mode)),
+      :count
+    ) + 1
   end
+
+  @spec transition_result(RouteConfig.target()) :: binary()
+  def transition_result(%{type: :intra_workflow, step_id: id}),
+    do: Jason.encode!(%{"dest_id" => id, "transition_type" => "intra_workflow"})
+
+  def transition_result(%{type: :inter_workflow, workflow_id: id}),
+    do: Jason.encode!(%{"dest_id" => id, "transition_type" => "inter_workflow"})
+
+  @spec decode_transition_result(term()) ::
+          {:ok, RouteConfig.target()}
+          | {:error, :invalid_transition_result | Jason.DecodeError.t()}
+  def decode_transition_result(encoded) when is_binary(encoded) do
+    case Jason.decode(encoded) do
+      {:ok, %{"dest_id" => id, "transition_type" => "intra_workflow"}} when is_binary(id) ->
+        {:ok, %{type: :intra_workflow, step_id: id}}
+
+      {:ok, %{"dest_id" => id, "transition_type" => "inter_workflow"}} when is_binary(id) ->
+        {:ok, %{type: :inter_workflow, workflow_id: id}}
+
+      {:ok, _} ->
+        {:error, :invalid_transition_result}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  def decode_transition_result(_), do: {:error, :invalid_transition_result}
+
+  @spec extract_session(StepExecution.t()) ::
+          {:ok, SessionDirective.resolved() | nil} | {:error, SessionDirective.invalid()}
+  def extract_session(%{context: %{"route" => route}}) when is_map(route),
+    do: SessionDirective.parse(Map.get(route, "session"))
+
+  def extract_session(_execution), do: {:ok, nil}
 end

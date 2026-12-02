@@ -427,6 +427,178 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
       assert root == source_execution.id
     end
 
+    test "a stopped run fails before visit counting and destination graph loading" do
+      fixture = configured_inter_fixture()
+      Repo.update!(TaskRun.update_changeset(fixture.task_run, %{status: :stopped}))
+
+      assert {{:next_state, :failed, _data}, [cursor_query]} =
+               Sacrum.QueryCounter.capture(fn ->
+                 RouteStep.handle_deterministic_route_step(
+                   fixture.data,
+                   fixture.route,
+                   fixture.program
+                 )
+               end)
+
+      assert cursor_query =~ ~s(FROM "task_runs")
+      assert cursor_query =~ ~s(JOIN "step_executions")
+    end
+
+    test "a concurrent change after cursor loading is preserved on the returned TaskRun" do
+      fixture = configured_intra_fixture()
+      handler = {__MODULE__, make_ref()}
+      marker = %{"writer" => "after provenance load"}
+
+      # Insert a write at the SELECT boundary, before the route takes its run lock.
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:sacrum, :repo, :query],
+          fn _, _, %{query: query}, owner ->
+            if self() == owner and query =~ ~s(FROM "task_runs") and
+                 query =~ ~s(JOIN "step_executions") do
+              :telemetry.detach(handler)
+              Repo.update!(TaskRun.update_changeset(fixture.task_run, %{outcome_context: marker}))
+            end
+          end,
+          self()
+        )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      assert {:next_state, :awaiting_execution, data} =
+               RouteStep.handle_deterministic_route_step(
+                 fixture.data,
+                 fixture.route,
+                 fixture.program
+               )
+
+      assert data.task_run.outcome_context == marker
+      assert Repo.reload!(data.task_run) == data.task_run
+    end
+
+    test "route loads topology only for a destination workflow and advances the run once" do
+      for {fixture, loads, expected_state, run_status} <- [
+            {configured_intra_fixture(), 0, :awaiting_execution, :executing},
+            {configured_inter_fixture(), 1, :normal, :completed},
+            {configured_inter_fixture(destination_type: "stop"), 1, :normal, :stopped}
+          ] do
+        {{_, state, data}, statements} =
+          Sacrum.QueryCounter.capture(fn ->
+            RouteStep.handle_deterministic_route_step(
+              fixture.data,
+              fixture.route,
+              fixture.program
+            )
+          end)
+
+        assert state == expected_state
+        persisted_run = Repo.get!(TaskRun, fixture.task_run.id)
+        assert persisted_run.status == run_status
+        assert data.task_run.latest_step_execution_id == persisted_run.latest_step_execution_id
+        assert data.steps[fixture.destination.id].id == fixture.destination.id
+
+        for table <- ["workflow_steps", "step_transitions"] do
+          assert Enum.count(statements, &String.contains?(&1, ~s(FROM "#{table}"))) == loads
+        end
+
+        assert Enum.count(statements, fn sql ->
+                 String.contains?(sql, ~s(FROM "task_runs")) and
+                   String.contains?(sql, ~s(JOIN "step_executions"))
+               end) == 1
+
+        assert [run_lock, execution_lock] =
+                 Enum.filter(statements, &String.contains?(&1, "FOR UPDATE"))
+
+        assert run_lock =~ ~s(FROM "task_runs")
+        assert execution_lock =~ ~s(FROM "step_executions")
+        assert Enum.count(statements, &String.starts_with?(&1, ~s(UPDATE "task_runs"))) == 1
+      end
+    end
+
+    test "a transition targeting a third workflow is rejected before route persistence" do
+      fixture = configured_inter_fixture()
+      user = %{id: fixture.data.user_id}
+      project = %{id: fixture.data.project_id}
+      third = create_workflow(user, project, %{name: "Unrelated workflow"})
+      foreign_step = create_step(user, third, %{})
+
+      # Simulate a stale or corrupt edge that bypassed authoring validation.
+      from(t in Sacrum.Repo.Schemas.WorkflowTransition,
+        where:
+          t.from_workflow_id == ^fixture.workflow.id and
+            t.to_workflow_id == ^fixture.destination_workflow.id
+      )
+      |> Repo.update_all(set: [target_step_id: foreign_step.id])
+
+      assert {:next_state, :failed, _} =
+               RouteStep.handle_deterministic_route_step(
+                 fixture.data,
+                 fixture.route,
+                 fixture.program
+               )
+
+      assert_no_partial_route_commit(fixture)
+    end
+
+    test "finish and stop requests leave a stable cursor across duplicate route deliveries and restarts" do
+      for initial_status <- [:executing, :stopping, :stopped] do
+        fixture = configured_inter_fixture()
+
+        if initial_status != :executing do
+          fixture.task_run
+          |> TaskRun.update_changeset(%{status: initial_status})
+          |> Repo.update!()
+        end
+
+        Enum.reduce([:recover, :deliver, :recover, :deliver], initial_status, fn command,
+                                                                                 status ->
+          # Only the first delivery to an executing run can finish this visit.
+          next_status =
+            if {command, status} == {:deliver, :executing}, do: :completed, else: status
+
+          task = Repo.get!(Task, fixture.task.id)
+
+          case command do
+            :deliver ->
+              result =
+                RouteStep.handle_deterministic_route_step(
+                  fixture.data,
+                  fixture.route,
+                  fixture.program
+                )
+
+              assert elem(result, 1) == if(status == :executing, do: :normal, else: :failed)
+
+            :recover ->
+              assert {:ok, recovered} = RouteRecovery.restore(%{fixture.data | task: task})
+              assert recovered.pending_handoff == if(status == :completed, do: fixture.handoff)
+          end
+
+          run = Repo.get!(TaskRun, fixture.task_run.id)
+          assert run.status == next_status
+
+          audits =
+            Repo.all(
+              from e in StepExecution,
+                where: e.task_id == ^task.id and e.step_id == ^fixture.route.id
+            )
+
+          if next_status == :completed do
+            assert [audit] = audits
+            assert run.latest_step_execution_id == audit.id
+            assert Repo.get!(Task, task.id).current_step_id == fixture.destination.id
+          else
+            assert audits == []
+            assert run.latest_step_execution_id == fixture.source_execution.id
+            assert Repo.get!(Task, task.id).current_step_id == fixture.route.id
+          end
+
+          next_status
+        end)
+      end
+    end
+
     test "rolls back every persistence stage without exposing a partial route decision" do
       Enum.each([:audit, :cursor, :task], fn stage ->
         fixture = configured_intra_fixture()
@@ -445,6 +617,19 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
         after
           remove_failure_trigger(trigger)
         end
+
+        assert {:next_state, :awaiting_execution, routed} =
+                 RouteStep.handle_deterministic_route_step(
+                   fixture.data,
+                   fixture.route,
+                   fixture.program
+                 )
+
+        audit = deterministic_audit(fixture.task.id, fixture.route.id)
+        assert Repo.get!(TaskRun, fixture.task_run.id).latest_step_execution_id == audit.id
+        assert routed.task.current_step_id == fixture.destination.id
+        assert {:ok, recovered} = RouteRecovery.restore(%{routed | pending_handoff: nil})
+        assert recovered.pending_handoff == fixture.handoff
       end)
 
       fixture = configured_inter_fixture()
@@ -860,6 +1045,13 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
         "step_type" => Keyword.get(opts, :destination_type, "finish")
       })
 
+    if destination.step_type == :stop do
+      continuation =
+        create_step(user, destination_workflow, %{"name" => "continue", "step_order" => 2})
+
+      create_transition(user, destination, continuation, nil)
+    end
+
     create_workflow_transition(user, workflow, destination_workflow, destination)
     session = if session_for = opts[:session], do: session_for.(source)
 
@@ -995,6 +1187,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
       project_id: project.id,
       task: task,
       task_run_id: task_run.id,
+      task_run: task_run,
       workflow: workflow,
       steps: steps,
       transitions: transitions,

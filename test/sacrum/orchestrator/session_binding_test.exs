@@ -71,12 +71,12 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
         task_run_id: ctx.task_run.id
       }
 
-      for {run_id, session, expected} <- [
-            {data.task_run_id, nil, nil},
-            {data.task_run_id, %{"mode" => "new"}, %SessionDirective{mode: :new}},
-            {nil, %{"mode" => "resume"}, %SessionDirective{mode: :resume, step_id: destination}}
+      for {run_id, expected} <- [
+            {data.task_run_id, nil},
+            {data.task_run_id, %SessionDirective{mode: :new}},
+            {nil, %SessionDirective{mode: :resume, step_id: destination}}
           ] do
-        data = %{data | task_run_id: run_id, transition_sessions: %{edge => session}}
+        data = %{data | task_run_id: run_id, transition_sessions: %{edge => expected}}
 
         assert {{:ok, ^expected}, []} =
                  QueryCounter.capture(fn ->

@@ -78,12 +78,11 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecoveryTest do
     assert recovered.pending_handoff == nil
   end
 
-  test "does not fail closed when the TaskRun cannot be loaded" do
+  test "returns the missing TaskRun error" do
     %{user: user, project: project, task: task} = fixture()
     data = fsm_data(user, project, task, %{id: Ecto.UUID.generate()})
 
-    assert {:ok, recovered} = RouteRecovery.restore(data)
-    assert recovered.pending_handoff == nil
+    assert {:error, :task_run_not_found} = RouteRecovery.restore(data)
   end
 
   test "restores an inter-workflow audit after the task has left the source workflow" do
@@ -129,8 +128,11 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecoveryTest do
       task_run = update_cursor(task_run, execution.id)
 
       sessions = %{
-        {source.id, destination.id} => %{"mode" => "resume"},
-        {source.id, Ecto.UUID.generate()} => %{"mode" => "new"}
+        {source.id, destination.id} => %Sacrum.Routing.SessionDirective{
+          mode: :resume,
+          step_id: destination.id
+        },
+        {source.id, Ecto.UUID.generate()} => %Sacrum.Routing.SessionDirective{mode: :new}
       }
 
       assert {:ok, recovered} =
@@ -169,7 +171,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecoveryTest do
 
       data = %{
         fsm_data(user, project, task, task_run, %{
-          {source.id, destination.id} => %{"mode" => "new"}
+          {source.id, destination.id} => %Sacrum.Routing.SessionDirective{mode: :new}
         })
         | pending_session: pending
       }
@@ -186,7 +188,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecoveryTest do
     route_execution = create_route_execution(user, task, route, task_run, destination.id, %{})
     task_run = update_cursor(task_run, route_execution.id)
 
-    assert {:error, :route_recovery_inconsistent} =
+    assert {:error, :route_destination_mismatch} =
              RouteRecovery.restore(fsm_data(user, project, task, task_run))
   end
 
