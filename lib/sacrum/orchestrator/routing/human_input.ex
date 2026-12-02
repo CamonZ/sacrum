@@ -269,7 +269,7 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
 
   defp commit_waiting_state(data, task, step, snapshot, config, draft) do
     Multi.new()
-    |> Multi.run(:locked_run, fn _, _ -> lock_entry_cursor(snapshot) end)
+    |> Multi.run(:locked_run, fn _, _ -> Lookup.lock_entry_cursor(snapshot) end)
     |> Multi.insert(:execution, fn %{locked_run: run} ->
       changeset =
         data
@@ -286,15 +286,6 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
     |> case do
       {:ok, changes} -> {:ok, changes}
       {:error, _, reason, _} -> {:error, reason}
-    end
-  end
-
-  # Config and seed were prepared against this cursor before taking the lock.
-  defp lock_entry_cursor(%TaskRun{id: id, status: status, latest_step_execution_id: cursor}) do
-    case Lookup.fetch_locked(id) do
-      {:ok, %TaskRun{status: ^status, latest_step_execution_id: ^cursor} = run} -> {:ok, run}
-      {:ok, _advanced} -> {:error, :stale_cursor}
-      {:error, _} = error -> error
     end
   end
 
