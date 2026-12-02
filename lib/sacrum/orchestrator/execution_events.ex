@@ -10,15 +10,30 @@ defmodule Sacrum.Orchestrator.ExecutionEvents do
 
   alias Sacrum.Repo.Schemas.StepExecution
 
-  @spec subscribe(binary()) :: :ok | {:error, term()}
-  def subscribe(execution_id) when is_binary(execution_id) do
-    Phoenix.PubSub.subscribe(Sacrum.PubSub, topic(execution_id))
+  @spec subscribe(binary(), atom()) :: :ok | {:error, term()}
+  def subscribe(execution_id, pubsub \\ Sacrum.PubSub) when is_binary(execution_id) do
+    Phoenix.PubSub.subscribe(pubsub, topic(execution_id))
+  end
+
+  @doc "Subscribes before reloading the cursor so a completion on either side is observed."
+  @spec subscribe_current(binary()) :: {:ok, StepExecution.t()} | {:error, term()}
+  def subscribe_current(id) when is_binary(id) do
+    with :ok <- subscribe(id) do
+      case Sacrum.Repo.get(StepExecution, id) do
+        nil ->
+          unsubscribe(id)
+          {:error, :stale_dispatch}
+
+        current ->
+          {:ok, current}
+      end
+    end
   end
 
   @type event :: {:step_execution_status_changed, %{id: binary(), status: binary()}}
-  @spec unsubscribe(binary()) :: :ok
-  def unsubscribe(execution_id),
-    do: Phoenix.PubSub.unsubscribe(Sacrum.PubSub, topic(execution_id))
+  @spec unsubscribe(binary(), atom()) :: :ok
+  def unsubscribe(execution_id, pubsub \\ Sacrum.PubSub) when is_binary(execution_id),
+    do: Phoenix.PubSub.unsubscribe(pubsub, topic(execution_id))
 
   @spec broadcast_status_changed(StepExecution.t()) :: :ok | {:error, term()}
   def broadcast_status_changed(%StepExecution{id: id, status: status})

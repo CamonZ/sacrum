@@ -2,7 +2,7 @@ defmodule Sacrum.Orchestrator.TaskCompletion.DecisionTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias Sacrum.Orchestrator.{FSMData, TaskCompletion}
+  alias Sacrum.Orchestrator.FSMData
   alias Sacrum.Orchestrator.TaskCompletion.Decision
   alias Sacrum.Repo.Schemas.{Task, WorkflowStep}
 
@@ -25,14 +25,14 @@ defmodule Sacrum.Orchestrator.TaskCompletion.DecisionTest do
 
         decision = Decision.next_state_decision(id, data)
         assert decision == expected_decision
-        assert TaskCompletion.determine_next_state(id, data) == transition
+        assert Decision.to_fsm_transition(decision, data) == transition
       end
 
       data = %FSMData{user_id: "user", task: %Task{}, project_id: "project"}
 
       for {target, reason} <- [{nil, :no_current_step}, {id, {:step_not_found, id}}] do
         assert {:failed, ^reason} = Decision.next_state_decision(target, data)
-        assert TaskCompletion.determine_next_state(target, data) == {:next_state, :failed, data}
+        assert Decision.to_fsm_transition({:failed, reason}, data) == {:next_state, :failed, data}
       end
     end
   end

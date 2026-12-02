@@ -249,7 +249,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
 
   test "local contention retries back off and yield to scheduler recovery" do
     alias Sacrum.Orchestrator.TaskOrchestrator.Transitions
-    data = %{task_run_id: Ecto.UUID.generate()}
+    data = %FSMData{user_id: nil, project_id: nil, task: %{}, task_run_id: Ecto.UUID.generate()}
 
     assert Enum.map(0..2, fn attempt ->
              next = attempt + 1
@@ -296,7 +296,10 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
     child = create_child(ctx, parent, "Manual root")
     {:ok, manual} = Accounts.TaskRuns.insert(ctx.user.id, ctx.project.id, child.id)
     data = build_parent_fsm_data(ctx, parent)
-    assert {:error_parent, _, []} = WaitChildren.handle_wait_children_entry(data)
+
+    assert {{:error, {:child_task_run_has_manual_root, _}}, _, []} =
+             WaitChildren.handle_wait_children_entry(data)
+
     assert is_nil(Repo.reload!(manual).parent_task_run_id)
     assert is_nil(Repo.reload!(manual).triggered_by_step_execution_id)
     assert active_task_runs(sibling.id) == []

@@ -69,6 +69,11 @@ defmodule Sacrum.Orchestrator.Scheduler do
     {:noreply, state}
   end
 
+  def handle_info(message, state) do
+    Logger.warning("[Scheduler] Unexpected message #{inspect(message)}")
+    {:noreply, state}
+  end
+
   # A result can commit and lose its PubSub signal while the FSM is still
   # alive. The same execution-ID check handles a delayed or repeated signal.
   defp reconcile_owner({run, execution_id, status}) do
@@ -85,11 +90,9 @@ defmodule Sacrum.Orchestrator.Scheduler do
     end
   end
 
-  # ===== PRIVATE HELPERS =====
-
   @spec schedule_task(map()) :: :ok | {:error, term()}
   def schedule_task(task) do
-    Logger.info("[Scheduler] validate_and_schedule called with #{inspect(Map.keys(task))}")
+    Logger.info("[Scheduler] schedule_task called with #{inspect(Map.keys(task))}")
 
     with {:ok, task_id} <- extract_task_id(task),
          {:ok, task_record} <- fetch_task(task_id),
@@ -105,7 +108,7 @@ defmodule Sacrum.Orchestrator.Scheduler do
       start_orchestrator(task_id, task_record.user_id, task_run.id)
     else
       {:error, reason} = err ->
-        Logger.error("[Scheduler] validate_and_schedule failed: #{inspect(reason)}")
+        Logger.error("[Scheduler] schedule_task failed: #{inspect(reason)}")
         err
     end
   end
@@ -118,7 +121,7 @@ defmodule Sacrum.Orchestrator.Scheduler do
          :ok <- validate_not_completed(task_record),
          :ok <- validate_no_active_fsm(task_id),
          {:ok, task_run} <- Lookup.fetch(task_run_id),
-         :ok <- validate_task_run_matches(task_run, task_record),
+         :ok <- Lookup.validate_task(task_run, task_record),
          :ok <- validate_existing_run_placement(task_record, task_run),
          {:ok, task_run} <- TaskRunStatus.validate_dispatchable(task_run) do
       Logger.info(
@@ -128,7 +131,7 @@ defmodule Sacrum.Orchestrator.Scheduler do
       start_orchestrator(task_id, task_record.user_id, task_run.id)
     else
       {:error, reason} = err ->
-        Logger.error("[Scheduler] validate_and_schedule_existing_run failed: #{inspect(reason)}")
+        Logger.error("[Scheduler] schedule_task_run failed: #{inspect(reason)}")
         err
     end
   end
@@ -175,23 +178,6 @@ defmodule Sacrum.Orchestrator.Scheduler do
   @spec validate_no_active_fsm(binary()) :: :ok | {:error, :orchestrator_already_running}
   defp validate_no_active_fsm(task_id) do
     if fsm_running?(task_id), do: {:error, :orchestrator_already_running}, else: :ok
-  end
-
-  @spec validate_task_run_matches(TaskRun.t(), Task.t()) :: :ok | {:error, term()}
-  defp validate_task_run_matches(task_run, task) do
-    cond do
-      task_run.user_id != task.user_id ->
-        {:error, :task_run_user_mismatch}
-
-      task_run.project_id != task.project_id ->
-        {:error, :task_run_project_mismatch}
-
-      task_run.task_id != task.id ->
-        {:error, :task_run_task_mismatch}
-
-      true ->
-        :ok
-    end
   end
 
   @spec notify_task_completed(binary(), map()) :: :ok | {:error, term()}
@@ -242,7 +228,7 @@ defmodule Sacrum.Orchestrator.Scheduler do
   defp start_orchestrator_if_not_running(task) do
     if fsm_running?(task.id),
       do: :ok,
-      else: start_orchestrator(task.id, task.user_id, nil, dependent?: true)
+      else: start_orchestrator(task.id, task.user_id, nil)
   end
 
   @spec fsm_running?(binary()) :: boolean()
@@ -250,11 +236,11 @@ defmodule Sacrum.Orchestrator.Scheduler do
     Registry.lookup(TaskRegistry, task_id) != []
   end
 
-  @spec start_orchestrator(binary(), binary(), binary() | nil, keyword()) ::
+  @spec start_orchestrator(binary(), binary(), binary() | nil) ::
           :ok | {:error, term()}
-  defp start_orchestrator(task_id, user_id, task_run_id, opts \\ []) do
+  defp start_orchestrator(task_id, user_id, task_run_id) do
     alias Sacrum.Orchestrator.TaskFSMSupervisor
-    child_opts = [task_id: task_id, user_id: user_id, task_run_id: task_run_id] ++ opts
+    child_opts = [task_id: task_id, user_id: user_id, task_run_id: task_run_id]
 
     Logger.info(
       "[Scheduler] Starting orchestrator: task=#{task_id} user=#{user_id} task_run=#{task_run_id}"

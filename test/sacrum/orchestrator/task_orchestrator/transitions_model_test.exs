@@ -2,315 +2,356 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.TransitionsModelTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias Sacrum.Orchestrator.{FSMData, TaskCompletion}
+  alias Sacrum.Orchestrator.FSMData
+  alias Sacrum.Orchestrator.TaskCompletion.Decision
   alias Sacrum.Orchestrator.TaskOrchestrator.Transitions
   alias Sacrum.Repo.Schemas.{StepExecution, Task, WorkflowStep}
 
-  alias Sacrum.Routing.SessionDirective
-
-  test "entry routes every step type and preserves session continuation only for LLM steps" do
-    {initial, _} = graph([{:execute, 0}], :finish)
-
+  test "entry decisions cover every step type and session mode" do
     for type <- WorkflowStep.step_types(), mode <- [nil, :new, :fork, :resume] do
-      session = if mode, do: %SessionDirective{mode: mode}
-      data = %{initial | pending_session: session}
+      session = if mode, do: %Sacrum.Routing.SessionDirective{mode: mode}
       step = %WorkflowStep{id: "0", step_type: type}
 
-      expected =
-        cond do
-          type == :llm_inference ->
-            {:resume, data}
+      data = %FSMData{
+        user_id: "u",
+        project_id: "p",
+        task: %Task{current_step_id: "0"},
+        steps: %{"0" => step},
+        pending_session: session
+      }
 
-          mode in [:resume, :fork] ->
-            {:fail, {:dispatch_failed, {:session_requires_llm_inference, "0"}}}
+      if type != :llm_inference and mode in [:resume, :fork] do
+        assert {:failed, failed, []} = Transitions.handle(:awaiting_execution, :run, data)
+        assert failed.failure == {:dispatch_failed, {:session_requires_llm_inference, "0"}}
+      else
+        effect =
+          case type do
+            :finish -> :finish
+            :stop -> :bypass_stop
+            :route -> {:route, step}
+            _ -> :restore
+          end
 
-          type in [:finish, :stop, :route] ->
-            {type, initial}
+        assert {:awaiting_execution, updated, [^effect]} =
+                 Transitions.handle(:awaiting_execution, :run, data)
 
-          true ->
-            {:resume, initial}
-        end
-
-      assert Transitions.entry(data, step) == expected
+        assert updated.pending_session == if(type == :llm_inference, do: session)
+      end
     end
   end
 
-  property "termination releases only the resources owned at interruption, exactly once" do
-    check all(
-            slot <- one_of([constant(nil), positive_integer()]),
-            subscription <- one_of([constant(nil), string(:alphanumeric, min_length: 1)])
-          ) do
-      {initial, _} = graph([{:execute, 0}], :finish)
-      interrupted = %{initial | slot_id: slot, subscription: subscription}
-      {:stopped, cleaned, effects} = Transitions.leave(:stopped, interrupted)
+  test "a late pool grant is returned even during shutdown or after a restart" do
+    data = %FSMData{user_id: "u", project_id: "p", task: %Task{}, slot_request: make_ref()}
 
-      assert effects ==
-               List.wrap(if(subscription, do: {:unsubscribe, subscription})) ++
-                 List.wrap(if(slot, do: {:release_slot, slot}))
-
-      assert {:stopped, ^cleaned, []} = Transitions.leave(:stopped, cleaned)
+    for state <- [
+          :initializing,
+          :awaiting_execution,
+          :executing,
+          :retry_backoff,
+          :transitioning,
+          :failed,
+          :stopped,
+          :completed
+        ] do
+      assert {^state, ^data, [{:release_slot, 9}]} =
+               Transitions.handle(state, {:grant, make_ref(), {:ok, 9}}, data)
     end
   end
 
-  # Each command represents a visit observed by the shell. The graph supplies
-  # the expected destination independently of the cursor carried by the FSM.
-  # Each simulated pool grant has a unique slot and exactly one expected release.
-  property "visits follow graph edges, fence stale deliveries, and balance each grant" do
-    node = tuple({member_of([:execute, :wait_children]), integer(0..10)})
+  test "leaving a terminal run releases its subscription, lease, and group once" do
+    data = %FSMData{
+      user_id: "u",
+      project_id: "p",
+      task: %Task{},
+      slot_id: 7,
+      subscription: "exec",
+      slot_request: make_ref(),
+      task_run_id: "root",
+      concurrency_scope: %{id: "root", max_concurrency: 1}
+    }
 
+    for state <- [:failed, :completed, :stopped] do
+      assert {^state, cleaned,
+              [{:unsubscribe, "exec"}, {:release_slot, 7}, {:release_task_group, "root"}]} =
+               Transitions.leave(state, data)
+
+      assert cleaned.slot_request == nil
+      assert {^state, ^cleaned, []} = Transitions.leave(state, cleaned)
+    end
+  end
+
+  # The model tracks resource ownership independently of FSMData. Every grant
+  # has a unique slot. Re-delivery of an already owned grant creates no lease.
+  property "arbitrary event histories conserve grants and fence stale deliveries" do
     command =
-      tuple({
-        member_of([:complete, :resume, :pending, :cancel, :invalidate, :stop, :retry, :exhaust]),
-        integer(0..3),
-        integer(0..800)
-      })
+      member_of([
+        :late,
+        :duplicate,
+        :stale_status,
+        :refused,
+        :failed,
+        :retry,
+        :cancelled,
+        :stopped,
+        :invalidated,
+        :pending,
+        :resume,
+        :busy,
+        :bad_target,
+        :restart,
+        :stop
+      ])
 
     check all(
-            nodes <- list_of(node, min_length: 1, max_length: 8),
-            boundary <- member_of([:finish, :stop]),
-            commands <- list_of(command, min_length: 1, max_length: 35)
+            types <- list_of(member_of(WorkflowStep.step_types()), min_length: 1, max_length: 8),
+            offsets <- list_of(integer(0..8), length: length(types)),
+            commands <-
+              list_of(frequency([{5, constant(:progress)}, {4, command}]),
+                min_length: 4,
+                max_length: 80
+              )
           ) do
-      {data, edges} = graph(nodes, boundary)
+      steps =
+        types
+        |> Enum.with_index()
+        |> Map.new(fn {type, i} ->
+          id = to_string(i)
+          {id, %WorkflowStep{id: id, step_type: type}}
+        end)
 
-      Enum.reduce(Enum.with_index(commands, 1), {data, "0"}, fn {command, serial},
-                                                                {data, cursor} ->
-        assert data.task.current_step_id == cursor
-        assert data.slot_id == nil
-        assert data.subscription == nil
-        step = Map.fetch!(data.steps, cursor)
-        assert {:resume, ^data} = Transitions.entry(data, step)
-        target = Map.fetch!(edges, cursor)
-        {state, data} = visit(step.step_type, command, serial, data)
+      edges =
+        offsets
+        |> Enum.with_index()
+        |> Map.new(fn {offset, i} ->
+          {to_string(i), [to_string(rem(i + offset + 1, length(types)))]}
+        end)
 
-        case state do
-          :transitioning ->
-            advance(data, target)
+      data = %FSMData{
+        task: %Task{id: "task", current_step_id: "0"},
+        user_id: "u",
+        project_id: "p",
+        steps: steps,
+        transitions: edges
+      }
 
-          :awaiting_execution ->
-            # A backoff timeout always retries this same visit.
-            {data, cursor}
+      model = %{
+        phase: :awaiting_execution,
+        cursor: "0",
+        pending: nil,
+        slot: nil,
+        sub: nil,
+        acquired: [],
+        released: [],
+        contention: 0
+      }
 
-          terminal when terminal in [:stopped, :failed] ->
-            assert_inert(terminal, data)
-            # A new owner reconstructs the visit from the durable position.
-            {restart(data, cursor), cursor}
-        end
-      end)
+      {model, data} = Enum.reduce(Enum.with_index(commands, 1), {model, data}, &drive/2)
+      {_, _, cleanup} = Transitions.leave(:stopped, data)
+      assert Enum.sort(model.acquired) == Enum.sort(model.released ++ releases(cleanup))
     end
   end
 
-  defp graph(nodes, boundary) do
-    size = length(nodes)
+  defp drive({cmd, serial}, {m, data}) do
+    {event, expected} = predict(cmd, serial, m, data)
+    # Bypass and route outcomes carry the position already committed by the handler.
+    data =
+      case event do
+        :bypassed -> %{data | task: %{data.task | current_step_id: expected.cursor}}
+        {:route, _} -> %{data | task: %{data.task | current_step_id: expected.cursor}}
+        _ -> data
+      end
 
-    steps =
-      (Enum.map(nodes, &elem(&1, 0)) ++ [boundary])
-      |> Enum.with_index()
-      |> Map.new(fn {type, index} ->
-        id = to_string(index)
-        {id, %WorkflowStep{id: id, step_type: type}}
-      end)
+    {phase, actual, effects} = Transitions.handle(m.phase, event, data)
+    check_outcome(event, m, actual, effects)
+    assert phase == expected.phase
+    assert actual.task.current_step_id == expected.cursor
 
-    edges =
-      nodes
-      |> Enum.with_index()
-      |> Map.new(fn {{_, offset}, index} ->
-        {to_string(index), to_string(rem(index + 1 + offset, size + 1))}
-      end)
+    # These are shell operations. Only a request effect can create a pending
+    # reference, and only an admitted daemon dispatch installs a subscription.
+    {expected, actual} =
+      cond do
+        :request_slot in effects ->
+          assert event == {:resume, :fresh}
+          assert expected.pending == :requested
+          ref = make_ref()
+          {%{expected | pending: ref}, %{actual | slot_request: ref}}
 
-    task = %Task{id: "task", current_step_id: "0"}
+        m.slot == nil and expected.slot != nil ->
+          id = "exec-#{serial}"
+          exec = %StepExecution{id: id, step_id: m.cursor, status: "started"}
 
-    {%FSMData{
-       task: task,
-       user_id: "user",
-       project_id: "project",
-       steps: steps,
-       transitions: Map.new(edges, fn {from, to} -> {from, [to]} end)
-     }, edges}
-  end
+          {%{expected | sub: id},
+           %{actual | subscription: id, current_execution_id: id, current_execution: exec}}
 
-  defp visit(:wait_children, {:pending, _, _}, _, data) do
-    assert {:stopped, ^data, []} =
-             Transitions.handle(:awaiting_execution, {:resume, :children_pending}, data)
+        true ->
+          {expected, actual}
+      end
 
-    {:stopped, data}
-  end
+    assert actual.slot_id == expected.slot
+    assert actual.slot_request == expected.pending
+    assert actual.subscription == expected.sub
+    if cmd == :stale_status, do: assert(effects == [])
+    if m.sub && !expected.sub, do: assert({:unsubscribe, m.sub} in effects)
+    released = m.released ++ releases(effects)
+    assert Enum.sort(expected.acquired) == Enum.sort(released ++ List.wrap(expected.slot))
+    expected = %{expected | released: released}
 
-  defp visit(:wait_children, {:resume, _, _}, serial, data) do
-    execution = %StepExecution{id: "waiting-#{serial}", step_id: data.task.current_step_id}
-
-    assert {:transitioning, updated, []} =
-             Transitions.handle(:awaiting_execution, {:resume, {:wait_children, execution}}, data)
-
-    assert updated.current_execution == execution
-    assert updated.current_execution_id == execution.id
-    {:transitioning, updated}
-  end
-
-  defp visit(:wait_children, {command, busy_count, _}, _, data) do
-    assert {:executing, ^data, []} =
-             Transitions.handle(:awaiting_execution, {:resume, :fresh}, data)
-
-    assert {:executing, ^data, []} =
-             Transitions.handle(:executing, {:execution, nil, "completed"}, data)
-
-    # Follow the timer emitted by the core. Contention may last past all three retries.
-    for {delay, attempt} <- Enum.take(Enum.with_index([20, 40, 80]), busy_count) do
-      expected_timeout = {:state_timeout, delay, {:wait_children, attempt + 1}}
-
-      assert {:executing, ^data, [^expected_timeout]} =
-               Transitions.handle(:executing, {:wait_children, :retry_entry, attempt}, data)
+    if cmd == :restart and phase in [:failed, :completed, :stopped] and
+         is_map(data.steps[expected.cursor]) do
+      {%{expected | phase: :awaiting_execution, contention: 0},
+       %{actual | failure: nil, current_execution_id: nil, current_execution: nil}}
+    else
+      {expected, actual}
     end
-
-    {outcome, expected} =
-      case command do
-        :retry when busy_count == 3 -> {:retry_entry, :stopped}
-        :exhaust -> {:error_parent, :failed}
-        :stop -> {:stop_parent, :stopped}
-        :invalidate -> {:stale_cursor, :stopped}
-        _ -> {:advance_parent, :transitioning}
-      end
-
-    assert {^expected, ^data, []} =
-             Transitions.handle(:executing, {:wait_children, outcome, busy_count}, data)
-
-    {expected, data}
   end
 
-  defp visit(:execute, {:resume, _, _}, serial, data) do
-    execution = %StepExecution{id: "completed-#{serial}", status: "completed"}
-    data = %{data | current_execution: execution, current_execution_id: execution.id}
+  defp check_outcome({:grant, ref, {:error, reason}}, %{pending: ref}, actual, _),
+    do: assert(actual.failure == reason)
 
-    assert {:transitioning, ^data, []} =
-             Transitions.handle(:awaiting_execution, {:resume, :completed_cursor}, data)
-
-    {:transitioning, data}
+  defp check_outcome({:execution, id, status}, %{phase: :executing, sub: id}, actual, effects)
+       when is_binary(id) do
+    case status do
+      "failed" -> assert {:evaluate_retry, id} in effects
+      "completed" -> assert actual.current_execution.status == status
+      _ -> assert actual.failure == status
+    end
   end
 
-  defp visit(:execute, {command, _, delay}, serial, data) do
-    assert {:awaiting_execution, ^data, [:request_slot]} =
-             Transitions.handle(:awaiting_execution, {:resume, :fresh}, data)
+  defp check_outcome({:retry, delay}, _, _, effects),
+    do: assert({:state_timeout, delay, :retry} in effects)
 
-    ref = make_ref()
-    data = %{data | slot_request: ref}
+  defp check_outcome({:wait_children, :retry_entry, n}, _, _, effects) do
+    delays = [20, 40, 80]
 
-    assert {:awaiting_execution, ^data, []} =
-             Transitions.handle(:awaiting_execution, {:grant, make_ref(), {:ok, serial}}, data)
-
-    assert {:executing, granted, []} =
-             Transitions.handle(:awaiting_execution, {:grant, ref, {:ok, serial}}, data)
-
-    assert granted.slot_request == nil
-    assert granted.slot_id == serial
-
-    id = "attempt-#{serial}"
-    execution = %StepExecution{id: id, step_id: data.task.current_step_id, status: "queued"}
-    data = %{granted | current_execution_id: id, current_execution: execution, subscription: id}
-
-    assert {:executing, ^data, []} =
-             Transitions.handle(:executing, {:execution, "previous-#{serial}", "completed"}, data)
-
-    cleanup = [{:unsubscribe, id}, {:release_slot, serial}]
-    run_attempt(command, delay, id, data, cleanup)
+    if n < length(delays),
+      do: assert(effects == [{:state_timeout, Enum.at(delays, n), {:wait_children, n + 1}}]),
+      else: assert(effects == [])
   end
 
-  defp run_attempt(:retry, delay, id, data, cleanup) do
-    failed = report_failure(id, data)
+  defp check_outcome({:advanced, _, _, decision}, _, actual, effects) do
+    assert actual.current_execution_id == nil
+    assert actual.current_execution == nil
 
-    assert {:retry_backoff, waiting, effects} =
-             Transitions.handle(:executing, {:retry, delay}, failed)
+    case decision do
+      {:failed, reason} ->
+        assert actual.failure == reason
 
-    assert effects == cleanup ++ [{:state_timeout, delay, :retry}]
-    assert waiting.slot_id == nil
-    assert waiting.subscription == nil
-
-    assert {:retry_backoff, ^waiting, []} =
-             Transitions.handle(:retry_backoff, {:execution, id, "completed"}, waiting)
-
-    assert {:awaiting_execution, ^waiting, []} =
-             Transitions.handle(:retry_backoff, :retry, waiting)
-
-    {:awaiting_execution, waiting}
-  end
-
-  defp run_attempt(:exhaust, _, id, data, cleanup) do
-    failed = report_failure(id, data)
-
-    assert {:failed, terminal, ^cleanup} =
-             Transitions.handle(:executing, {:retry_stopped, :exhausted}, failed)
-
-    assert terminal.failure == :exhausted
-    {:failed, terminal}
-  end
-
-  defp run_attempt(command, _, id, data, cleanup) do
-    {event, expected} =
-      case command do
-        :cancel -> {{:execution, id, "cancelled"}, :failed}
-        :invalidate -> {{:execution, id, "invalidated"}, :failed}
-        :stop -> {:stale_dispatch, :stopped}
-        _ -> {{:execution, id, "completed"}, :transitioning}
-      end
-
-    assert {^expected, next, ^cleanup} = Transitions.handle(:executing, event, data)
-    assert next.slot_id == nil
-    assert next.subscription == nil
-    {expected, next}
-  end
-
-  defp report_failure(id, data) do
-    assert {:executing, failed, [{:evaluate_retry, ^id}]} =
-             Transitions.handle(:executing, {:execution, id, "failed"}, data)
-
-    assert failed.current_execution.status == "failed"
-    failed
-  end
-
-  defp advance(data, target) do
-    changes = %{task: %{data.task | current_step_id: target}}
-    decision = TaskCompletion.next_state_decision(target, data)
-
-    {state, advanced, effects} =
-      Transitions.handle(:transitioning, {:advanced, changes, nil, decision}, data)
-
-    # Durable retry history is per visit. Never inherit an attempt on advance,
-    # including a self-edge, where comparing the two step IDs is insufficient.
-    assert advanced.task.current_step_id == target
-    assert advanced.current_execution == nil
-    assert advanced.current_execution_id == nil
-
-    case data.steps[target].step_type do
-      terminal when terminal in [:stop, :finish] ->
-        assert state == :stopped
-        expected = if terminal == :finish, do: [{:notify_task_completed, data.task.id}], else: []
-        assert effects == expected
-        assert_inert(state, advanced)
-        {restart(advanced, "0"), "0"}
+      {:stop, :normal, %{outcome_kind: "completed"}} ->
+        assert {:notify_task_completed, actual.task.id} in effects
 
       _ ->
-        assert state == :awaiting_execution
-        assert effects == []
-        {advanced, target}
+        :ok
     end
   end
 
-  defp assert_inert(state, data) do
-    for event <- [
-          :retry,
-          {:resume, :fresh},
-          {:grant, make_ref(), {:ok, 1}},
-          {:execution, data.current_execution_id, "completed"}
-        ] do
-      assert {^state, ^data, []} = Transitions.handle(state, event, data)
+  defp check_outcome(_, _, _, _), do: :ok
+
+  defp releases(effects), do: for({:release_slot, id} <- effects, do: id)
+
+  defp predict(:late, n, m, _),
+    do: {{:grant, make_ref(), {:ok, n}}, %{m | acquired: [n | m.acquired]}}
+
+  defp predict(:duplicate, _, %{slot: slot} = m, _) when not is_nil(slot),
+    do: {{:grant, make_ref(), {:ok, slot}}, m}
+
+  defp predict(:stale_status, _, m, _), do: {{:execution, "unknown", "completed"}, m}
+
+  defp predict(cmd, n, %{phase: :awaiting_execution, pending: ref} = m, _)
+       when is_reference(ref) and cmd in [:progress, :refused] do
+    if cmd == :refused do
+      {{:grant, ref, {:error, :pool_overloaded}}, leave(m, :failed)}
+    else
+      {{:grant, ref, {:ok, n}},
+       %{m | phase: :executing, pending: nil, slot: n, acquired: [n | m.acquired]}}
     end
   end
 
-  defp restart(data, cursor) do
-    %FSMData{
-      user_id: data.user_id,
-      project_id: data.project_id,
-      steps: data.steps,
-      transitions: data.transitions,
-      task: %{data.task | current_step_id: cursor}
-    }
+  defp predict(cmd, n, %{phase: :awaiting_execution, pending: nil} = m, data)
+       when cmd in [:pending, :resume, :progress] do
+    type = data.steps[m.cursor].step_type
+
+    case {cmd, type} do
+      {:pending, :wait_children} ->
+        {{:resume, :children_pending}, leave(m, :stopped)}
+
+      {:pending, :human_input} ->
+        {{:resume, :human_input_waiting}, leave(m, :stopped)}
+
+      {:resume, :wait_children} ->
+        exec = %StepExecution{id: "wait-#{n}", step_id: m.cursor}
+        {{:resume, {:wait_children, exec}}, %{m | phase: :transitioning}}
+
+      {:resume, _} ->
+        {{:resume, :completed_cursor}, %{m | phase: :transitioning}}
+
+      {_, t} when t in [:wait_children, :human_input] ->
+        {{:resume, :fresh}, %{m | phase: :executing}}
+
+      {_, :finish} ->
+        {:finished, %{m | phase: :completed}}
+
+      {_, :stop} ->
+        [target] = data.transitions[m.cursor]
+        {:bypassed, %{m | cursor: target}}
+
+      {_, :route} ->
+        [target] = data.transitions[m.cursor]
+        decision = Decision.next_state_decision(target, data)
+
+        state =
+          if data.steps[target].step_type in [:stop, :finish],
+            do: :stopped,
+            else: :awaiting_execution
+
+        {{:route, decision}, %{m | phase: state, cursor: target}}
+
+      _ ->
+        {{:resume, :fresh}, %{m | pending: :requested}}
+    end
   end
+
+  defp predict(cmd, _, %{phase: :executing, sub: id} = m, _)
+       when is_binary(id) and
+              cmd in [:progress, :cancelled, :stopped, :invalidated, :failed, :retry] do
+    case cmd do
+      :retry -> {{:retry, 30}, leave(m, :retry_backoff)}
+      :failed -> {{:execution, id, "failed"}, m}
+      :progress -> {{:execution, id, "completed"}, leave(m, :transitioning)}
+      status -> {{:execution, id, Atom.to_string(status)}, leave(m, :failed)}
+    end
+  end
+
+  defp predict(:stop, _, %{phase: :executing} = m, _), do: {:stale_dispatch, leave(m, :stopped)}
+
+  defp predict(:progress, _, %{phase: :retry_backoff} = m, _),
+    do: {:retry, %{m | phase: :awaiting_execution}}
+
+  defp predict(cmd, _, %{phase: :executing, sub: nil} = m, data) when cmd in [:progress, :busy] do
+    case {data.steps[m.cursor].step_type, cmd, m.contention} do
+      {:human_input, _, _} -> {{:human_input, :parked}, leave(m, :stopped)}
+      {:wait_children, :busy, 3} -> {{:wait_children, :retry_entry, 3}, leave(m, :stopped)}
+      {:wait_children, :busy, n} -> {{:wait_children, :retry_entry, n}, %{m | contention: n + 1}}
+      {:wait_children, _, n} -> {{:wait_children, :advance_parent, n}, leave(m, :transitioning)}
+    end
+  end
+
+  defp predict(cmd, _, %{phase: :transitioning} = m, data) when cmd in [:progress, :bad_target] do
+    [target] = data.transitions[m.cursor]
+    target = if cmd == :bad_target, do: "missing", else: target
+    decision = Decision.next_state_decision(target, data)
+
+    next =
+      case data.steps[target] do
+        nil -> :failed
+        %{step_type: t} when t in [:stop, :finish] -> :stopped
+        _ -> :awaiting_execution
+      end
+
+    changes = %{task: %{data.task | current_step_id: target}}
+    {{:advanced, changes, nil, decision}, %{leave(m, next) | cursor: target, contention: 0}}
+  end
+
+  defp predict(_, _, m, _), do: {{:execution, "unknown", "completed"}, m}
+
+  defp leave(m, phase), do: %{m | phase: phase, slot: nil, sub: nil, pending: nil}
 end

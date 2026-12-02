@@ -6,16 +6,13 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Bootstrap do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, Task, TaskRun}
 
-  @spec load({binary(), binary(), binary() | nil, boolean()}) ::
+  @spec load({binary(), binary(), binary() | nil}) ::
           {:ok, FSMData.t()} | {:error, term()}
-  def load({user_id, task_id, task_run_id, dependent?}) do
+  def load({user_id, task_id, task_run_id}) do
     case Repo.get(Task, task_id) do
       nil ->
         Logger.error("[TaskOrchestrator:#{task_id}] Task not found")
         {:error, :task_not_found}
-
-      %Task{completed_at: timestamp} when not is_nil(timestamp) and dependent? ->
-        {:error, :already_completed}
 
       task ->
         with {:ok, task_run_id} <- ensure_task_run_id(task, task_run_id),

@@ -1,19 +1,7 @@
 defmodule Sacrum.Orchestrator.ExecutionDispatcher do
   @moduledoc """
-  Dispatches daemon-backed step executions.
-
-  Creates a StepExecution row in "started" status for the current step with
-  the step's rendered config (see `ExecutionConfig`), and broadcasts a
-  run_step event to the daemon.
-
-  The dispatcher is the single source of StepExecution row creation for
-  llm_inference, structured_inference, and execute steps. A config that cannot
-  be rendered (such as a missing Liquid script reference or an invalid
-  execute script template) fails before any execution row is created.
-  Deterministic route executions are created locally by the route handler. Transitions (advance_to_step, move_to_step) only update
-  current_step_id; daemon-backed execution rows are created at dispatch time.
-
-  Used by the TaskOrchestrator to dispatch workflow steps.
+  Prepares rendered execution changesets, reconciles the TaskRun cursor under
+  lock, and delivers committed attempts to their assigned daemon.
   """
 
   require Logger
@@ -41,139 +29,112 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
 
   @typep handoff :: map() | nil
   @doc """
-  Creates a "started" StepExecution for the current step and broadcasts run_step
-  to the daemon. Route steps are evaluated locally and cannot be dispatched.
-
-  `handoff` is attached to the new row when present (typically supplied by the
-  orchestrator from FSMData after a route step). The `:session` option is the
-  route decision's session directive for an `llm_inference` destination;
-  without one the execution starts a new conversation.
-
-  When the TaskRun cursor is a failed execution of `step`, the new execution
-  is its retry: it carries the failed attempt's handoff and conversation and
-  ignores `handoff` and `:session`.
-
-  With `:reuse_active`, competing callers adopt or replay the current visit.
-  `:execution_id` may preallocate the proposed attempt. An optional `:subscribe`
-  callback receives the actual topic ID before commit or replay, and the caller
-  owns that subscription on success. `failure_owner: :orchestrator` delegates
-  pre-dispatch failure marking to the FSM's failed-state entry.
+  Dispatches a daemon step, marking standalone preparation failures on its run.
+  A failed cursor supplies its handoff and session on retry. With `:reuse_active`,
+  competing callers adopt or replay the current visit.
   """
-  @spec create_and_dispatch(
-          Task.t(),
-          WorkflowStep.t(),
-          TaskRun.t(),
-          map() | nil,
-          keyword()
-        ) ::
+  @spec create_and_dispatch(Task.t(), WorkflowStep.t(), TaskRun.t(), handoff(), keyword()) ::
           {:ok, StepExecution.t()} | {:error, term()}
-  def create_and_dispatch(task, step, task_run, handoff \\ nil, opts \\ []) do
-    opts = Keyword.put_new_lazy(opts, :execution_id, &Ecto.UUID.generate/0)
+  def create_and_dispatch(task, step, run, handoff \\ nil, opts \\ []) do
+    case reserve(task, step, run, handoff, opts) do
+      {:ok, action, execution} ->
+        case deliver(action, task, step, execution, run) do
+          {:failed_run, reason} -> {:error, reason}
+          result -> result
+        end
 
-    with :ok <- validate_dispatch_context(task, step, task_run),
-         :ok <- validate_dispatchable_step(step),
-         :ok <- validate_workflow(task),
-         {:ok, run} <- Lookup.fetch(task_run.id),
-         {:ok, action, execution} <- reserve(task, step, task_run, run, handoff, opts) do
-      deliver(action, task, step, execution, task_run, opts)
-    else
       {:error, reason} = error ->
         Logger.error("[ExecutionDispatcher] create_and_dispatch failed: #{inspect(reason)}")
-        if opts[:failure_owner] != :orchestrator, do: mark_dispatch_failure(task_run.id, reason)
+        mark_dispatch_failure(run.id, reason)
         error
     end
   end
 
-  # Subscribe to the proposed cursor before taking the lock. If another caller
-  # won the visit, discard the proposal and subscribe to the actual cursor
-  # before rechecking its status. Rendering and PubSub stay outside the lock.
-  defp reserve(task, step, snapshot, run, handoff, opts) do
-    cursor = run.latest_step_execution_id && Repo.get(StepExecution, run.latest_step_execution_id)
-    action = dispatch_action(cursor, step.id, snapshot, opts)
-    id = if action == :dispatch, do: opts[:execution_id], else: cursor.id
+  @type action :: :ok | :dispatch | :replay
 
-    prepared =
-      if action == :dispatch, do: prepare_execution(task, step, run, handoff, opts, cursor)
+  @doc "Commits or adopts an attempt. The caller can subscribe to its actual ID before delivery."
+  @spec reserve(Task.t(), WorkflowStep.t(), TaskRun.t(), handoff(), keyword()) ::
+          {:ok, action(), StepExecution.t()} | {:error, term()}
+  def reserve(task, step, snapshot, handoff, opts) do
+    with :ok <- validate_dispatch_context(task, step, snapshot),
+         :ok <- validate_dispatchable_step(step),
+         :ok <- validate_workflow(task),
+         {:ok, run} <- Lookup.fetch(snapshot.id),
+         {:ok, cursor} <- cursor(run) do
+      prepared =
+        if dispatch_action(cursor, step.id, snapshot, opts) == :dispatch do
+          prepare_execution(task, step, run, handoff, opts, cursor)
+        end
 
-    proposal = %{id: id, cursor: cursor, prepared: prepared, run_version: run.updated_at}
-
-    with :ok <- subscribe(opts, id) do
-      case commit_proposal(task, step, snapshot, opts, proposal) do
-        {:ok, %{action: action, execution: execution}} ->
-          {:ok, action, execution}
-
-        {:error, _, {:prepare_again, current}, _} ->
-          unsubscribe(opts, id)
-          reserve(task, step, snapshot, current, handoff, opts)
-
-        {:error, _, reason, _} ->
-          unsubscribe(opts, id)
-          {:error, reason}
+      # A competing reconciler may already have dispatched this step
+      # successfully even when our own proposed configuration failed.
+      if match?({:error, _}, prepared) and !opts[:reuse_active] do
+        prepared
+      else
+        commit(task, step, snapshot, {run.updated_at, cursor, prepared}, opts)
       end
     end
   end
 
-  defp commit_proposal(task, step, snapshot, opts, proposal) do
-    Multi.new()
-    |> Multi.run(:locked_run, fn _, _ ->
-      with {:ok, locked} <- Lookup.fetch_locked(snapshot.id),
-           :ok <- validate_dispatch_context(task, step, locked),
-           do: {:ok, locked}
-    end)
-    |> Multi.merge(fn %{locked_run: locked} ->
-      reconcile(task, step, snapshot, opts, locked, proposal)
-    end)
-    |> Repo.transaction()
-  end
+  defp commit(task, step, snapshot, {version, cursor, prepared}, opts) do
+    multi =
+      Multi.new()
+      |> Multi.run(:locked_run, fn _, _ -> Lookup.fetch_locked(snapshot.id) end)
+      |> Multi.run(:cursor, fn _, %{locked_run: locked} ->
+        with :ok <- validate_dispatch_context(task, step, locked), do: cursor(locked, :locked)
+      end)
+      |> Multi.merge(fn %{locked_run: locked, cursor: current} ->
+        case dispatch_action(current, step.id, snapshot, opts) do
+          :dispatch when cursor == current and version == locked.updated_at ->
+            commit_visit(task, step, locked, prepared, opts)
 
-  defp reconcile(task, step, snapshot, opts, locked, proposal) do
-    current = locked_cursor(locked)
-    action = dispatch_action(current, step.id, snapshot, opts)
+          :dispatch ->
+            Multi.error(Multi.new(), :execution, :stale_dispatch)
 
-    cond do
-      action == :dispatch and fresh?(proposal, locked, current) ->
-        build_dispatch(task, step, opts, locked, proposal.prepared)
+          action ->
+            Multi.new() |> Multi.put(:action, action) |> Multi.put(:execution, current)
+        end
+      end)
 
-      action != :dispatch and current.id == proposal.id ->
-        Multi.new() |> Multi.put(:action, action) |> Multi.put(:execution, current)
-
-      true ->
-        Multi.error(Multi.new(), :execution, {:prepare_again, locked})
+    case Repo.transaction(multi) do
+      {:ok, %{action: action, execution: execution}} -> {:ok, action, execution}
+      {:error, _, reason, _} -> {:error, reason}
     end
   end
 
-  defp fresh?(proposal, locked, current) do
-    proposal.cursor == current and proposal.run_version == locked.updated_at and
-      proposal.prepared != nil
-  end
-
-  defp build_dispatch(task, step, opts, locked, prepared) do
-    with :ok <- validate_current_visit(task, step, opts),
-         {:ok, changeset} <- prepared do
-      commit_dispatch(task, locked, changeset)
+  defp commit_visit(task, step, locked, prepared, opts) do
+    with {:ok, changeset} <- prepared,
+         {:ok, current_task} <- validate_current_visit(task, step, opts) do
+      commit_dispatch(
+        current_task,
+        locked,
+        changeset,
+        Keyword.get_lazy(opts, :now, &DateTime.utc_now/0)
+      )
     else
       {:error, reason} -> Multi.error(Multi.new(), :execution, reason)
     end
   end
 
-  defp subscribe(opts, id) do
-    if subscribe = opts[:subscribe], do: subscribe.(id), else: :ok
-  end
+  defp cursor(run, lock \\ nil)
+  defp cursor(%{latest_step_execution_id: nil}, _lock), do: {:ok, nil}
 
-  defp unsubscribe(opts, id) do
-    if opts[:subscribe], do: ExecutionEvents.unsubscribe(id)
-  end
+  defp cursor(%{latest_step_execution_id: id}, lock) do
+    query = from e in StepExecution, where: e.id == ^id
+    query = if lock, do: from(e in query, lock: "FOR UPDATE"), else: query
 
-  defp locked_cursor(%{latest_step_execution_id: nil}), do: nil
-
-  defp locked_cursor(%{latest_step_execution_id: id}) do
-    Repo.one!(from e in StepExecution, where: e.id == ^id, lock: "FOR UPDATE")
+    case Repo.one(query) do
+      nil -> {:error, :stale_dispatch}
+      current -> {:ok, current}
+    end
   end
 
   defp validate_current_visit(task, step, opts) do
-    if opts[:reuse_active] && Repo.get!(Task, task.id).current_step_id != step.id,
-      do: {:error, :stale_dispatch},
-      else: :ok
+    current = Repo.one(from t in Task, where: t.id == ^task.id, lock: "FOR UPDATE")
+
+    if current && (!opts[:reuse_active] || current.current_step_id == step.id),
+      do: {:ok, current},
+      else: {:error, :stale_dispatch}
   end
 
   defp dispatch_action(cursor, step_id, snapshot, opts) do
@@ -230,20 +191,11 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
       task.user_id != step.user_id ->
         {:error, :step_user_mismatch}
 
-      task.user_id != task_run.user_id ->
-        {:error, :task_run_user_mismatch}
-
-      task.project_id != task_run.project_id ->
-        {:error, :task_run_project_mismatch}
-
-      task.id != task_run.task_id ->
-        {:error, :task_run_task_mismatch}
-
       not TaskRunStatus.stoppable?(task_run.status) ->
         {:error, {:task_run_not_dispatchable, task_run.status}}
 
       true ->
-        :ok
+        Lookup.validate_task(task_run, task)
     end
   end
 
@@ -252,7 +204,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
   # the persisted cursor rather than FSM state so a restart retries the same
   # way.
   defp prepare_execution(task, step, task_run, handoff, opts, cursor) do
-    execution_id = Keyword.fetch!(opts, :execution_id)
+    execution_id = Keyword.get_lazy(opts, :execution_id, &Ecto.UUID.generate/0)
     failed = failed_attempt(cursor, step.id)
     handoff = if failed, do: failed.handoff, else: handoff
 
@@ -260,7 +212,8 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
          {:ok, session} <- entry_session(task_run, step, failed, opts[:session], execution_id) do
       changeset =
         task
-        |> execution_changeset(step, task_run, handoff, model_attrs(config))
+        |> execution_struct(step, task_run, handoff)
+        |> StepExecution.create_changeset(model_attrs(config))
         |> StepExecution.put_config(config)
         |> StepExecution.put_session(Map.put(session, :id, execution_id))
 
@@ -284,7 +237,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
   @spec render_config(Task.t(), WorkflowStep.t(), TaskRun.t(), handoff()) ::
           {:ok, Config.t()} | {:error, term()}
   defp render_config(task, step, task_run, handoff) do
-    execution = execution_struct(task, step, task_run, handoff, %{})
+    execution = execution_struct(task, step, task_run, handoff)
     execution_data = ExecutionHistory.build_execution_data(task, execution, task_run)
     context = PromptContext.build_context(task, execution_data, step, task_run)
 
@@ -293,7 +246,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
     end
   end
 
-  defp commit_dispatch(task, task_run, changeset) do
+  defp commit_dispatch(task, task_run, changeset, now) do
     Multi.new()
     |> Multi.put(:action, :dispatch)
     |> Multi.insert(:execution, changeset)
@@ -303,19 +256,21 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
         latest_step_execution_id: execution.id
       })
     end)
-    |> Multi.update(:task, task_dispatch_changeset(task, DateTime.utc_now()))
+    |> Multi.update(:task, task_dispatch_changeset(task, now))
   end
 
-  defp deliver(:ok, _task, _step, execution, _run, _opts), do: {:ok, execution}
+  @doc "Delivers a committed attempt. A failed_run result has already been persisted atomically."
+  @spec deliver(action(), Task.t(), WorkflowStep.t(), StepExecution.t(), TaskRun.t()) ::
+          {:ok, StepExecution.t()} | {:failed_run, term()} | {:error, term()}
+  def deliver(:ok, _task, _step, execution, _run), do: {:ok, execution}
 
-  defp deliver(_action, task, step, execution, run, opts) do
-    case broadcast_dispatch(task, step, execution, run) do
-      {:ok, _} = ok ->
-        ok
+  def deliver(_action, _task, _step, %{status: status} = execution, _run)
+      when status != "started",
+      do: {:ok, execution}
 
-      {:error, reason} ->
-        unsubscribe(opts, execution.id)
-        fail_delivery(run.id, execution.id, reason)
+  def deliver(action, task, step, execution, run) when action in [:dispatch, :replay] do
+    with {:error, reason} <- broadcast_dispatch(task, step, execution, run) do
+      fail_delivery(run.id, execution.id, reason)
     end
   end
 
@@ -326,8 +281,8 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
       Multi.new()
       |> Multi.run(:run, fn _, _ -> Lookup.fetch_locked(run_id) end)
       |> Multi.merge(fn %{run: run} ->
-        case {TaskRunStatus.stoppable?(run.status), locked_cursor(run)} do
-          {true, %{id: ^execution_id, status: "started"} = execution} ->
+        case {TaskRunStatus.stoppable?(run.status), cursor(run, :locked)} do
+          {true, {:ok, %{id: ^execution_id, status: "started"} = execution}} ->
             Multi.new()
             |> Multi.update(:failed_run, Failure.changeset(run, {:dispatch_failed, reason}, %{}))
             |> Multi.update(
@@ -346,7 +301,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
     case Repo.transaction(multi) do
       {:ok, %{failed_execution: failed}} ->
         ExecutionEvents.broadcast_status_changed(failed)
-        {:error, reason}
+        {:failed_run, reason}
 
       {:error, _, error, _} ->
         {:error, error}
@@ -358,19 +313,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
 
   defp model_attrs(_config), do: %{}
 
-  @spec execution_changeset(Task.t(), WorkflowStep.t(), TaskRun.t(), handoff(), map()) ::
-          Ecto.Changeset.t()
-  defp execution_changeset(task, step, task_run, handoff, overrides) do
-    task
-    |> execution_struct(step, task_run, handoff, overrides)
-    |> StepExecution.create_changeset(execution_attrs(task, step, task_run, handoff, overrides))
-  end
-
-  @spec execution_struct(Task.t(), WorkflowStep.t(), TaskRun.t(), handoff(), map()) ::
-          StepExecution.t()
-  defp execution_struct(task, step, task_run, handoff, overrides) do
-    attrs = execution_attrs(task, step, task_run, handoff, overrides)
-
+  defp execution_struct(task, step, task_run, handoff) do
     %StepExecution{
       user_id: task.user_id,
       project_id: task.project_id,
@@ -380,30 +323,10 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
       step_id: step.id,
       step_name: step.name,
       step_type: step.step_type,
-      status: attrs.status,
-      handoff: attrs[:handoff],
-      output: attrs[:output]
+      harness: step.harness,
+      status: "started",
+      handoff: handoff
     }
-  end
-
-  @spec execution_attrs(Task.t(), WorkflowStep.t(), TaskRun.t(), handoff(), map()) :: map()
-  defp execution_attrs(task, step, task_run, handoff, overrides) do
-    attrs =
-      Map.merge(
-        %{
-          task_id: task.id,
-          task_run_id: task_run.id,
-          workflow_id: task.workflow_id,
-          step_id: step.id,
-          step_name: step.name,
-          step_type: step.step_type,
-          harness: step.harness,
-          status: "started"
-        },
-        overrides
-      )
-
-    if is_map(handoff), do: Map.put(attrs, :handoff, handoff), else: attrs
   end
 
   @spec task_dispatch_changeset(Task.t(), DateTime.t()) :: Ecto.Changeset.t()

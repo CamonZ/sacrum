@@ -13,8 +13,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
   alias Sacrum.Orchestrator.{FSMData, OutputValidator, TaskCompletion, WorkflowGraph}
 
   alias Sacrum.Orchestrator.Routing.{InterWorkflow, RouteAudit, RouteProvenance}
-  alias Sacrum.Orchestrator.TaskCompletion.Commits
-  alias Sacrum.Orchestrator.TaskOrchestrator.{Effects, Transitions}
+  alias Sacrum.Orchestrator.TaskCompletion.{Commits, Decision}
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun, WorkflowStep}
   alias Sacrum.Repo.TaskWorkflows
@@ -22,7 +21,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
   alias Sacrum.TaskRuns.Status
 
   @spec handle_deterministic_route_step(FSMData.t(), WorkflowStep.t(), map()) ::
-          {:next_state, atom(), FSMData.t()} | {:stop, atom(), FSMData.t()}
+          {Decision.decision() | {:error, term()}, FSMData.t(), list()}
   def handle_deterministic_route_step(data, current_step, program) do
     with {:ok, provenance} <- RouteProvenance.resolve(data, current_step),
          {:ok, _run} <- Status.validate_dispatchable(provenance.task_run),
@@ -46,28 +45,22 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
         "[TaskOrchestrator:#{data.task.id}] route decision execution=#{committed.route_execution.id} destination=#{committed.task.current_step_id}"
       )
 
-      {_, data, cleanup} = Transitions.leave(:awaiting_execution, data)
-
       next_data = %{
         WorkflowGraph.install(data, plan.dest_graph)
         | task: committed.task,
           task_run: committed.task_run,
-          slot_id: nil,
           pending_handoff: result.handoff,
           pending_session: RouteAudit.session(result)
       }
 
-      Effects.run(cleanup ++ plan.effects)
-      TaskCompletion.to_fsm_transition(plan.decision, next_data)
+      {plan.decision, next_data, plan.effects}
     else
       {:error, reason} ->
         Logger.error(
           "[TaskOrchestrator:#{data.task.id}] Error in deterministic route transition: #{inspect(reason)}"
         )
 
-        {_, data, cleanup} = Transitions.leave(:failed, data)
-        Effects.run(cleanup)
-        {:next_state, :failed, data}
+        {{:error, reason}, data, []}
     end
   end
 

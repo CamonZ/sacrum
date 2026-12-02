@@ -1,5 +1,6 @@
 defmodule Sacrum.Orchestrator.TaskOrchestrator.Commits do
   @moduledoc "Atomic writes that consume one workflow visit and advance its durable cursor."
+
   import Ecto.Query
   alias Ecto.Multi
   alias Sacrum.Orchestrator.{FSMData, OutputArtifact, WorkflowGraph}
@@ -11,22 +12,24 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Commits do
   alias Sacrum.Repo.{TaskHierarchy, TaskWorkflows}
   alias Sacrum.Routing.SessionDirective
 
-  @dialyzer {:no_opaque, advance: 4, bypass_stop: 3, persist_session: 3}
+  @dialyzer {:no_opaque, advance: 5, bypass_stop: 3, persist_session: 3, consume_visit: 6}
 
-  @spec advance(FSMData.t(), struct(), binary(), Decision.decision()) ::
+  @spec advance(FSMData.t(), struct(), binary(), Decision.decision(), DateTime.t()) ::
           {:ok, map()} | {:error, term()}
-  def advance(data, step, target, decision) do
+  def advance(data, step, target, decision, now \\ DateTime.utc_now()) do
     with :ok <- WorkflowGraph.validate_stop_destination(data, target) do
+      position = TaskWorkflows.position_changeset(data.task, data.steps[target], now)
+
       Multi.new()
-      |> Multi.run(:transition, fn _, _ -> prepare_visit(data, step, decision) end)
-      |> Multi.merge(fn %{transition: changes} -> artifact(data, step, changes) end)
-      |> advance_task(data.task, target)
-      |> Commits.apply_decision(data, decision)
+      |> Multi.run(:locked_run, fn _, _ -> Lookup.fetch_locked(data.task_run_id) end)
+      |> Multi.merge(fn %{locked_run: run} ->
+        Multi.new()
+        |> consume_visit(data, run, step, decision, now)
+        |> Multi.merge(&artifact(data, step, &1))
+        |> Multi.update(:task, position)
+        |> Commits.apply_decision(run, decision, now)
+      end)
       |> transaction()
-      |> case do
-        {:ok, changes} -> {:ok, Map.merge(changes.transition, changes)}
-        error -> error
-      end
     end
   end
 
@@ -45,18 +48,12 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Commits do
     with :ok <- WorkflowGraph.validate_stop_destination(data, target) do
       Multi.new()
       |> persist_session(data, entry_session)
-      |> advance_task(data.task, target)
+      |> Multi.update(
+        :task,
+        TaskWorkflows.position_changeset(data.task, data.steps[target], DateTime.utc_now())
+      )
       |> transaction()
     end
-  end
-
-  @spec advance_task(Multi.t(), struct(), binary()) :: Multi.t()
-  defp advance_task(multi, task, target) do
-    Multi.run(multi, :task, fn repo, _ ->
-      with {:ok, changeset} <-
-             TaskWorkflows.advance_to_step_changeset(task, target, skip_orchestrator_check: true),
-           do: repo.update(changeset)
-    end)
   end
 
   @spec persist_session(Multi.t(), FSMData.t(), map() | nil) :: Multi.t()
@@ -70,29 +67,24 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Commits do
     end)
   end
 
-  defp prepare_visit(data, %{step_type: :wait_children}, decision) do
-    with {:ok, changes} <- WaitChildren.prepare_advance(data, decision),
-         do: complete_waiting(data, changes)
-  end
+  defp consume_visit(multi, data, run, %{step_type: :wait_children}, decision, _now) do
+    multi
+    |> WaitChildren.prepare_advance(data, run, decision)
+    |> Multi.update(:waiting_execution, fn _ ->
+      children = TaskHierarchy.get_children(data.task)
+      output = WaitChildren.snapshot_output(data.task, children)
 
-  defp prepare_visit(data, _, _) do
-    with :ok <- claim_completed_cursor(data), do: {:ok, %{}}
-  end
-
-  defp complete_waiting(%{current_execution: nil}, changes), do: {:ok, changes}
-
-  defp complete_waiting(data, changes) do
-    children = TaskHierarchy.get_children(data.task)
-    output = WaitChildren.snapshot_output(data.task, children)
-
-    update =
       StepExecution.update_changeset(data.current_execution, %{
         status: "completed",
         output: output
       })
+    end)
+  end
 
-    with {:ok, execution} <- Repo.update(update),
-         do: {:ok, Map.put(changes, :waiting_execution, execution)}
+  defp consume_visit(multi, data, run, _step, _decision, now) do
+    Multi.run(multi, :completed_cursor, fn repo, _ ->
+      claim_completed_cursor(repo, data, run, now)
+    end)
   end
 
   defp transaction(multi) do
@@ -102,26 +94,25 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Commits do
     end
   end
 
-  # Consume this exact completion in the transaction that advances the task.
-  # The marker distinguishes subsequent visits even on a self-transition.
-  defp claim_completed_cursor(data) do
-    run = Repo.one!(from r in TaskRun, where: r.id == ^data.task_run_id, lock: "FOR UPDATE")
+  # Consume this exact completion under the run lock, including on self-edges.
+  defp claim_completed_cursor(
+         repo,
+         %{current_execution_id: id} = data,
+         %TaskRun{latest_step_execution_id: id, status: status} = run,
+         now
+       )
+       when is_binary(id) and status in [:queued, :executing] do
+    query =
+      from e in StepExecution,
+        where:
+          e.id == ^id and e.task_run_id == ^run.id and e.step_id == ^data.task.current_step_id and
+            e.status == "completed" and is_nil(e.advanced_at)
 
-    if run.status in [:queued, :executing] and
-         run.latest_step_execution_id == data.current_execution_id do
-      query =
-        from e in StepExecution,
-          where:
-            e.id == ^data.current_execution_id and e.task_run_id == ^run.id and
-              e.step_id == ^data.task.current_step_id and e.status == "completed" and
-              is_nil(e.advanced_at)
-
-      case Repo.update_all(query, set: [advanced_at: DateTime.utc_now()]) do
-        {1, _} -> :ok
-        {0, _} -> {:error, :stale_cursor}
-      end
-    else
-      {:error, :stale_cursor}
+    case repo.update_all(query, set: [advanced_at: now]) do
+      {1, _} -> {:ok, id}
+      {0, _} -> {:error, :stale_cursor}
     end
   end
+
+  defp claim_completed_cursor(_repo, _data, _run, _now), do: {:error, :stale_cursor}
 end

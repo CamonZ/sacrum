@@ -1051,31 +1051,91 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
         assert {:ok, %{id: ^id} = attempt} =
                  ExecutionDispatcher.create_and_dispatch(task, step, run, nil, execution_id: id)
 
-        subscribe = fn ^id ->
-          complete = fn -> Accounts.StepExecutions.update(attempt, %{status: "completed"}) end
+        assert {:ok, :replay, %{id: ^id}} =
+                 ExecutionDispatcher.reserve(task, step, run, nil, reuse_active: true)
 
-          case @ordering do
-            :completion_first ->
-              assert {:ok, %{status: "completed"}} = complete.()
-              Sacrum.Orchestrator.ExecutionEvents.subscribe(id)
+        complete = fn -> Accounts.StepExecutions.update(attempt, %{status: "completed"}) end
 
-            :subscription_first ->
-              :ok = Sacrum.Orchestrator.ExecutionEvents.subscribe(id)
-              assert {:ok, %{status: "completed"}} = complete.()
-              :ok
-          end
-        end
+        case @ordering do
+          :completion_first ->
+            assert {:ok, %{status: "completed"}} = complete.()
 
-        assert {:ok, %{id: ^id, status: "completed"}} =
-                 ExecutionDispatcher.create_and_dispatch(task, step, run, nil,
-                   reuse_active: true,
-                   subscribe: subscribe
-                 )
+            assert {:ok, %{id: ^id, status: "completed"}} =
+                     Sacrum.Orchestrator.ExecutionEvents.subscribe_current(id)
 
-        if @ordering == :subscription_first do
-          assert_received {:step_execution_status_changed, %{id: ^id, status: "completed"}}
+          :subscription_first ->
+            assert {:ok, %{id: ^id, status: "started"}} =
+                     Sacrum.Orchestrator.ExecutionEvents.subscribe_current(id)
+
+            assert {:ok, %{status: "completed"}} = complete.()
+            assert_received {:step_execution_status_changed, %{id: ^id, status: "completed"}}
         end
       end
+    end
+
+    test "a dispatch prepared against an obsolete run returns stale without retrying", ctx do
+      step = create_step(ctx.user, ctx.workflow, %{})
+      task = assign_workflow(create_task(ctx.user, ctx.project), ctx.workflow)
+      run = create_task_run(ctx, task)
+      handler = {__MODULE__, make_ref()}
+      owner = self()
+
+      # Advance the run just after its optimistic read, before taking its lock.
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:sacrum, :repo, :query],
+          fn _, _, %{query: query}, _ ->
+            if self() == owner and String.contains?(query, ~s(FROM "task_runs")) do
+              :telemetry.detach(handler)
+
+              run
+              |> Ecto.Changeset.change(outcome_context: %{"writer" => "concurrent"})
+              |> Sacrum.Repo.update!()
+            end
+          end,
+          nil
+        )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      assert {{:error, :stale_dispatch}, queries} =
+               Sacrum.QueryCounter.capture(fn ->
+                 ExecutionDispatcher.reserve(task, step, run, nil, reuse_active: true)
+               end)
+
+      assert Enum.count(
+               queries,
+               &(String.contains?(&1, ~s(FROM "task_runs")) and
+                   String.contains?(&1, "FOR UPDATE"))
+             ) == 1
+
+      assert %{status: :queued, latest_step_execution_id: nil} = Sacrum.Repo.reload!(run)
+      refute Sacrum.Repo.get_by(Sacrum.Repo.Schemas.StepExecution, task_run_id: run.id)
+    end
+
+    test "a preallocated attempt and the task's first start timestamp survive redispatch", ctx do
+      step = create_step(ctx.user, ctx.workflow, %{})
+      task = assign_workflow(create_task(ctx.user, ctx.project), ctx.workflow)
+      run = create_task_run(ctx, task)
+      id = Ecto.UUID.generate()
+      first_start = ~U[2025-01-02 03:04:05.000000Z]
+
+      assert {:ok, :dispatch, %{id: ^id} = attempt} =
+               ExecutionDispatcher.reserve(task, step, run, nil,
+                 execution_id: id,
+                 now: first_start
+               )
+
+      assert {:ok, _} = Accounts.StepExecutions.update(attempt, %{status: "completed"})
+
+      assert {:ok, :dispatch, second} =
+               ExecutionDispatcher.reserve(task, step, run, nil,
+                 now: DateTime.add(first_start, 60)
+               )
+
+      assert second.id != id
+      assert Sacrum.Repo.reload!(task).started_at == first_start
     end
 
     test "failed delivery commits the failed run and execution before notifying observers", ctx do

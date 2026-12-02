@@ -58,6 +58,15 @@ defmodule Sacrum.Orchestrator.TaskRuns.RootTest do
     assert task_run.max_concurrency == nil
   end
 
+  test "admission rechecks completion under lock when a dependent notification is delayed" do
+    user = create_user()
+    {_project, stale} = create_task(user)
+    Repo.update!(Ecto.Changeset.change(stale, completed_at: DateTime.utc_now()))
+
+    assert {:error, :task_already_completed} = Root.get_or_create(stale)
+    refute Repo.exists?(from r in Sacrum.Repo.Schemas.TaskRun, where: r.task_id == ^stale.id)
+  end
+
   test "get_or_create persists the root concurrency limit" do
     user = create_user()
     {_project, task} = create_task(user)
