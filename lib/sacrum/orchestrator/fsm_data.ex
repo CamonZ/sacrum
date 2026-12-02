@@ -42,7 +42,7 @@ defmodule Sacrum.Orchestrator.FSMData do
           workflow: Workflow.t() | nil,
           steps: %{optional(binary()) => WorkflowStep.t()},
           transitions: %{optional(binary()) => [binary()]},
-          transition_sessions: %{optional({binary(), binary()}) => map()},
+          transition_sessions: %{optional({binary(), binary()}) => SessionDirective.resolved()},
           current_execution_id: binary() | nil,
           current_execution: StepExecution.t() | nil,
           slot_id: integer() | nil,

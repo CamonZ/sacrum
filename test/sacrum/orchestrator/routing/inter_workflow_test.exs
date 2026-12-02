@@ -7,19 +7,12 @@ defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
       create_project: 1,
       create_workflow: 2,
       create_step: 3,
-      create_workflow: 3,
-      create_task: 3
+      create_workflow: 3
     ]
-
-  import Ecto.Query
-  import Phoenix.ChannelTest
 
   alias Sacrum.Accounts
   alias Sacrum.Orchestrator.Routing.InterWorkflow
   alias Sacrum.Repo
-  alias Sacrum.Repo.Schemas.WorkflowStep
-
-  @endpoint SacrumWeb.Endpoint
 
   # ===== Setup helpers =====
 
@@ -35,24 +28,6 @@ defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
       Accounts.WorkflowTransitions.insert(user.id, Map.merge(default_attrs, attrs))
 
     transition
-  end
-
-  defp create_step_transition(user, from_step, to_step) do
-    {:ok, transition} =
-      Accounts.StepTransitions.insert(user.id, %{
-        "from_step_id" => from_step.id,
-        "to_step_id" => to_step.id,
-        "project_id" => from_step.project_id
-      })
-
-    transition
-  end
-
-  defp setup_channel(user, project) do
-    {:ok, token, _api_token} = Sacrum.Auth.create_api_token(user, %{name: "test token"})
-    {:ok, socket} = connect(SacrumWeb.UserSocket, %{"token" => token})
-    {:ok, _reply, socket} = subscribe_and_join(socket, "project:#{project.id}")
-    socket
   end
 
   # ===== Tests =====
@@ -113,7 +88,7 @@ defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
     end
   end
 
-  describe "validate_workflow_transition_exists/2" do
+  describe "fetch_workflow_transition/2" do
     test "returns ok when transition exists" do
       user = create_user()
       project = create_project(user)
@@ -121,9 +96,9 @@ defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
       to_workflow = create_workflow(user, project, %{"name" => "To Workflow"})
       create_workflow_transition(user, from_workflow, to_workflow)
 
-      result = InterWorkflow.validate_workflow_transition_exists(from_workflow.id, to_workflow.id)
+      result = InterWorkflow.fetch_workflow_transition(from_workflow.id, to_workflow.id)
 
-      assert result == :ok
+      assert {:ok, %{target_step_id: nil}} = result
     end
 
     test "returns error when transition does not exist" do
@@ -132,13 +107,13 @@ defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
       from_workflow = create_workflow(user, project, %{"name" => "From Workflow"})
       to_workflow = create_workflow(user, project, %{"name" => "To Workflow"})
 
-      result = InterWorkflow.validate_workflow_transition_exists(from_workflow.id, to_workflow.id)
+      result = InterWorkflow.fetch_workflow_transition(from_workflow.id, to_workflow.id)
 
       assert result == {:error, :no_workflow_transition}
     end
   end
 
-  describe "get_target_step_for_workflow_transition/2" do
+  describe "workflow transition targets" do
     test "returns target_step_id when transition has explicit target" do
       user = create_user()
       project = create_project(user)
@@ -151,11 +126,10 @@ defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
           "target_step_id" => target_step.id
         })
 
-      data = %{task: %{workflow_id: from_workflow.id}}
+      result = InterWorkflow.fetch_workflow_transition(from_workflow.id, to_workflow.id)
 
-      result = InterWorkflow.get_target_step_for_workflow_transition(data, to_workflow.id)
-
-      assert result == target_step.id
+      assert {:ok, transition} = result
+      assert transition.target_step_id == target_step.id
     end
 
     test "returns nil when transition has no explicit target" do
@@ -166,11 +140,9 @@ defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
 
       create_workflow_transition(user, from_workflow, to_workflow)
 
-      data = %{task: %{workflow_id: from_workflow.id}}
+      result = InterWorkflow.fetch_workflow_transition(from_workflow.id, to_workflow.id)
 
-      result = InterWorkflow.get_target_step_for_workflow_transition(data, to_workflow.id)
-
-      assert result == nil
+      assert {:ok, %{target_step_id: nil}} = result
     end
   end
 
@@ -181,7 +153,8 @@ defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
       workflow = create_workflow(user, project)
       target_step = create_step(user, workflow, %{"name" => "target"})
 
-      result = InterWorkflow.resolve_target_step(workflow, target_step.id)
+      result =
+        InterWorkflow.resolve_target_step(Repo.preload(workflow, :workflow_steps), target_step.id)
 
       assert {:ok, step} = result
       assert step.id == target_step.id
@@ -195,7 +168,7 @@ defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
       # Use a valid UUID that doesn't exist
       fake_id = Ecto.UUID.generate()
 
-      result = InterWorkflow.resolve_target_step(workflow, fake_id)
+      result = InterWorkflow.resolve_target_step(Repo.preload(workflow, :workflow_steps), fake_id)
 
       assert result == {:error, :target_step_not_found}
     end
@@ -261,337 +234,5 @@ defmodule Sacrum.Orchestrator.Routing.InterWorkflowTest do
 
       assert result == {:error, :initial_step_not_found}
     end
-  end
-
-  describe "assign_destination_workflow/4" do
-    test "updates task and creates entered execution for inter-workflow routing" do
-      user = create_user()
-      project = create_project(user)
-      from_workflow = create_workflow(user, project, %{"name" => "From"})
-      to_workflow = create_workflow(user, project, %{"name" => "To"})
-
-      from_step = create_step(user, from_workflow, %{"name" => "from_step"})
-      to_step = create_step(user, to_workflow, %{"name" => "to_step"})
-
-      task = create_task(user, project, from_workflow)
-
-      {:ok, task} =
-        Repo.update(Ecto.Changeset.change(task, %{current_step_id: from_step.id}))
-
-      handoff = %{"key" => "value"}
-
-      result = InterWorkflow.assign_destination_workflow(task, to_workflow, to_step.id, handoff)
-
-      assert {:ok, updated_task} = result
-      assert updated_task.workflow_id == to_workflow.id
-      assert updated_task.current_step_id == to_step.id
-    end
-
-    test "does not create a StepExecution row at routing time" do
-      user = create_user()
-      project = create_project(user)
-      from_workflow = create_workflow(user, project, %{"name" => "From"})
-      to_workflow = create_workflow(user, project, %{"name" => "To"})
-
-      from_step = create_step(user, from_workflow, %{"name" => "from_step"})
-      to_step = create_step(user, to_workflow, %{"name" => "to_step"})
-
-      task = create_task(user, project, from_workflow)
-
-      {:ok, task} =
-        Repo.update(Ecto.Changeset.change(task, %{current_step_id: from_step.id}))
-
-      handoff = %{"key" => "value"}
-
-      {:ok, updated_task} =
-        InterWorkflow.assign_destination_workflow(task, to_workflow, to_step.id, handoff)
-
-      assert updated_task.workflow_id == to_workflow.id
-      assert updated_task.current_step_id == to_step.id
-
-      execution_count =
-        from(e in Sacrum.Repo.Schemas.StepExecution,
-          where:
-            e.task_id == ^task.id and
-              e.workflow_id == ^to_workflow.id and
-              e.step_id == ^to_step.id
-        )
-        |> Repo.aggregate(:count)
-
-      assert execution_count == 0
-    end
-
-    test "resolves to initial step when target_step_id is nil" do
-      user = create_user()
-      project = create_project(user)
-      from_workflow = create_workflow(user, project, %{"name" => "From"})
-      to_workflow = create_workflow(user, project, %{"name" => "To"})
-
-      from_step = create_step(user, from_workflow, %{"name" => "from_step"})
-      initial_step = create_step(user, to_workflow, %{"name" => "initial", "step_order" => 1})
-
-      {:ok, to_workflow} =
-        Accounts.Workflows.update(to_workflow, %{initial_step_id: initial_step.id})
-
-      task = create_task(user, project, from_workflow)
-
-      {:ok, task} =
-        Repo.update(Ecto.Changeset.change(task, %{current_step_id: from_step.id}))
-
-      result = InterWorkflow.assign_destination_workflow(task, to_workflow, nil, nil)
-
-      assert {:ok, updated_task} = result
-      assert updated_task.current_step_id == initial_step.id
-    end
-  end
-
-  describe "handle_inter_workflow_routing/3" do
-    test "routes task to destination workflow when all validations pass" do
-      user = create_user()
-      project = create_project(user)
-      from_workflow = create_workflow(user, project, %{"name" => "From"})
-      to_workflow = create_workflow(user, project, %{"name" => "To"})
-
-      from_step = create_step(user, from_workflow, %{"name" => "from_step"})
-      to_step = create_step(user, to_workflow, %{"name" => "to_step"})
-
-      create_workflow_transition(user, from_workflow, to_workflow, %{
-        "target_step_id" => to_step.id
-      })
-
-      task = create_task(user, project, from_workflow)
-
-      {:ok, task} =
-        Repo.update(Ecto.Changeset.change(task, %{current_step_id: from_step.id}))
-
-      {:ok, prior} =
-        Accounts.StepExecutions.insert(user.id, %{
-          task_id: task.id,
-          workflow_id: to_workflow.id,
-          project_id: project.id,
-          step_id: to_step.id,
-          step_name: to_step.name,
-          status: "invalidated"
-        })
-
-      data = %{
-        task: task,
-        project_id: project.id,
-        user_id: user.id
-      }
-
-      result = InterWorkflow.handle_inter_workflow_routing(data, to_workflow.id, nil)
-
-      assert {:ok, updated_task} = result
-      assert updated_task.workflow_id == to_workflow.id
-      assert updated_task.current_step_id == to_step.id
-      assert Repo.reload!(prior) == prior
-    end
-
-    test "returns error when destination workflow validation fails" do
-      user = create_user()
-      project = create_project(user)
-      from_workflow = create_workflow(user, project, %{"name" => "From"})
-      _step = create_step(user, from_workflow, %{"name" => "step1"})
-
-      task = create_task(user, project, from_workflow)
-
-      data = %{
-        task: task,
-        project_id: project.id,
-        user_id: user.id
-      }
-
-      # Use a valid UUID that doesn't exist
-      fake_id = Ecto.UUID.generate()
-
-      result = InterWorkflow.handle_inter_workflow_routing(data, fake_id, nil)
-
-      assert {:error, :destination_workflow_not_found} = result
-    end
-
-    test "moves the task and fails the continuation when the destination graph is invalid" do
-      user = create_user()
-      project = create_project(user)
-      from_workflow = create_workflow(user, project, %{"name" => "From"})
-      to_workflow = create_workflow(user, project, %{"name" => "To"})
-
-      from_step = create_step(user, from_workflow, %{"name" => "from_step"})
-
-      predecessor =
-        create_step(user, to_workflow, %{
-          "name" => "predecessor",
-          "config" => %{"output_schema" => predecessor_schema(["approved"])}
-        })
-
-      destination = create_step(user, to_workflow, %{"name" => "destination", "step_order" => 2})
-
-      route =
-        create_step(user, to_workflow, %{
-          "name" => "route",
-          "step_order" => 3,
-          "step_type" => "route",
-          "config" => %{"route_config" => route_config(destination.id)}
-        })
-
-      create_step_transition(user, predecessor, route)
-      create_step_transition(user, route, destination)
-
-      create_workflow_transition(user, from_workflow, to_workflow, %{
-        "target_step_id" => predecessor.id
-      })
-
-      task = create_task(user, project, from_workflow)
-
-      {:ok, task} =
-        Repo.update(Ecto.Changeset.change(task, %{current_step_id: from_step.id}))
-
-      Repo.update_all(
-        from(step in WorkflowStep,
-          where: step.id == ^predecessor.id,
-          update: [
-            set: [config: fragment("jsonb_set(?, '{output_schema}', 'null')", step.config)]
-          ]
-        ),
-        []
-      )
-
-      data = %{task: task, project_id: project.id, user_id: user.id}
-
-      # The move itself is a task-row update; graph validity is enforced by
-      # the validated snapshot load in the continuation, which fails the run
-      # before any execution happens in the destination workflow.
-      assert {:ok, moved_task} =
-               InterWorkflow.handle_inter_workflow_routing(data, to_workflow.id, nil)
-
-      assert moved_task.workflow_id == to_workflow.id
-
-      fsm_data = %Sacrum.Orchestrator.FSMData{
-        user_id: user.id,
-        project_id: project.id,
-        task: moved_task
-      }
-
-      assert {:next_state, :failed, _failed_data} =
-               InterWorkflow.handle_inter_route_continuation(
-                 fsm_data,
-                 task.id,
-                 moved_task
-               )
-    end
-  end
-
-  describe "inter-workflow routing broadcasts" do
-    test "does not emit inline broadcasts after successful routing" do
-      user = create_user()
-      project = create_project(user)
-
-      from_workflow = create_workflow(user, project, %{"name" => "From"})
-      to_workflow = create_workflow(user, project, %{"name" => "To"})
-
-      from_step = create_step(user, from_workflow, %{"name" => "from_step"})
-      to_step = create_step(user, to_workflow, %{"name" => "to_step"})
-
-      create_workflow_transition(user, from_workflow, to_workflow, %{
-        "target_step_id" => to_step.id
-      })
-
-      task = create_task(user, project, from_workflow)
-
-      {:ok, task} =
-        Repo.update(Ecto.Changeset.change(task, %{current_step_id: from_step.id}))
-
-      setup_channel(user, project)
-
-      data = %{
-        task: task,
-        project_id: project.id,
-        user_id: user.id
-      }
-
-      assert {:ok, updated_task} =
-               InterWorkflow.handle_inter_workflow_routing(data, to_workflow.id, nil)
-
-      # Per ticket constraint, routing helpers do NOT create StepExecution rows.
-      assert updated_task.workflow_id == to_workflow.id
-      assert updated_task.current_step_id == to_step.id
-      refute_broadcast "task_updated", _
-      refute_broadcast "task_step_changed", _
-      refute_broadcast "step_execution_created", _execution_payload
-    end
-
-    test "does not broadcast on failed validation (no transition)" do
-      user = create_user()
-      project = create_project(user)
-
-      from_workflow = create_workflow(user, project, %{"name" => "From"})
-      to_workflow = create_workflow(user, project, %{"name" => "To"})
-
-      from_step = create_step(user, from_workflow, %{"name" => "from_step"})
-
-      task = create_task(user, project, from_workflow)
-
-      {:ok, task} =
-        Repo.update(Ecto.Changeset.change(task, %{current_step_id: from_step.id}))
-
-      setup_channel(user, project)
-
-      data = %{
-        task: task,
-        project_id: project.id,
-        user_id: user.id
-      }
-
-      assert {:error, :no_workflow_transition} =
-               InterWorkflow.handle_inter_workflow_routing(data, to_workflow.id, nil)
-
-      refute_broadcast "task_updated", _
-      refute_broadcast "step_execution_created", _
-    end
-  end
-
-  defp route_config(destination_id) do
-    %{
-      "version" => 1,
-      "match_policy" => "exactly_one",
-      "rules" => [
-        %{
-          "id" => "approved",
-          "when" => %{
-            "ref" => "previous_output.route.result",
-            "op" => "eq",
-            "value" => "approved"
-          },
-          "transition" => %{"type" => "intra_workflow", "step_id" => destination_id}
-        }
-      ],
-      "default" => %{
-        "transition" => %{"type" => "intra_workflow", "step_id" => destination_id}
-      }
-    }
-  end
-
-  defp predecessor_schema(result_values) do
-    %{
-      "type" => "object",
-      "properties" => %{
-        "route" => %{
-          "type" => "object",
-          "additionalProperties" => false,
-          "required" => ["result", "handoff"],
-          "properties" => %{
-            "result" => %{"type" => "string", "enum" => result_values},
-            "handoff" => %{
-              "type" => "object",
-              "additionalProperties" => false,
-              "required" => [],
-              "properties" => %{}
-            }
-          }
-        }
-      },
-      "required" => ["route"],
-      "additionalProperties" => false
-    }
   end
 end

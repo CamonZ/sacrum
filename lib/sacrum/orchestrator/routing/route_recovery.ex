@@ -8,9 +8,8 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecovery do
   cursor supplies the session directive of the step transition from the
   cursor's step to the current step, if it carries one.
 
-  Recovery is opportunistic: a missing run or cursor leaves FSM data
-  unchanged. It fails only when a deterministic audit's recorded destination
-  disagrees with the task position from the same transaction.
+  An empty cursor leaves FSM data unchanged. Missing runs and invalid audits
+  propagate their failure reason.
   """
 
   alias Sacrum.Orchestrator.Routing.{RouteAudit, RouteProvenance}
@@ -18,7 +17,13 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecovery do
 
   alias Sacrum.Routing.SessionDirective
 
-  @type error :: :route_recovery_inconsistent | SessionDirective.invalid()
+  @type error ::
+          RouteProvenance.error()
+          | Jason.DecodeError.t()
+          | :invalid_transition_result
+          | :route_destination_mismatch
+          | :invalid_route_handoff
+          | SessionDirective.invalid()
 
   @doc """
   Returns FSM data with the persisted handoff and session directive when the
@@ -26,8 +31,6 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecovery do
   step transition's session directive when it is another completed step.
   """
   @spec restore(map()) :: {:ok, map()} | {:error, error()}
-  def restore(%{task_run_id: nil} = data), do: {:ok, data}
-
   def restore(data) do
     case RouteProvenance.fetch_completed_cursor(data) do
       {:ok, {_task_run, execution}} ->
@@ -35,8 +38,15 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecovery do
           do: restore_deterministic(data, execution),
           else: restore_transition_session(data, execution)
 
-      {:error, _reason} ->
+      {:error, reason}
+      when reason in [
+             :route_provenance_missing_cursor,
+             :route_provenance_cursor_execution_not_found
+           ] ->
         {:ok, data}
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -54,7 +64,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecovery do
   defp restore_deterministic(data, execution) do
     with :ok <- validate_destination(execution, data.task),
          {:ok, handoff} <- fetch_handoff(execution),
-         {:ok, session} <- SessionDirective.parse(fetch_session(execution)) do
+         {:ok, session} <- RouteAudit.extract_session(execution) do
       {:ok, %{data | pending_handoff: handoff, pending_session: session}}
     end
   end
@@ -62,33 +72,26 @@ defmodule Sacrum.Orchestrator.Routing.RouteRecovery do
   defp fetch_handoff(%{handoff: handoff}) when is_map(handoff) or is_nil(handoff),
     do: {:ok, handoff}
 
-  defp fetch_handoff(_execution), do: {:error, :route_recovery_inconsistent}
-
-  defp fetch_session(%{context: %{"route" => %{"session" => session}}}),
-    do: session
-
-  defp fetch_session(_execution), do: nil
+  defp fetch_handoff(_execution), do: {:error, :invalid_route_handoff}
 
   defp validate_destination(execution, task) do
-    with {:ok, %{"dest_id" => destination, "transition_type" => transition_type}} <-
-           decode_transition_result(execution.transition_result),
-         true <- destination_matches_task?(transition_type, destination, execution, task) do
-      :ok
-    else
-      _ -> {:error, :route_recovery_inconsistent}
+    with {:ok, destination} <-
+           RouteAudit.decode_transition_result(execution.transition_result) do
+      if destination_matches_task?(destination, execution, task),
+        do: :ok,
+        else: {:error, :route_destination_mismatch}
     end
   end
 
-  defp decode_transition_result(result) when is_binary(result), do: Jason.decode(result)
-  defp decode_transition_result(_result), do: {:error, :invalid_transition_result}
-
-  defp destination_matches_task?("intra_workflow", destination, execution, task) do
+  defp destination_matches_task?(%{type: :intra_workflow, step_id: destination}, execution, task) do
     destination == task.current_step_id and execution.workflow_id == task.workflow_id
   end
 
-  defp destination_matches_task?("inter_workflow", destination, _execution, task) do
+  defp destination_matches_task?(
+         %{type: :inter_workflow, workflow_id: destination},
+         _execution,
+         task
+       ) do
     destination == task.workflow_id
   end
-
-  defp destination_matches_task?(_transition_type, _destination, _execution, _task), do: false
 end

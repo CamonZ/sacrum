@@ -121,14 +121,17 @@ defmodule Sacrum.Repo.TaskWorkflows do
     with :ok <- maybe_check_orchestrator(task.id, opts),
          {:ok, target_step} <- get_workflow_step(task.workflow_id, step_id),
          :ok <- maybe_validate_transition(task, target_step, mode) do
-      changeset =
-        task
-        |> Ecto.Changeset.change(%{current_step_id: target_step.id})
-        |> maybe_put_completed_at(target_step)
-        |> Status.put_status()
-
-      {:ok, changeset}
+      {:ok, position_changeset(task, target_step, DateTime.utc_now())}
     end
+  end
+
+  @doc "Moves a task to an already validated workflow step, applying terminal position semantics."
+  @spec position_changeset(Task.t(), WorkflowStep.t(), DateTime.t()) :: Ecto.Changeset.t()
+  def position_changeset(task, step, now) do
+    task
+    |> Task.assign_workflow_changeset(step.workflow_id, step.id)
+    |> maybe_put_completed_at(step, now)
+    |> Status.put_status()
   end
 
   defp maybe_validate_transition(%Task{current_step_id: from_id}, %WorkflowStep{id: to_id},
@@ -210,17 +213,20 @@ defmodule Sacrum.Repo.TaskWorkflows do
   The change is idempotent and depends only on the step type.
   """
   @spec maybe_put_completed_at(Ecto.Changeset.t(), WorkflowStep.t()) :: Ecto.Changeset.t()
-  def maybe_put_completed_at(changeset, %WorkflowStep{step_type: :finish}) do
+  def maybe_put_completed_at(changeset, step),
+    do: maybe_put_completed_at(changeset, step, DateTime.utc_now())
+
+  defp maybe_put_completed_at(changeset, %WorkflowStep{step_type: :finish}, now) do
     task = Ecto.Changeset.apply_changes(changeset)
 
     if is_nil(task.completed_at) do
-      Ecto.Changeset.put_change(changeset, :completed_at, DateTime.utc_now())
+      Ecto.Changeset.put_change(changeset, :completed_at, now)
     else
       changeset
     end
   end
 
-  def maybe_put_completed_at(changeset, _step), do: changeset
+  defp maybe_put_completed_at(changeset, _step, _now), do: changeset
 
   @spec task_workflow_changeset(Task.t(), String.t() | nil, String.t() | nil) ::
           Ecto.Changeset.t()

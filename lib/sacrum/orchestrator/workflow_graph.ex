@@ -2,10 +2,9 @@ defmodule Sacrum.Orchestrator.WorkflowGraph do
   @moduledoc """
   Load and query the workflow graph a TaskRun walks.
 
-  `load_validated_workflow_and_graph/2` is the single load/validate boundary
-  for TaskRun entry (new, resumed, and inter-workflow hops): authorize the
-  workflow, load one support snapshot, prove that workflow's routes against
-  it, and derive the FSM lookup maps from the same snapshot.
+  TaskRun entry and workflow hops load one support snapshot after authorizing
+  the workflow. The snapshot supplies both route validation and the lookup
+  maps used for routing.
   """
 
   alias Sacrum.Accounts
@@ -14,23 +13,45 @@ defmodule Sacrum.Orchestrator.WorkflowGraph do
   alias Sacrum.Repo.Schemas.{Task, Workflow, WorkflowStep}
   alias Sacrum.Routing.{RouteValidator, SessionDirective}
 
+  @enforce_keys [:workflow, :steps, :transitions, :transition_sessions]
+  defstruct @enforce_keys
+
+  @type t :: %__MODULE__{
+          workflow: Workflow.t(),
+          steps: %{optional(binary()) => WorkflowStep.t()},
+          transitions: %{optional(binary()) => [binary()]},
+          transition_sessions: %{optional({binary(), binary()}) => SessionDirective.resolved()}
+        }
+
+  @spec from_fsm_data(FSMData.t()) :: t()
+  def from_fsm_data(data), do: struct!(__MODULE__, Map.take(data, @enforce_keys))
+
+  @spec install(FSMData.t(), t()) :: FSMData.t()
+  def install(data, graph), do: Map.merge(data, Map.from_struct(graph))
+
   @doc """
   Load a workflow and the step/transition maps the FSM walks.
 
   The maps come from the snapshot that was just validated, not from a
   second topology load. A hop to a different workflow is a new call.
-  `transition_sessions` holds the persisted session directive of each edge
+  `transition_sessions` holds the resolved session directive of each edge
   that carries one, keyed by `{from_step_id, to_step_id}`.
   """
   @spec load_validated_workflow_and_graph(binary(), Task.t()) ::
-          {:ok, any(), map(), map(), map()} | {:error, term()}
+          {:ok, t()} | {:error, term()}
   def load_validated_workflow_and_graph(user_id, task) do
     with {:ok, workflow} <-
-           Accounts.Workflows.get_by(user_id, conditions: [id: task.workflow_id]),
-         {:ok, snapshot} <- RouteValidation.load_snapshot(workflow.id),
+           Accounts.Workflows.get_by(user_id, conditions: [id: task.workflow_id]) do
+      load(workflow)
+    end
+  end
+
+  @doc "Validates and loads the graph of an already authorized workflow."
+  @spec load(Workflow.t()) :: {:ok, t()} | {:error, term()}
+  def load(%Workflow{} = workflow) do
+    with {:ok, snapshot} <- RouteValidation.load_snapshot(workflow.id),
          :ok <- RouteValidator.validate_snapshot(snapshot, [workflow.id]) do
-      {steps, transitions, transition_sessions} = owner_graph(snapshot, workflow)
-      {:ok, workflow, steps, transitions, transition_sessions}
+      owner_graph(snapshot, workflow)
     end
   end
 
@@ -43,7 +64,11 @@ defmodule Sacrum.Orchestrator.WorkflowGraph do
           {:ok, WorkflowStep.t()} | {:error, atom()}
   def get_current_step(%{task: %{current_step_id: nil}}), do: {:error, :no_current_step}
 
-  def get_current_step(%{task: %{current_step_id: step_id}, steps: steps}) do
+  def get_current_step(%{task: %{current_step_id: step_id}} = data), do: fetch_step(data, step_id)
+
+  @spec fetch_step(t() | FSMData.t(), binary()) ::
+          {:ok, WorkflowStep.t()} | {:error, :step_not_found}
+  def fetch_step(%{steps: steps}, step_id) do
     case Map.fetch(steps, step_id) do
       {:ok, step} -> {:ok, step}
       :error -> {:error, :step_not_found}
@@ -53,21 +78,22 @@ defmodule Sacrum.Orchestrator.WorkflowGraph do
   @doc """
   Get outgoing transitions for a step. Returns a list of destination step IDs.
   """
-  @spec get_outgoing_transitions(FSMData.t(), binary()) :: [binary()]
+  @spec get_outgoing_transitions(t() | FSMData.t(), binary()) :: [binary()]
   def get_outgoing_transitions(data, from_step_id) do
     Map.get(data.transitions, from_step_id, [])
   end
 
+  @spec transition_exists?(t() | FSMData.t(), binary(), binary()) :: boolean()
+  def transition_exists?(data, from, to), do: to in get_outgoing_transitions(data, from)
+
   @doc """
   The session directive the `from_step_id -> to_step_id` edge enters its
-  destination with. Returns a parsed directive or nil, or a validation error.
+  destination with. Returns the directive resolved at graph load time, or nil.
   """
-  @spec transition_session(FSMData.t(), binary(), binary()) ::
-          {:ok, SessionDirective.resolved() | nil} | {:error, SessionDirective.invalid()}
+  @spec transition_session(t() | FSMData.t(), binary(), binary()) ::
+          {:ok, SessionDirective.resolved() | nil}
   def transition_session(data, from_step_id, to_step_id) do
-    data.transition_sessions
-    |> Map.get({from_step_id, to_step_id})
-    |> SessionDirective.from_edge(to_step_id)
+    {:ok, Map.get(data.transition_sessions, {from_step_id, to_step_id})}
   end
 
   @doc """
@@ -86,8 +112,9 @@ defmodule Sacrum.Orchestrator.WorkflowGraph do
   Stop steps are run boundaries and therefore must have exactly one outgoing
   transition so that the next TaskRun has an unambiguous continuation.
   """
-  @spec validate_stop_destination(FSMData.t(), binary()) ::
-          :ok | {:error, :no_outgoing_transitions | :multiple_outgoing_transitions}
+  @spec validate_stop_destination(t() | FSMData.t(), binary()) ::
+          :ok
+          | {:error, :step_not_found | :no_outgoing_transitions | :multiple_outgoing_transitions}
   def validate_stop_destination(data, step_id) do
     case Map.get(data.steps, step_id) do
       %WorkflowStep{step_type: :stop} ->
@@ -99,6 +126,9 @@ defmodule Sacrum.Orchestrator.WorkflowGraph do
           {:error, reason} -> {:error, reason}
         end
 
+      nil ->
+        {:error, :step_not_found}
+
       _step ->
         :ok
     end
@@ -106,23 +136,40 @@ defmodule Sacrum.Orchestrator.WorkflowGraph do
 
   defp owner_graph(snapshot, %Workflow{} = workflow) do
     steps =
-      snapshot.steps
-      |> Enum.filter(fn {_id, step} -> step.workflow_id == workflow.id end)
-      |> Enum.map(fn {id, step} -> {id, %{step | workflow: workflow}} end)
-      |> Map.new()
+      for {id, step} <- snapshot.steps,
+          step.workflow_id == workflow.id,
+          into: %{},
+          do: {id, %{step | workflow: workflow}}
 
     transitions =
       Map.new(steps, fn {id, _step} ->
         {id, Enum.map(Map.get(snapshot.step_edges, id, []), & &1.to_step_id)}
       end)
 
-    transition_sessions =
+    session_edges =
       for {id, _step} <- steps,
           edge <- Map.get(snapshot.step_edges, id, []),
           not is_nil(edge.session),
-          into: %{},
-          do: {{edge.from_step_id, edge.to_step_id}, edge.session}
+          do: edge
 
-    {steps, transitions, transition_sessions}
+    with {:ok, sessions} <- Enum.reduce_while(session_edges, {:ok, %{}}, &decode_session/2) do
+      {:ok,
+       %__MODULE__{
+         workflow: %{workflow | workflow_steps: Map.values(steps)},
+         steps: steps,
+         transitions: transitions,
+         transition_sessions: sessions
+       }}
+    end
+  end
+
+  defp decode_session(edge, {:ok, sessions}) do
+    case SessionDirective.from_edge(edge.session, edge.to_step_id) do
+      {:ok, directive} ->
+        {:cont, {:ok, Map.put(sessions, {edge.from_step_id, edge.to_step_id}, directive)}}
+
+      {:error, _} = error ->
+        {:halt, error}
+    end
   end
 end

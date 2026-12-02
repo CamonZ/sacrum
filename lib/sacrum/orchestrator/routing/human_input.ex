@@ -253,17 +253,7 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
   # Completed visits of this step by the task, plus the one being entered.
   @spec visit_count(Task.t(), WorkflowStep.t()) :: pos_integer()
   defp visit_count(task, step) do
-    completed =
-      Repo.one(
-        from(e in StepExecution,
-          where:
-            e.user_id == ^task.user_id and e.project_id == ^task.project_id and
-              e.task_id == ^task.id and e.step_id == ^step.id and e.status == "completed",
-          select: count(e.id)
-        )
-      )
-
-    completed + 1
+    Repo.aggregate(Repo.StepExecutions.completed_visits(task, step.id), :count) + 1
   end
 
   @spec enter_waiting_state(

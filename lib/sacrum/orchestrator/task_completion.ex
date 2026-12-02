@@ -75,7 +75,7 @@ defmodule Sacrum.Orchestrator.TaskCompletion do
     |> to_fsm_transition(data)
   end
 
-  @spec next_state_decision(binary() | nil, FSMData.t()) ::
+  @spec next_state_decision(binary() | nil, FSMData.t() | Sacrum.Orchestrator.WorkflowGraph.t()) ::
           {:next_state, :awaiting_execution}
           | {:stop, :normal, map()}
           | {:failed, term()}
@@ -182,13 +182,13 @@ defmodule Sacrum.Orchestrator.TaskCompletion do
 
   @spec to_fsm_transition(tuple(), FSMData.t()) ::
           {:next_state, atom(), FSMData.t()} | {:stop, atom(), FSMData.t()}
-  defp to_fsm_transition({:failed, {:step_not_found, step_id}}, data) do
+  def to_fsm_transition({:failed, {:step_not_found, step_id}}, data) do
     Logger.error("[TaskOrchestrator:#{data.task.id}] Step #{step_id} not found in cache")
     {:next_state, :failed, data}
   end
 
-  defp to_fsm_transition({:next_state, state}, data), do: {:next_state, state, data}
-  defp to_fsm_transition({:stop, reason, _attrs}, data), do: {:stop, reason, data}
+  def to_fsm_transition({:next_state, state}, data), do: {:next_state, state, data}
+  def to_fsm_transition({:stop, reason, _attrs}, data), do: {:stop, reason, data}
 
   @spec fetch_optional_task_run(binary() | nil) :: {:ok, TaskRun.t() | nil} | {:error, term()}
   defp fetch_optional_task_run(nil), do: {:ok, nil}

@@ -28,7 +28,25 @@ defmodule Sacrum.Orchestrator.WorkflowGraphTest do
     transition
   end
 
-  # ===== Tests =====
+  test "rejects a missing stop destination" do
+    assert {:error, :step_not_found} =
+             WorkflowGraph.validate_stop_destination(%{steps: %{}}, Ecto.UUID.generate())
+  end
+
+  test "loading a corrupt persisted session reports the edge and invalid field" do
+    user = create_user()
+    workflow = create_workflow(user, create_project(user))
+    source = create_step(user, workflow, %{})
+    destination = create_step(user, workflow, %{step_order: 2})
+    edge = create_transition(user, source, destination)
+    Repo.update!(Ecto.Changeset.change(edge, session: %{"mode" => "unknown"}))
+
+    assert {:error,
+            %{code: :step_transition_session_invalid, path: "$.session.mode", transition_id: id}} =
+             WorkflowGraph.load(workflow)
+
+    assert id == edge.id
+  end
 
   describe "load_validated_workflow_and_graph/2" do
     test "returns ok with workflow and step/transition maps on success" do
@@ -42,7 +60,13 @@ defmodule Sacrum.Orchestrator.WorkflowGraphTest do
 
       task = create_task(user, project, workflow)
 
-      {:ok, loaded_workflow, steps, transitions, transition_sessions} =
+      {:ok,
+       %WorkflowGraph{
+         workflow: loaded_workflow,
+         steps: steps,
+         transitions: transitions,
+         transition_sessions: transition_sessions
+       }} =
         WorkflowGraph.load_validated_workflow_and_graph(user.id, task)
 
       assert loaded_workflow.id == workflow.id
@@ -125,7 +149,7 @@ defmodule Sacrum.Orchestrator.WorkflowGraphTest do
 
       task = create_task(user, project, workflow_a)
 
-      assert {:ok, loaded, steps, _transitions, _transition_sessions} =
+      assert {:ok, %WorkflowGraph{workflow: loaded, steps: steps}} =
                WorkflowGraph.load_validated_workflow_and_graph(user.id, task)
 
       assert loaded.id == workflow_a.id

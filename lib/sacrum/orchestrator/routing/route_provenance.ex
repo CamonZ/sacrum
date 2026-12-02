@@ -7,9 +7,14 @@ defmodule Sacrum.Orchestrator.Routing.RouteProvenance do
   retries, and later work on another branch must not change a route decision.
   """
 
+  import Ecto.Query
+
   alias Sacrum.Orchestrator.TaskRuns.Lookup
+  alias Sacrum.Orchestrator.WorkflowGraph
   alias Sacrum.Repo
-  alias Sacrum.Repo.Schemas.{StepExecution, WorkflowStep}
+  alias Sacrum.Repo.Schemas.{StepExecution, TaskRun, WorkflowStep}
+
+  alias Sacrum.TaskRuns.Status
 
   @type provenance :: %{
           task_run: Sacrum.Repo.Schemas.TaskRun.t(),
@@ -39,10 +44,27 @@ defmodule Sacrum.Orchestrator.Routing.RouteProvenance do
     do: {:error, :route_provenance_missing_task_run}
 
   def fetch_completed_cursor(data) do
-    with {:ok, task_run} <- fetch_task_run(data),
-         {:ok, execution} <- fetch_cursor_execution(task_run, data) do
-      {:ok, {task_run, execution}}
+    query = completed_cursor_query(data)
+
+    case Repo.one(query) do
+      nil -> {:error, :task_run_not_found}
+      {%{latest_step_execution_id: nil}, nil} -> {:error, :route_provenance_missing_cursor}
+      {_run, nil} -> {:error, :route_provenance_cursor_execution_not_found}
+      {run, execution} -> {:ok, {run, execution}}
     end
+  end
+
+  defp completed_cursor_query(data) do
+    from r in TaskRun,
+      left_join: e in StepExecution,
+      on:
+        e.id == r.latest_step_execution_id and e.task_run_id == r.id and
+          e.task_id == r.task_id and e.project_id == r.project_id and e.user_id == r.user_id and
+          e.status == "completed",
+      where:
+        r.id == ^data.task_run_id and r.task_id == ^data.task.id and
+          r.project_id == ^data.project_id and r.user_id == ^data.user_id,
+      select: {r, e}
   end
 
   @doc """
@@ -67,27 +89,18 @@ defmodule Sacrum.Orchestrator.Routing.RouteProvenance do
     end
   end
 
-  defp fetch_task_run(data) do
-    Lookup.fetch_for_task(data.user_id, data.project_id, data.task.id, data.task_run_id)
-  end
-
-  defp fetch_cursor_execution(%{latest_step_execution_id: nil}, _data),
-    do: {:error, :route_provenance_missing_cursor}
-
-  defp fetch_cursor_execution(task_run, data) do
-    execution =
-      Repo.get_by(StepExecution,
-        id: task_run.latest_step_execution_id,
-        user_id: data.user_id,
-        project_id: data.project_id,
-        task_id: data.task.id,
-        task_run_id: task_run.id,
-        status: "completed"
-      )
-
-    case execution do
-      %StepExecution{} = execution -> {:ok, execution}
-      nil -> {:error, :route_provenance_cursor_execution_not_found}
+  @doc "Rechecks the planned cursor while holding the run and its execution in canonical lock order."
+  @spec lock_cursor(provenance()) :: {:ok, TaskRun.t()} | {:error, term()}
+  def lock_cursor(%{task_run: run, source_execution: source}) do
+    with {:ok, locked} <- Lookup.fetch_locked(run.id),
+         {:ok, locked} <- Status.validate_dispatchable(locked),
+         true <- locked.status == run.status and locked.latest_step_execution_id == source.id,
+         ^source <-
+           Repo.one(from e in StepExecution, where: e.id == ^source.id, lock: "FOR UPDATE") do
+      {:ok, locked}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :route_provenance_stale_cursor}
     end
   end
 
@@ -109,7 +122,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteProvenance do
   end
 
   defp validate_incoming_edge(data, source_step_id, route_step_id) do
-    if route_step_id in Map.get(data.transitions, source_step_id, []) do
+    if WorkflowGraph.transition_exists?(data, source_step_id, route_step_id) do
       :ok
     else
       {:error, :route_provenance_no_incoming_transition}

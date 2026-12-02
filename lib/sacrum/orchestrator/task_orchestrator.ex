@@ -253,19 +253,13 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator do
     task_id = data.task.id
 
     with {:ok, data} <- EntrySession.seed(data),
-         {:ok, workflow, steps, transitions, sessions} <-
+         {:ok, graph} <-
            WorkflowGraph.load_validated_workflow_and_graph(data.user_id, data.task) do
       Logger.info(
-        "[TaskOrchestrator:#{task_id}] Loaded workflow #{workflow.id} with #{map_size(steps)} steps"
+        "[TaskOrchestrator:#{task_id}] Loaded workflow #{graph.workflow.id} with #{map_size(graph.steps)} steps"
       )
 
-      data = %{
-        data
-        | workflow: workflow,
-          steps: steps,
-          transitions: transitions,
-          transition_sessions: sessions
-      }
+      data = WorkflowGraph.install(data, graph)
 
       case data.current_execution do
         %StepExecution{id: id, status: status}
