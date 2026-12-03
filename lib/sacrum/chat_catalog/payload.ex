@@ -26,7 +26,7 @@ defmodule Sacrum.ChatCatalog.Payload do
   )
   @counts ~w(titleUserMessageCount threadTotalTokens messageCount)
   @enums %{
-    "harness" => ~w(claude codex),
+    "harness" => ~w(claude codex acp),
     "titleStatus" => ~w(pending low_confidence generated manual),
     "lifecycle" => ~w(idle closed),
     "status" => ~w(open closed),
