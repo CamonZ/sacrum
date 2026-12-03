@@ -324,7 +324,7 @@ defmodule Sacrum.ChatCatalog.CatalogTest do
       for n <- 0..11 do
         id = String.pad_leading(Integer.to_string(n), 2, "0")
         linked? = rem(n, 4) != 0
-        completed? = linked? and rem(n, 2) == 0
+        completed? = linked? and rem(n, 3) != 0
 
         task_id =
           if linked? do
@@ -341,7 +341,25 @@ defmodule Sacrum.ChatCatalog.CatalogTest do
             task.id
           end
 
-        {:ok, _} = put(c, id, 0, %{"task_id" => task_id})
+        # Exercise inserts and updates for each supported harness.
+        harness = Enum.at(~w(acp codex claude), div(n, 2) |> rem(3))
+
+        revision =
+          if rem(n, 2) == 1 do
+            {:ok, %{entry: entry}} = put(c, id, 0, %{})
+            entry.revision
+          else
+            0
+          end
+
+        {:ok, %{entry: entry}} =
+          put(c, id, revision, %{
+            "task_id" => task_id,
+            "metadata" => %{"harness" => harness}
+          })
+
+        assert entry.task_id == task_id
+        assert entry.metadata["harness"] == harness
         {id, completed?}
       end
 
@@ -350,7 +368,9 @@ defmodule Sacrum.ChatCatalog.CatalogTest do
       assert page_all(c.u, c.p, c.m, nil, [], include_completed, page_size) == expected
     end
 
-    assert length(Sacrum.Repo.ChatCatalog.list(c.u, c.p, c.m, nil, 100)) == 9
+    assert length(Sacrum.Repo.ChatCatalog.list(c.u, c.p, c.m, nil, 100)) ==
+             Enum.count(cases, fn {_, completed?} -> not completed? end)
+
     assert length(Sacrum.Repo.ChatCatalog.list(c.u, c.p, c.m, nil, 100, true)) == 12
 
     assert {:error, "include_completed must be a boolean"} =
