@@ -93,7 +93,7 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput.DraftModelTest do
       slot_id: 1
     }
 
-    assert {:parked, %{current_execution_id: id, slot_id: nil}, [{:release_slot, 1}]} =
+    assert {:parked, %{current_execution_id: id, slot_id: 1}, []} =
              HumanInput.handle_entry(data, gate.task, gate.step)
 
     %{

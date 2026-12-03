@@ -114,6 +114,90 @@ defmodule Sacrum.Orchestrator.RecoveryConcurrencyTest do
     end)
   end
 
+  test "subscription observes a completion committed before dispatch returns" do
+    {task, step, run} = committed(&create_workflow/0)
+    supervisor = start_supervised!({Task.Supervisor, []})
+    id = Ecto.UUID.generate()
+    owner = self()
+    handler = {__MODULE__, make_ref()}
+
+    # Hold the dispatching process at COMMIT until a separate connection has
+    # published completion, forcing it into the commit/subscription gap.
+    complete =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        receive do
+          :committed ->
+            committed(fn ->
+              attempt = Repo.get!(StepExecution, id)
+              Accounts.StepExecutions.update(attempt, %{status: "completed", output: "fast"})
+            end)
+        end
+      end)
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:sacrum, :repo, :query],
+        fn _, _, %{query: query}, _ ->
+          if self() == owner and query == "commit" do
+            :telemetry.detach(handler)
+            send(complete.pid, :committed)
+            send(owner, {:completion_at_commit, Task.await(complete)})
+          end
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert {:ok, :dispatch, %{id: ^id, status: "started"}} =
+             committed(fn ->
+               ExecutionDispatcher.reserve(task, step, run, nil, execution_id: id)
+             end)
+
+    assert_received {:completion_at_commit, {:ok, %{id: ^id, status: "completed"}}}
+
+    assert {:ok, %{id: ^id, status: "completed", output: "fast"}} =
+             committed(fn -> Sacrum.Orchestrator.ExecutionEvents.subscribe_current(id) end)
+  end
+
+  test "a rejected execution failure rolls back the TaskRun failure and emits no notification" do
+    {task, step, run} = committed(&create_workflow/0)
+
+    {:ok, action, attempt} =
+      committed(fn -> ExecutionDispatcher.reserve(task, step, run, nil, []) end)
+
+    id = attempt.id
+    :ok = Sacrum.Orchestrator.ExecutionEvents.subscribe(id)
+    constraint = "reject_failed_attempt_#{System.unique_integer([:positive])}"
+
+    committed(fn ->
+      Repo.query!("ALTER TABLE step_executions ADD CONSTRAINT #{constraint}
+        CHECK (id <> '#{id}' OR status <> 'failed') NOT VALID")
+
+      try do
+        assert_raise Ecto.ConstraintError, ~r/reject_failed_attempt/, fn ->
+          ExecutionDispatcher.deliver(action, %{task | workspace: nil}, step, attempt, run)
+        end
+
+        assert %{status: :executing, ended_at: nil, latest_step_execution_id: ^id} =
+                 Repo.reload!(run)
+
+        assert %{status: "started", output: nil} = Repo.reload!(attempt)
+        refute_received {:step_execution_status_changed, %{id: ^id}}
+      after
+        Repo.query!("ALTER TABLE step_executions DROP CONSTRAINT #{constraint}")
+      end
+
+      assert {:failed_run, :workspace_required} =
+               ExecutionDispatcher.deliver(action, %{task | workspace: nil}, step, attempt, run)
+
+      assert %{status: :failed, latest_step_execution_id: ^id} = Repo.reload!(run)
+      assert %{status: "failed"} = Repo.reload!(attempt)
+      assert_received {:step_execution_status_changed, %{id: ^id, status: "failed"}}
+    end)
+  end
+
   test "stop preserves a completion committed while cancellation waits on the attempt" do
     {task, step, run} = committed(&create_workflow/0)
     supervisor = start_supervised!({Task.Supervisor, []})
@@ -274,7 +358,7 @@ defmodule Sacrum.Orchestrator.RecoveryConcurrencyTest do
       id
     end
 
-    assert {latest, {:stale_cursor, %{slot_id: nil}, [{:release_slot, 1}]}} =
+    assert {latest, {:stale_cursor, ^data, []}} =
              overlap(supervisor, TaskRun, data.task_run_id, complete_visit, enter)
 
     committed(fn ->

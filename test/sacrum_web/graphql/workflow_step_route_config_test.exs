@@ -449,8 +449,8 @@ defmodule SacrumWeb.Graphql.WorkflowStepRouteConfigTest do
       }
     }
 
-    result = RouteStep.handle_deterministic_route_step(data, graph.route, program)
-    assert elem(result, 0) in [:next_state, :stop]
+    {decision, _, _} = RouteStep.handle_deterministic_route_step(data, graph.route, program)
+    assert elem(decision, 0) in [:next_state, :stop]
 
     execution =
       Repo.one!(

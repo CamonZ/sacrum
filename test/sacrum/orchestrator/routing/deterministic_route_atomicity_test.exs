@@ -28,7 +28,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
           ] do
         fixture = structured_route_fixture(choice, probability)
 
-        assert {:next_state, :awaiting_execution, _data} =
+        assert {{:next_state, :awaiting_execution}, _data, []} =
                  RouteStep.handle_deterministic_route_step(
                    fixture.data,
                    fixture.route,
@@ -57,7 +57,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
           ] do
         fixture = explain_route_fixture(verdict, "Add the missing tests")
 
-        assert {:next_state, :awaiting_execution, returned_data} =
+        assert {{:next_state, :awaiting_execution}, returned_data, []} =
                  RouteStep.handle_deterministic_route_step(
                    fixture.data,
                    fixture.route,
@@ -92,7 +92,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
         |> Ecto.Changeset.change(output: Jason.encode!(output))
         |> Repo.update!()
 
-        assert {:next_state, :failed, _data} =
+        assert {{:error, _}, _data, []} =
                  RouteStep.handle_deterministic_route_step(
                    fixture.data,
                    fixture.route,
@@ -116,7 +116,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
     test "atomically persists a rendered handoff without transition metadata and dispatches it to the destination" do
       fixture = configured_intra_fixture()
 
-      assert {:next_state, :awaiting_execution, returned_data} =
+      assert {{:next_state, :awaiting_execution}, returned_data, []} =
                RouteStep.handle_deterministic_route_step(
                  fixture.data,
                  fixture.route,
@@ -212,7 +212,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
 
       session = %{"mode" => "fork", "step_id" => source_execution.step_id}
 
-      assert {:next_state, :awaiting_execution, returned_data} =
+      assert {{:next_state, :awaiting_execution}, returned_data, []} =
                RouteStep.handle_deterministic_route_step(
                  fixture.data,
                  fixture.route,
@@ -287,7 +287,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
     test "a rule without a session directive records none and dispatches a new conversation" do
       fixture = configured_intra_fixture()
 
-      assert {:next_state, :awaiting_execution, %{pending_session: nil}} =
+      assert {{:next_state, :awaiting_execution}, %{pending_session: nil}, []} =
                RouteStep.handle_deterministic_route_step(
                  fixture.data,
                  fixture.route,
@@ -303,13 +303,15 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
     test "atomically persists an inter-workflow audit with the terminal TaskRun outcome" do
       fixture = configured_inter_fixture()
 
-      assert {:stop, :normal, returned_data} =
+      assert {{:stop, :normal, %{outcome_kind: "completed"}}, returned_data,
+              [{:notify_task_completed, task_id}]} =
                RouteStep.handle_deterministic_route_step(
                  fixture.data,
                  fixture.route,
                  fixture.program
                )
 
+      assert task_id == fixture.task.id
       assert returned_data.pending_handoff == fixture.handoff
 
       assert %Task{
@@ -378,7 +380,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
 
       session = %{"mode" => "resume", "step_id" => source_execution.step_id}
 
-      assert {:next_state, :awaiting_execution, returned_data} =
+      assert {{:next_state, :awaiting_execution}, returned_data, []} =
                RouteStep.handle_deterministic_route_step(
                  fixture.data,
                  fixture.route,
@@ -431,7 +433,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
       fixture = configured_inter_fixture()
       Repo.update!(TaskRun.update_changeset(fixture.task_run, %{status: :stopped}))
 
-      assert {{:next_state, :failed, _data}, [cursor_query]} =
+      assert {{{:error, _}, _data, []}, [cursor_query]} =
                Sacrum.QueryCounter.capture(fn ->
                  RouteStep.handle_deterministic_route_step(
                    fixture.data,
@@ -466,7 +468,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
 
       on_exit(fn -> :telemetry.detach(handler) end)
 
-      assert {:next_state, :awaiting_execution, data} =
+      assert {{:next_state, :awaiting_execution}, data, []} =
                RouteStep.handle_deterministic_route_step(
                  fixture.data,
                  fixture.route,
@@ -483,7 +485,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
             {configured_inter_fixture(), 1, :normal, :completed},
             {configured_inter_fixture(destination_type: "stop"), 1, :normal, :stopped}
           ] do
-        {{_, state, data}, statements} =
+        {{decision, data, _effects}, statements} =
           Sacrum.QueryCounter.capture(fn ->
             RouteStep.handle_deterministic_route_step(
               fixture.data,
@@ -492,7 +494,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
             )
           end)
 
-        assert state == expected_state
+        assert elem(decision, 1) == expected_state
         persisted_run = Repo.get!(TaskRun, fixture.task_run.id)
         assert persisted_run.status == run_status
         assert data.task_run.latest_step_execution_id == persisted_run.latest_step_execution_id
@@ -531,7 +533,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
       )
       |> Repo.update_all(set: [target_step_id: foreign_step.id])
 
-      assert {:next_state, :failed, _} =
+      assert {{:error, _}, _, []} =
                RouteStep.handle_deterministic_route_step(
                  fixture.data,
                  fixture.route,
@@ -568,7 +570,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
                   fixture.program
                 )
 
-              assert elem(result, 1) == if(status == :executing, do: :normal, else: :failed)
+              assert elem(elem(result, 0), 0) == if(status == :executing, do: :stop, else: :error)
 
             :recover ->
               assert {:ok, recovered} = RouteRecovery.restore(%{fixture.data | task: task})
@@ -618,7 +620,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
           remove_failure_trigger(trigger)
         end
 
-        assert {:next_state, :awaiting_execution, routed} =
+        assert {{:next_state, :awaiting_execution}, routed, []} =
                  RouteStep.handle_deterministic_route_step(
                    fixture.data,
                    fixture.route,
@@ -650,7 +652,7 @@ defmodule Sacrum.Orchestrator.Routing.DeterministicRouteAtomicityTest do
       Enum.each([nil, %{}], fn handoff_template ->
         fixture = configured_intra_fixture(handoff_template)
 
-        assert {:next_state, :awaiting_execution, returned_data} =
+        assert {{:next_state, :awaiting_execution}, returned_data, []} =
                  RouteStep.handle_deterministic_route_step(
                    fixture.data,
                    fixture.route,

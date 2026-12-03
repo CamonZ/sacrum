@@ -40,10 +40,9 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
   @type resume_result :: {:ok, StepExecution.t()} | {:error, term()}
 
   @spec handle_entry(FSMData.t(), Task.t(), WorkflowStep.t()) ::
-          {:parked | :stale_cursor | :error, FSMData.t(), [{:release_slot, term()}]}
+          {:parked | :stale_cursor | {:error, term()}, FSMData.t(), []}
   def handle_entry(%FSMData{} = data, %Task{} = task, %WorkflowStep{} = step) do
     task_id = task.id
-    effects = if data.slot_id, do: [{:release_slot, data.slot_id}], else: []
 
     with {:ok, task_run} <-
            Lookup.fetch_for_task(data.user_id, data.project_id, task.id, data.task_run_id),
@@ -59,20 +58,19 @@ defmodule Sacrum.Orchestrator.Routing.HumanInput do
        %{
          data
          | current_execution_id: execution.id,
-           slot_id: nil,
            pending_handoff: nil,
            pending_session: nil
-       }, effects}
+       }, []}
     else
       {:error, :stale_cursor} ->
-        {:stale_cursor, %{data | slot_id: nil}, effects}
+        {:stale_cursor, data, []}
 
       {:error, reason} ->
         Logger.error(
           "[TaskOrchestrator:#{task_id}] Failed to enter human_input: #{inspect(reason)}"
         )
 
-        {:error, %{data | slot_id: nil}, effects}
+        {{:error, reason}, data, []}
     end
   end
 

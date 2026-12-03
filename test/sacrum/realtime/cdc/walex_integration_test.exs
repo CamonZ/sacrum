@@ -2216,8 +2216,8 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
       transitions: %{source.id => [route.id], route.id => [destination.id]}
     }
 
-    result = RouteStep.handle_deterministic_route_step(data, route, program)
-    assert elem(result, 0) in [:next_state, :stop]
+    {decision, _, _} = RouteStep.handle_deterministic_route_step(data, route, program)
+    assert elem(decision, 0) in [:next_state, :stop]
 
     execution =
       Repo.get_by!(StepExecution,

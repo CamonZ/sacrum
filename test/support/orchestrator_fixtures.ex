@@ -182,7 +182,7 @@ defmodule Sacrum.OrchestratorFixtures do
                    },
                    2000
 
-    # Dispatch broadcasts inside the FSM callback, before its status subscription.
+    # Wait until the dispatch callback has installed the active execution in FSM state.
     assert {:executing, %{current_execution_id: ^execution_id}} = :sys.get_state(pid)
     payload
   end

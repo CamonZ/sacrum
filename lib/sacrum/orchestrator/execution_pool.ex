@@ -44,6 +44,17 @@ defmodule Sacrum.Orchestrator.ExecutionPool do
     GenServer.call(server, {:request_slot, pid, opts}, timeout)
   end
 
+  @doc "Requests a slot without blocking. The owner receives {:execution_slot, ref, result}."
+  @spec request_slot_async(pid(), keyword()) :: reference()
+  def request_slot_async(owner, opts), do: request_slot_async(__MODULE__, owner, opts)
+
+  @spec request_slot_async(GenServer.server(), pid(), keyword()) :: reference()
+  def request_slot_async(server, owner, opts) do
+    ref = make_ref()
+    GenServer.cast(server, {:request_slot, owner, ref, opts})
+    ref
+  end
+
   @spec release_slot(GenServer.server(), slot_id() | nil) :: :ok
   def release_slot(server \\ __MODULE__, slot_id)
   def release_slot(_server, nil), do: :ok
@@ -89,6 +100,14 @@ defmodule Sacrum.Orchestrator.ExecutionPool do
     do: {:reply, :ok, apply_transition(state, Core.update_daemon_limit(state.core, id, limit))}
 
   @impl true
+  def handle_cast({:request_slot, owner, ref, opts}, state) do
+    request = %{pid: owner, opts: opts}
+
+    {:noreply,
+     apply_transition(state, Core.request_slot(state.core, request, {:async, owner, ref}))}
+  end
+
+  @impl true
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state)
       when is_map_key(state.keys_by_ref, ref) do
     key = Map.fetch!(state.keys_by_ref, ref)
@@ -119,6 +138,11 @@ defmodule Sacrum.Orchestrator.ExecutionPool do
     ref = Map.fetch!(state.refs_by_key, key)
     Process.demonitor(ref, [:flush])
     forget_monitor(state, key, ref)
+  end
+
+  defp perform({:notify, owner, ref, result}, state) do
+    send(owner, {:execution_slot, ref, result})
+    state
   end
 
   defp perform({:reply, from, result}, state) do

@@ -198,13 +198,47 @@ defmodule Sacrum.Orchestrator.SchedulerTest do
 
       assert :ok = Scheduler.schedule_task_run(child.id, child_run.id)
 
+      finish_dispatch(child)
       placed_child = Repo.get!(Sacrum.Repo.Schemas.Task, child.id)
       assert placed_child.workspace_daemon_id == root.workspace_daemon_id
-      finish_dispatch(child)
     end
   end
 
   describe "notify_task_completed/2" do
+    test "dependency discovery uses the same queries for one or many blocked or ready tasks" do
+      user = create_user()
+      project = create_project(user)
+      workflow = create_workflow(user, project)
+      create_step(user, workflow, %{name: "Entry", step_order: 1})
+      completed = create_task(user, project) |> mark_task_completed()
+      pending = create_task(user, project)
+
+      measure = fn ->
+        {:ok, queries} =
+          Sacrum.QueryCounter.capture(fn ->
+            Scheduler.notify_task_completed(completed.id, %{})
+          end)
+
+        assert Enum.count(queries, &String.contains?(&1, "task_dependencies")) == 1
+        length(queries)
+      end
+
+      baseline = measure.()
+
+      dependents =
+        for _ <- 1..8 do
+          dependent = assign_workflow_to_task(user, create_task(user, project), workflow)
+          add_dependency(dependent, completed)
+          add_dependency(dependent, pending)
+          assert measure.() == baseline
+          dependent
+        end
+
+      mark_task_completed(pending)
+      assert measure.() == baseline
+      Enum.each(dependents, &finish_dispatch/1)
+    end
+
     test "starts dependent task when all blockers complete" do
       user = create_user()
       project = create_project(user)

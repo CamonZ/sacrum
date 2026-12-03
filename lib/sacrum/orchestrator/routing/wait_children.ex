@@ -19,9 +19,9 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
 
   @dialyzer {:no_opaque, commit_entry: 3, park_and_reconcile: 6, queue_ready_parent: 1}
 
-  @type effect :: {:release_slot, term()} | {:schedule_children, [{Task.t(), TaskRun.t()}]}
+  @type effect :: {:schedule_children, [{Task.t(), TaskRun.t()}]}
   @spec handle_wait_children_entry(FSMData.t()) ::
-          {:advance_parent | :stop_parent | :retry_entry | :stale_cursor | :error_parent,
+          {:advance_parent | :stop_parent | :retry_entry | :stale_cursor | {:error, term()},
            FSMData.t(), [effect()]}
   def handle_wait_children_entry(data) do
     with {:ok, step} <- WorkflowGraph.get_current_step(data),
@@ -37,8 +37,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
 
       case changes do
         %{schedulable: children} ->
-          {:stop_parent, %{updated | slot_id: nil},
-           release_slot(data, [{:schedule_children, children}])}
+          {:stop_parent, updated, [{:schedule_children, children}]}
 
         _ ->
           {:advance_parent, updated, []}
@@ -48,50 +47,48 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
         {:retry_entry, data, []}
 
       {:error, :stale_cursor} ->
-        {:stale_cursor, %{data | slot_id: nil}, release_slot(data, [])}
+        {:stale_cursor, data, []}
 
       {:error, reason} ->
         Logger.error("[WaitChildren] Entry failed for task #{data.task.id}: #{inspect(reason)}")
-        {:error_parent, %{data | slot_id: nil}, release_slot(data, [])}
+        {{:error, reason}, data, []}
     end
   end
 
-  # Retry locally three times, then leave the durable cursor to scheduler recovery.
-  @spec retry_entry(FSMData.t(), non_neg_integer()) ::
-          {:keep_state, FSMData.t(), list()} | {:stop, :normal, FSMData.t()}
-  def retry_entry(data, attempt) when attempt < 3 do
-    {:keep_state, data,
-     [{:state_timeout, 20 * Integer.pow(2, attempt), {:wait_children, attempt + 1}}]}
-  end
+  @doc "Validates an outgoing wait against the caller's locked run before touching the execution."
+  @spec prepare_advance(Multi.t(), FSMData.t(), TaskRun.t(), tuple()) :: Multi.t()
+  def prepare_advance(multi, data, run, decision) do
+    cond do
+      not current_wait?(data, run) ->
+        Multi.error(multi, :wait_cursor, :stale_cursor)
 
-  def retry_entry(data, _attempt) do
-    Logger.warning(
-      "[WaitChildren] Deferring contended run #{data.task_run_id} to scheduler recovery"
-    )
+      run.status == :waiting and decision == {:next_state, :awaiting_execution} ->
+        Multi.update(
+          multi,
+          :task_run,
+          StateTransitions.queued_changeset(run, data.current_execution_id)
+        )
 
-    {:stop, :normal, data}
-  end
-
-  @spec prepare_advance(FSMData.t(), tuple()) :: {:ok, map()} | {:error, term()}
-  def prepare_advance(data, {:next_state, :awaiting_execution}) do
-    with {:ok, run} <- Lookup.fetch_locked(data.task_run_id),
-         {:ok, ready} <- queue_for_advance(run, data.current_execution_id) do
-      {:ok, %{task_run: ready}}
+      true ->
+        multi
     end
   end
 
-  def prepare_advance(_data, _decision), do: {:ok, %{}}
+  defp current_wait?(%{current_execution_id: id}, %TaskRun{
+         latest_step_execution_id: id,
+         status: status
+       })
+       when is_binary(id) and status in [:queued, :waiting, :executing], do: true
 
-  defp queue_for_advance(%TaskRun{status: :waiting, latest_step_execution_id: id} = run, id),
-    do: Repo.update(StateTransitions.queued_changeset(run, id))
+  # A fresh run can resume the waiting execution from a prior failed advance.
+  defp current_wait?(%{current_execution: %StepExecution{task_run_id: previous}}, %TaskRun{
+         id: id,
+         latest_step_execution_id: nil,
+         status: status
+       })
+       when previous != id and status in [:queued, :executing], do: true
 
-  defp queue_for_advance(%TaskRun{status: status} = run, _) when status in [:queued, :executing],
-    do: {:ok, run}
-
-  defp queue_for_advance(_, _), do: {:error, :stale_cursor}
-
-  defp release_slot(%{slot_id: nil}, effects), do: effects
-  defp release_slot(%{slot_id: slot}, effects), do: [{:release_slot, slot} | effects]
+  defp current_wait?(_data, _run), do: false
 
   defp commit_entry(data, step, cursor) do
     Multi.new()

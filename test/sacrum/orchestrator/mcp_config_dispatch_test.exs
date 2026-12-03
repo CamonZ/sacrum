@@ -97,6 +97,13 @@ defmodule Sacrum.Orchestrator.McpConfigDispatchTest do
     # Simulates a row written before MCP config validation existed.
     step = %{ctx.step | config: %{ctx.step.config | agent_config: stale}}
 
+    assert {{:error, {:config_render_failed, _}}, queries} =
+             Sacrum.QueryCounter.capture(fn ->
+               ExecutionDispatcher.reserve(ctx.task, step, ctx.task_run, nil, [])
+             end)
+
+    refute Enum.any?(queries, &String.contains?(&1, "FOR UPDATE"))
+
     log =
       capture_log(fn ->
         assert {:error,
