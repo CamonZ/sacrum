@@ -31,7 +31,9 @@ defmodule Sacrum.ChatCatalog.Payload do
     "lifecycle" => ~w(idle closed),
     "status" => ~w(open closed),
     "entityLevel" => ~w(epic ticket task),
-    "permissionMode" => ~w(accept_edits auto bypass_permissions default dont_ask plan)
+    # Vertebrae emits the camelCase modes; snake_case remains accepted for older writers.
+    "permissionMode" =>
+      ~w(acceptEdits bypassPermissions dontAsk accept_edits bypass_permissions dont_ask auto default plan)
   }
 
   @spec validate(term()) :: :ok | {:error, :invalid_payload}

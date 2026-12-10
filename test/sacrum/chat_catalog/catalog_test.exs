@@ -916,6 +916,77 @@ defmodule Sacrum.ChatCatalog.CatalogTest do
     assert Map.new(after_invalid, &{&1.chat_id, &1.metadata}) == expected_by_id
   end
 
+  # Regression: Vertebrae sends camelCase modes in the same mutation as task_id, so a
+  # rejected mode left finished-ticket chats unlinked and visible in active history.
+  test "permission modes follow the wire oracle and accepted modes persist completed task links",
+       c do
+    {:ok, task} = Tasks.insert(c.u, c.p, %{title: "Done", level: "ticket"})
+    Repo.update!(Ecto.Changeset.change(task, completed_at: DateTime.utc_now()))
+
+    # Independent oracle: the modes Vertebrae emits plus legacy snake_case writers.
+    accepted =
+      ~w(acceptEdits bypassPermissions dontAsk accept_edits bypass_permissions dont_ask auto default plan)
+
+    # Near misses generated from every accepted value, plus unknown and non-string modes.
+    near_misses =
+      for mode <- accepted,
+          variant <- [
+            String.upcase(mode),
+            String.capitalize(mode),
+            String.replace(mode, "_", "-"),
+            String.downcase(mode),
+            mode <> " "
+          ],
+          variant not in accepted,
+          uniq: true,
+          do: variant
+
+    rejected = near_misses ++ ["", "yolo", "bypass", 1, true, [], %{}]
+    history = fn include -> ChatCatalog.history(c.u, c.p, c.m, nil, 200, include) end
+
+    for {mode, n} <- Enum.with_index([nil | accepted] ++ rejected) do
+      chat = "mode-#{n}"
+      # The desktop row exists before the update that carries the ticket link.
+      {:ok, %{entry: unlinked}} = put(c, chat, 0, %{"metadata" => %{"title" => chat}})
+      mutation = Ecto.UUID.generate()
+      update = %{"task_id" => task.id, "metadata" => %{"permissionMode" => mode}}
+
+      if mode == nil or mode in accepted do
+        assert {:ok, %{status: "accepted", entry: entry}} =
+                 put(c, chat, unlinked.revision, update, mutation),
+               "expected #{inspect(mode)} to be accepted"
+
+        assert entry.task_id == task.id
+        assert Repo.get!(ChatCatalogEntry, entry.id).task_id == task.id
+        assert entry.metadata["permissionMode"] == mode
+
+        {:ok, %{entries: active}} = history.(false)
+        {:ok, %{entries: full}} = history.(true)
+        refute Enum.any?(active, &(&1.chat_id == chat))
+        assert Enum.any?(full, &(&1.chat_id == chat and &1.task_id == task.id))
+      else
+        assert {:error, :invalid_payload} = put(c, chat, unlinked.revision, update, mutation),
+               "expected #{inspect(mode)} to be rejected"
+
+        stored = Repo.get!(ChatCatalogEntry, unlinked.id)
+        assert {stored.task_id, stored.revision} == {nil, unlinked.revision}
+
+        # A rejection consumes neither the revision nor the mutation ID, so the
+        # desktop can replay the same mutation once the server accepts it.
+        assert {:ok, %{status: "accepted", entry: replayed}} =
+                 put(
+                   c,
+                   chat,
+                   unlinked.revision,
+                   put_in(update, ["metadata", "permissionMode"], "bypassPermissions"),
+                   mutation
+                 )
+
+        assert replayed.task_id == task.id
+      end
+    end
+  end
+
   defp drain(acc) do
     receive do
       {:query, q} -> drain([q | acc])
