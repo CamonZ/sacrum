@@ -110,7 +110,7 @@ steps do not produce a structured output execution.
 | `execute` | Default. Runs the step's prompt and produces output. |
 | `evaluate` | Assesses output of a previous step. Emits structured JSON matching `output_schema`. |
 | `route` | Local deterministic decision step. Requires a valid `route_config`; evaluates the preceding step output and task context to choose a declared intra- or inter-workflow transition, with an optional handoff. It does not run a prompt on a daemon. |
-| `wait_children` | Persists a child-state JSON snapshot on `StepExecution.output`; parks the parent while incomplete direct children execute, or advances immediately when all direct children are already complete and none is parked. |
+| `wait_children` | Persists a child-state JSON snapshot on `StepExecution.output`; parks the parent while incomplete direct children execute, or advances immediately when there are no unfinished direct children. |
 | `human_input` | Parks the run for generic human response. Optional config: `role` (how the resolving agent should act and what kind of decision this is; stored verbatim, never rendered), `question` (Liquid template framing what must be answered and why, rendered onto the waiting execution with the prompt context, e.g. `{{ steps.plan.output.open_question }}`, `execution.handoff` and `execution.step_visit_count`), `artifact` (logical name of the artifact that resolves the gate) and `output_schema` (the response must satisfy it; each top-level property's `description` is that field's question). `instructions` is rejected; use `role` and `question`. Respond with `vtb artifact add` on the waiting step execution, using the `artifact` name as the logical name and a JSON body; a non-JSON or non-conforming body is rejected with the errors and not stored. The response is stored on the step execution, and then the same run resumes. |
 | `stop` | Ends the current TaskRun at a run boundary without completing the task. The next workflow run advances through its single outgoing transition before dispatching the next executable step. It is never sent to the daemon. |
 
@@ -174,7 +174,7 @@ For `wait_children` steps, the backend writes a structured
 following evaluate step can read it through `execution.previous_output` instead
 of rediscovering child state from prose. The snapshot includes parent identity,
 direct children, recursive descendants, and counts for done, in-flight, blocked,
-and parked children.
+and parked children. At entry, `handoff.child_ids` and the snapshot’s `direct_children` list contain direct children that are unfinished at that visit. Wake-up and recovery use the recorded IDs. On completion, the snapshot reports the outcome for those direct children. Both snapshots include outstanding descendants under the selected children.
 
 #### `workflow.*` — current workflow + step metadata
 

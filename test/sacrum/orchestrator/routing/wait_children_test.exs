@@ -52,16 +52,11 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       execution = waiting_execution(parent.id)
       assert execution.step_type == :wait_children
 
-      assert execution.handoff["child_ids"] == [completed_child_1.id, completed_child_2.id]
+      assert execution.handoff["child_ids"] == []
 
       snapshot = Jason.decode!(execution.output)
       assert Enum.map(snapshot["direct_children"], & &1["id"]) == execution.handoff["child_ids"]
-      assert snapshot["counts"]["total_direct_children"] == 2
-      assert snapshot["counts"]["direct_done"] == 2
-
-      assert snapshot["direct_children"]
-             |> Enum.map(& &1["state"])
-             |> Enum.sort() == ["done", "done"]
+      assert snapshot["counts"]["total_direct_children"] == 0
 
       parent_run = Repo.get!(TaskRun, data.task_run_id)
       assert parent_run.latest_step_execution_id == execution.id
@@ -71,28 +66,20 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       assert active_task_runs(completed_child_2.id) == []
     end
 
-    test "a completed child holds the parent only while its current run is parked" do
+    test "a stale parked run cannot put a completed child back in the wait list" do
       ctx = setup_workflows()
       parent = create_parent(ctx)
       child = create_child(ctx, parent, "Parked child") |> complete_task()
       {:ok, child_run} = Accounts.TaskRuns.insert(ctx.user.id, ctx.project.id, child.id)
-      parked = park_at_human_input(child, child_run)
-      data = build_parent_fsm_data(ctx, parent)
+      park_at_human_input(child, child_run)
 
-      assert {:stop_parent, _, [{:schedule_children, []}]} =
-               WaitChildren.handle_wait_children_entry(data)
+      assert {:advance_parent, _, []} =
+               WaitChildren.handle_wait_children_entry(build_parent_fsm_data(ctx, parent))
 
-      assert :no_wake = WaitChildren.should_wake_parent(parent)
-      assert Jason.decode!(waiting_execution(parent.id).output)["counts"]["direct_parked"] == 1
-
-      Repo.update!(TaskRun.update_changeset(parked, %{status: :stopped}))
-      assert :wake = WaitChildren.should_wake_parent(parent)
-      snapshot = Jason.decode!(WaitChildren.snapshot_output(parent, [child]))
-      assert snapshot["counts"]["direct_done"] == 1
-      assert snapshot["counts"]["direct_parked"] == 0
+      assert waiting_handoff_child_ids(parent.id) == []
     end
 
-    test "keeps completed children in handoff but starts only incomplete children" do
+    test "records and starts only incomplete children" do
       ctx = setup_workflows()
       parent = create_parent(ctx)
 
@@ -103,25 +90,32 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
 
       incomplete_child = create_child(ctx, parent, "Incomplete Child")
 
+      create_child(ctx, completed_child, "Historical branch")
+      create_child(ctx, incomplete_child, "Finished nested child") |> complete_task()
+      nested = create_child(ctx, incomplete_child, "Outstanding nested child")
+
       track_orchestrator_cleanup([parent.id, completed_child.id, incomplete_child.id])
 
       data = build_parent_fsm_data(ctx, parent)
       assert :ok = enter_and_schedule(data)
 
       assert Registry.lookup(TaskRegistry, completed_child.id) == [],
-             "completed_child must remain in handoff but must not be started"
+             "completed child must not be started"
 
       assert Registry.lookup(TaskRegistry, incomplete_child.id) != [],
              "incomplete_child should be dispatched at fan-out"
 
       child_ids = waiting_handoff_child_ids(parent.id)
-      assert Enum.sort(child_ids) == Enum.sort([completed_child.id, incomplete_child.id])
+      assert child_ids == [incomplete_child.id]
 
       snapshot = parent.id |> waiting_execution() |> Map.fetch!(:output) |> Jason.decode!()
       assert snapshot["snapshot_type"] == "wait_children_status"
-      assert snapshot["counts"]["total_direct_children"] == 2
-      assert snapshot["counts"]["direct_done"] == 1
+      assert snapshot["counts"]["total_direct_children"] == 1
+      assert snapshot["counts"]["direct_done"] == 0
       assert snapshot["counts"]["direct_in_flight"] == 1
+
+      assert MapSet.new(snapshot["descendants"], & &1["id"]) ==
+               MapSet.new([incomplete_child.id, nested.id])
 
       assert active_task_runs(completed_child.id) == []
       assert [%TaskRun{status: status}] = active_task_runs(incomplete_child.id)
@@ -394,7 +388,18 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
       expected_ids = for {id, info} <- model, expected_state(info, model) == "in_flight", do: id
       assert Enum.sort(scheduled) == Enum.sort(expected_ids)
       execution = waiting_execution(parent.id)
-      assert_snapshot_model(Jason.decode!(execution.output), model)
+      wait_ids = for {id, info} <- model, not info.done, do: id
+      assert Enum.sort(execution.handoff["child_ids"]) == Enum.sort(wait_ids)
+      assert_snapshot_model(Jason.decode!(execution.output), model, wait_ids)
+
+      recovered = %{
+        data
+        | task_run: Repo.get!(TaskRun, data.task_run_id),
+          current_execution: execution
+      }
+
+      assert WaitChildren.resume_reason(recovered) ==
+               if(satisfied, do: {:wait_children, execution}, else: :children_pending)
 
       for child <- children do
         if model[child.id].done do
@@ -422,13 +427,15 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
         next = apply_child_command(command, Enum.at(children, i), previous)
         fresh = Enum.map(children, &Repo.reload!/1)
         assert_snapshot_model(Jason.decode!(WaitChildren.snapshot_output(parent, fresh)), next)
-        ready = Enum.all?(next, fn {_, info} -> info.done and not info.parked end)
+        ready = Enum.all?(next, fn {_, info} -> info.done end)
 
         assert WaitChildren.should_wake_parent(parent) ==
                  if(ready and not satisfied, do: :wake, else: :no_wake)
 
         next
       end)
+
+      assert WaitChildren.resume_reason(recovered) == {:wait_children, execution}
 
       park_at_human_input(parent, Repo.get!(TaskRun, data.task_run_id))
       assert :no_wake == WaitChildren.should_wake_parent(parent)
@@ -486,15 +493,17 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildrenTest do
     end
   end
 
-  defp assert_snapshot_model(snapshot, model) do
+  defp assert_snapshot_model(snapshot, model, direct_ids \\ nil) do
     expected = Map.new(model, fn {id, info} -> {id, expected_state(info, model)} end)
+
+    expected = if direct_ids, do: Map.take(expected, direct_ids), else: expected
 
     for {rows, prefix, total} <- [
           {"direct_children", "direct", "total_direct_children"},
           {"descendants", "descendants", "total_descendants"}
         ] do
       assert Map.new(snapshot[rows], &{&1["id"], &1["state"]}) == expected
-      assert snapshot["counts"][total] == map_size(model)
+      assert snapshot["counts"][total] == map_size(expected)
 
       for state <- ~w(done blocked parked in_flight) do
         assert snapshot["counts"]["#{prefix}_#{state}"] ==

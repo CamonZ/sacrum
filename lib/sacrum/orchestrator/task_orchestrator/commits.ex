@@ -9,7 +9,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Commits do
   alias Sacrum.Orchestrator.TaskRuns.Lookup
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun}
-  alias Sacrum.Repo.{TaskHierarchy, TaskWorkflows}
+  alias Sacrum.Repo.TaskWorkflows
   alias Sacrum.Routing.SessionDirective
 
   @dialyzer {:no_opaque, advance: 5, bypass_stop: 3, persist_session: 3, consume_visit: 6}
@@ -71,7 +71,15 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Commits do
     multi
     |> WaitChildren.prepare_advance(data, run, decision)
     |> Multi.update(:waiting_execution, fn _ ->
-      children = TaskHierarchy.get_children(data.task)
+      ids = data.current_execution.handoff["child_ids"] || []
+
+      children =
+        Repo.all(
+          from t in Sacrum.Repo.Schemas.Task,
+            where: t.parent_id == ^data.task.id and t.id in ^ids,
+            order_by: [t.inserted_at, t.id]
+        )
+
       output = WaitChildren.snapshot_output(data.task, children)
 
       StepExecution.update_changeset(data.current_execution, %{

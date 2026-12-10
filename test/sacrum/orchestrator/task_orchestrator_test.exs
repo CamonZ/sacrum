@@ -1425,7 +1425,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       cleanup_spawned_orchestrators([child_task.id, parent_task.id])
     end
 
-    test "when child parks in Human Review, parent stays parked" do
+    test "parent waits for an unfinished review child and wakes on task completion" do
       user = create_user()
       project = create_project(user)
       workflow = create_workflow(user, project)
@@ -1435,6 +1435,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       final_step =
         create_step(user, workflow, %{
           name: "final_step",
+          step_type: "finish",
           step_order: 2
         })
 
@@ -1470,21 +1471,14 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       assert Repo.get!(StepExecution, child_run.latest_step_execution_id).step_type ==
                :human_input
 
-      # Complete the child (but it still has waiting execution)
-      {:ok, _} =
-        Repo.update(Ecto.Changeset.change(child_task, %{completed_at: DateTime.utc_now()}))
+      assert :no_wake == WaitChildren.should_wake_parent(parent_task)
 
-      # Notify scheduler
+      # A stale review cursor cannot override the recorded task completion.
+      Repo.update!(Ecto.Changeset.change(child_task, %{completed_at: DateTime.utc_now()}))
+      assert :wake == WaitChildren.should_wake_parent(parent_task)
       Sacrum.Orchestrator.Scheduler.notify_task_completed(child_task.id, %{status: "completed"})
-
-      # Parent should NOT have started orchestrator (still parked)
-      refute GenServer.whereis(
-               {:via, Registry, {Sacrum.Orchestrator.TaskRegistry, parent_task.id}}
-             )
-
-      # Parent should still be at wait_children step
-      parent_task = Repo.get(Sacrum.Repo.Schemas.Task, parent_task.id)
-      assert parent_task.current_step_id == wait_step.id
+      await_registered_exit(parent_task)
+      assert reload_task(parent_task).current_step_id == final_step.id
 
       # Clean up spawned child orchestrator
       cleanup_spawned_orchestrators([child_task.id])
@@ -1854,18 +1848,16 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       assert [%StepExecution{status: "completed"} = execution] =
                wait_children_executions(parent_task.id)
 
-      assert execution.handoff["child_ids"] == [child_task.id]
+      assert execution.handoff["child_ids"] == []
 
       snapshot = Jason.decode!(execution.output)
-      assert snapshot["counts"]["total_direct_children"] == 1
-      assert snapshot["counts"]["direct_done"] == 1
-      assert [%{"id" => child_id, "state" => "done"}] = snapshot["direct_children"]
-      assert child_id == child_task.id
+      assert snapshot["direct_children"] == []
+      assert snapshot["descendants"] == []
 
       assert [%{logical_name: "children_result", body: body}] =
                Accounts.Artifacts.list_for_subject(user.id, project.id, "task", parent_task.id)
 
-      assert Jason.decode!(body)["counts"]["direct_done"] == 1
+      assert Jason.decode!(body) == snapshot
 
       assert Repo.all(from(tr in TaskRun, where: tr.task_id == ^child_task.id)) == []
     end
@@ -1939,7 +1931,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       assert [%StepExecution{id: ^execution_id, status: "completed"} = execution] =
                wait_children_executions(parent_task.id)
 
-      assert execution.handoff["child_ids"] == [child_task.id]
+      assert execution.handoff["child_ids"] == []
       assert Repo.all(from(tr in TaskRun, where: tr.task_id == ^child_task.id)) == []
     end
 
@@ -2007,8 +1999,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       assert [%StepExecution{id: execution_id, status: "waiting"} = execution] =
                wait_children_executions(parent_task.id)
 
-      assert Enum.sort(execution.handoff["child_ids"]) ==
-               Enum.sort([completed_child.id, incomplete_child.id])
+      assert execution.handoff["child_ids"] == [incomplete_child.id]
 
       assert Repo.all(from(tr in TaskRun, where: tr.task_id == ^completed_child.id)) == []
 
