@@ -30,7 +30,7 @@ defmodule SacrumWeb.Graphql.Types.WorkflowStepType do
     field :step_order, :integer
 
     field :harness, :string do
-      description("Runtime harness selector: codex, claude, or typesafe.")
+      description("Runtime harness selector: codex, claude, typesafe, or acp.")
     end
 
     field :step_type, :string do

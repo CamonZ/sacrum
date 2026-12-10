@@ -37,6 +37,7 @@ defmodule Sacrum.Orchestrator.SessionBinding do
   @type error ::
           SessionDirective.invalid()
           | {:session_not_found, Ecto.UUID.t()}
+          | {:session_harness_unsupported, %{step_id: Ecto.UUID.t(), harness: String.t() | nil}}
           | {:session_harness_mismatch,
              %{step_id: Ecto.UUID.t(), bound: String.t() | nil, step: String.t() | nil}}
           | {:session_requires_llm_inference, Ecto.UUID.t()}
@@ -62,7 +63,8 @@ defmodule Sacrum.Orchestrator.SessionBinding do
   def resolve(task_run, step, session, execution_id) do
     with {:ok, directive} <- SessionDirective.parse(session) do
       turn =
-        if step.step_type == :llm_inference and continues?(directive) do
+        if step.step_type == :llm_inference and continues?(directive) and
+             WorkflowStep.supports_session_routing?(step.harness) do
           fetch_latest_turn(task_run, directive.task_run_id || task_run.id, directive.step_id)
         end
 
@@ -89,8 +91,14 @@ defmodule Sacrum.Orchestrator.SessionBinding do
       step.step_type != :llm_inference ->
         {:error, {:session_requires_llm_inference, step.id}}
 
+      not WorkflowStep.supports_session_routing?(step.harness) ->
+        {:error, {:session_harness_unsupported, %{step_id: step.id, harness: step.harness}}}
+
       is_nil(turn) ->
         {:error, {:session_not_found, source}}
+
+      not WorkflowStep.supports_session_routing?(turn.harness) ->
+        {:error, {:session_harness_unsupported, %{step_id: source, harness: turn.harness}}}
 
       turn.harness == step.harness ->
         {:ok, continuation(mode, turn, execution_id)}

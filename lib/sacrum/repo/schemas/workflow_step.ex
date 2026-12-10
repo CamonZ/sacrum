@@ -20,7 +20,18 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
     :stop,
     :finish
   ]
-  @harnesses ~w(codex claude typesafe)
+  @harnesses ~w(codex claude typesafe acp)
+  @acp_unsupported_agent_config_keys ~w(
+    reasoning_effort
+    personality
+    verbosity
+    permission_mode
+    allowed_tools
+    disallowed_tools
+    mcp_config
+    strict_mcp_config
+    codex_model_provider
+  )
 
   schema "workflow_steps" do
     field :name, :string
@@ -56,6 +67,10 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
   @spec harnesses() :: [String.t()]
   def harnesses, do: @harnesses
 
+  @spec supports_session_routing?(String.t() | nil) :: boolean()
+  def supports_session_routing?("acp"), do: false
+  def supports_session_routing?(_harness), do: true
+
   @spec step_type_wire_value(atom() | String.t() | nil) :: String.t() | nil
   def step_type_wire_value(nil), do: nil
   def step_type_wire_value(step_type) when is_atom(step_type), do: Atom.to_string(step_type)
@@ -69,6 +84,7 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
     |> validate_harness()
     |> validate_provider_harness()
     |> validate_provider_output_schema()
+    |> validate_harness_agent_config()
     |> validate_required([:name])
     |> validate_length(:name, min: 1, max: 255)
     |> validate_inclusion(:harness, @harnesses)
@@ -86,6 +102,7 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
     |> validate_harness()
     |> validate_provider_harness()
     |> validate_provider_output_schema()
+    |> validate_harness_agent_config()
     |> validate_length(:name, min: 1, max: 255)
     |> validate_inclusion(:harness, @harnesses)
     |> validate_persistence_options()
@@ -113,12 +130,18 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
   defp output_schema_key(_step_type), do: :output_schema
 
   defp validate_harness(changeset) do
-    if get_field(changeset, :step_type) == :execute do
-      if is_nil(get_field(changeset, :harness)),
-        do: changeset,
-        else: add_error(changeset, :harness, "must be null for execute steps")
-    else
-      validate_required(changeset, [:harness])
+    case {get_field(changeset, :step_type), get_field(changeset, :harness)} do
+      {:execute, nil} ->
+        changeset
+
+      {:execute, _harness} ->
+        add_error(changeset, :harness, "must be null for execute steps")
+
+      {:structured_inference, "acp"} ->
+        add_error(changeset, :harness, "is not supported for structured_inference steps")
+
+      _other ->
+        validate_required(changeset, [:harness])
     end
   end
 
@@ -190,16 +213,27 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
     config = get_field(changeset, :config)
 
     with schema when is_map(schema) <- config_output_schema(config),
-         {:error, compatibility, reason} <-
-           validate_harness_schema(get_field(changeset, :harness), schema) do
-      invalid_config =
-        config
-        |> config_changeset()
-        |> add_error(:output_schema, "must be #{compatibility}: #{reason}")
+         {:error, message} <- validate_harness_schema(get_field(changeset, :harness), schema) do
+      add_config_error(changeset, config, :output_schema, message)
+    else
+      _valid -> changeset
+    end
+  end
 
-      changeset
-      |> put_change(:config, invalid_config)
-      |> Map.put(:valid?, false)
+  defp validate_harness_agent_config(changeset) do
+    config = get_field(changeset, :config)
+
+    with "acp" <- get_field(changeset, :harness),
+         agent_config when is_map(agent_config) <- config_agent_config(config),
+         unsupported when unsupported != [] <- unsupported_acp_agent_config_keys(agent_config) do
+      Enum.reduce(unsupported, changeset, fn key, acc ->
+        add_config_error(
+          acc,
+          get_field(acc, :config),
+          :agent_config,
+          "$.agent_config.#{key}: is not supported for acp harness"
+        )
+      end)
     else
       _valid -> changeset
     end
@@ -208,15 +242,18 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
   defp validate_harness_schema("codex", schema) do
     case Strict.validate(schema) do
       :ok -> :ok
-      {:error, reason} -> {:error, "Codex strict-compatible", reason}
+      {:error, reason} -> {:error, "must be Codex strict-compatible: #{reason}"}
     end
   end
 
   defp validate_harness_schema("claude", schema) do
     if contains_uuid_format?(schema),
-      do: {:error, "Claude StructuredOutput-compatible", "format uuid is not supported"},
+      do: {:error, "must be Claude StructuredOutput-compatible: format uuid is not supported"},
       else: :ok
   end
+
+  defp validate_harness_schema("acp", _schema),
+    do: {:error, "is not supported for acp harness"}
 
   defp validate_harness_schema(_harness, _schema), do: :ok
 
@@ -238,6 +275,7 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
 
   defp builtin_provider_harness(provider) when provider in ["openai", "codex"], do: "codex"
   defp builtin_provider_harness("typesafe"), do: "typesafe"
+  defp builtin_provider_harness("acp"), do: "acp"
   defp builtin_provider_harness(_custom_provider), do: nil
 
   defp contains_uuid_format?(schema) when is_map(schema) do
@@ -271,24 +309,33 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
     end
   end
 
+  defp config_agent_config(%Ecto.Changeset{data: %Config.LlmInference{}} = config),
+    do: get_field(config, :agent_config)
+
+  defp config_agent_config(%Config.LlmInference{agent_config: agent_config}),
+    do: agent_config
+
+  defp config_agent_config(_config), do: nil
+
+  defp unsupported_acp_agent_config_keys(agent_config) do
+    agent_config
+    |> Map.keys()
+    |> Enum.map(&to_string/1)
+    |> Enum.filter(&(&1 in @acp_unsupported_agent_config_keys))
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
   defp config_provider(config) do
     case config do
-      %Ecto.Changeset{data: %Config.LlmInference{}} = config ->
-        config
-        |> get_field(:agent_config)
-        |> agent_config_provider()
-
-      %Config.LlmInference{agent_config: agent_config} ->
-        agent_config_provider(agent_config)
-
       %Ecto.Changeset{data: %Config.StructuredInference{}} = config ->
         config |> get_field(:provider) |> normalize_provider()
 
       %Config.StructuredInference{provider: provider} ->
         normalize_provider(provider)
 
-      _config ->
-        nil
+      other ->
+        other |> config_agent_config() |> agent_config_provider()
     end
   end
 
@@ -306,6 +353,17 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
     do: provider |> String.trim() |> String.downcase()
 
   defp normalize_provider(_provider), do: nil
+
+  defp add_config_error(changeset, config, field, message) do
+    invalid_config =
+      config
+      |> config_changeset()
+      |> add_error(field, message)
+
+    changeset
+    |> put_change(:config, invalid_config)
+    |> Map.put(:valid?, false)
+  end
 
   defp config_changeset(%Ecto.Changeset{} = config), do: config
   defp config_changeset(%Config.LlmInference{} = config), do: Ecto.Changeset.change(config)

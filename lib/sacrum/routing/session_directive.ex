@@ -134,20 +134,31 @@ defmodule Sacrum.Routing.SessionDirective do
   `steps` maps step ids to the workflow steps that may be referenced.
   """
   @spec validate_source(t(), WorkflowStep.t(), String.t(), map()) :: :ok | {:error, error()}
-  def validate_source(%{step_id: nil}, _destination, _path, _steps), do: :ok
+  def validate_source(%{mode: :new}, _destination, _path, _steps), do: :ok
+
+  def validate_source(%{step_id: nil}, destination, path, _steps) do
+    validate_session_harness(destination.harness, path)
+  end
 
   def validate_source(%{step_id: step_id}, destination, path, steps) do
     case Map.get(steps, step_id) do
       %{step_type: :llm_inference, workflow_id: workflow_id, harness: harness}
-      when workflow_id == destination.workflow_id and harness == destination.harness ->
-        :ok
-
-      %{step_type: :llm_inference, workflow_id: workflow_id}
       when workflow_id == destination.workflow_id ->
-        {:error, error("#{path}.step_id", "must use the same harness as the destination step")}
+        validate_pair_harnesses(harness, destination.harness, path)
 
       _step ->
         {:error, error("#{path}.step_id", "must be an llm_inference step in this workflow")}
+    end
+  end
+
+  defp validate_pair_harnesses(source_harness, destination_harness, path) do
+    with :ok <- validate_session_harness(destination_harness, path),
+         :ok <- validate_session_harness(source_harness, "#{path}.step_id") do
+      if source_harness == destination_harness do
+        :ok
+      else
+        {:error, error("#{path}.step_id", "must use the same harness as the destination step")}
+      end
     end
   end
 
@@ -164,11 +175,19 @@ defmodule Sacrum.Routing.SessionDirective do
 
   def validate_workflow_source(%{step_id: step_id}, workflow_id, path, steps) do
     case Map.get(steps, step_id) do
-      %{step_type: :llm_inference, workflow_id: ^workflow_id} ->
-        :ok
+      %{step_type: :llm_inference, workflow_id: ^workflow_id, harness: harness} ->
+        validate_session_harness(harness, "#{path}.step_id")
 
       _step ->
         {:error, error("#{path}.step_id", "must be an llm_inference step in this workflow")}
+    end
+  end
+
+  defp validate_session_harness(harness, path) do
+    if WorkflowStep.supports_session_routing?(harness) do
+      :ok
+    else
+      {:error, error(path, "resume and fork are not supported for #{harness} harness")}
     end
   end
 
