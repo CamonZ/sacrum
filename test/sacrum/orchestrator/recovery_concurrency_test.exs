@@ -33,7 +33,7 @@ defmodule Sacrum.Orchestrator.RecoveryConcurrencyTest do
       assert [%{output: output}] =
                Repo.all(from e in StepExecution, where: e.task_run_id == ^data.task_run_id)
 
-      assert Jason.decode!(output)["counts"]["direct_done"] == 1
+      assert Jason.decode!(output)["direct_children"] == []
       refute Repo.exists?(from r in TaskRun, where: r.task_id == ^child.id)
     end)
   end

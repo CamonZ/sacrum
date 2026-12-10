@@ -100,9 +100,14 @@ defmodule Sacrum.Repo.TaskHierarchy do
 
   @spec get_descendants(Task.t()) :: [Task.t()]
   def get_descendants(%Task{} = task) do
+    Repo.all(descendants_query(from t in Task, where: t.parent_id == ^task.id))
+  end
+
+  @doc "Builds a recursive task query including the selected roots and their descendants."
+  @spec descendants_query(Ecto.Query.t()) :: Ecto.Query.t()
+  def descendants_query(roots) do
     descendant_cte =
-      Task
-      |> where([t], t.parent_id == ^task.id)
+      roots
       |> select([t], %{id: t.id})
       |> union_all(
         ^from(t in Task,
@@ -117,7 +122,6 @@ defmodule Sacrum.Repo.TaskHierarchy do
     |> recursive_ctes(true)
     |> join(:inner, [t], d in fragment("descendants"), on: t.id == d.id)
     |> select([t], t)
-    |> order_by([t], asc: t.inserted_at)
-    |> Repo.all()
+    |> order_by([t], asc: t.inserted_at, asc: t.id)
   end
 end

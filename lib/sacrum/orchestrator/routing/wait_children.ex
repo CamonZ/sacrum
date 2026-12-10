@@ -97,12 +97,14 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
       # Read completion state from the rows returned after acquiring the locks.
       children =
         repo.all(
-          from t in Task, where: t.parent_id == ^data.task.id, order_by: t.id, lock: "FOR UPDATE"
+          from t in Task,
+            where: t.parent_id == ^data.task.id and is_nil(t.completed_at),
+            order_by: t.id,
+            lock: "FOR UPDATE"
         )
 
       {:ok,
        load_snapshot(
-         data.task,
          Enum.sort_by(children, &{DateTime.to_unix(&1.inserted_at, :microsecond), &1.id})
        )}
     end)
@@ -110,7 +112,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
       id = Ecto.UUID.generate()
       writes = Multi.insert(Multi.new(), :execution, waiting_execution(data, step, loaded, id))
 
-      if satisfied?(loaded.direct_children, loaded.parked_ids) do
+      if loaded.direct_children == [] do
         Multi.update(writes, :run, StateTransitions.queued_changeset(run, id))
       else
         park_and_reconcile(writes, data, step, loaded, run, id)
@@ -163,7 +165,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
   end
 
   defp park_and_reconcile(writes, data, step, loaded, run, trigger_id) do
-    children = Enum.filter(loaded.direct_children, &is_nil(&1.completed_at))
+    children = loaded.direct_children
 
     session =
       case step.config do
@@ -171,7 +173,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
         _ -> nil
       end
 
-    with :ok <- ensure_workflows(loaded.direct_children),
+    with :ok <- ensure_workflows(children),
          {:ok, entry_session} <- EntrySession.child(session, run),
          {:ok, active_runs} <- lock_active_runs(children),
          {:ok, plan} <-
@@ -273,7 +275,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
   defp wake_decision(execution) do
     with {:ok, ids} when is_list(ids) <- Map.fetch(execution.handoff || %{}, "child_ids"),
          {:ok, children} <- fetch_children(ids) do
-      if satisfied?(children, parked_ids(ids)), do: :wake, else: :no_wake
+      if Enum.all?(children, &(not is_nil(&1.completed_at))), do: :wake, else: :no_wake
     else
       {:error, reason} -> {:error, reason}
       _ -> {:error, :invalid_child_ids}
@@ -314,7 +316,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
 
     with %TaskRun{status: :failed, latest_step_execution_id: id} = failed when is_binary(id) <-
            Repo.one(previous),
-         %StepExecution{handoff: %{"child_ids" => ids}} = execution when is_list(ids) <-
+         %StepExecution{} = execution <-
            Repo.get_by(StepExecution,
              id: id,
              task_run_id: failed.id,
@@ -322,9 +324,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
              step_type: :wait_children,
              status: "waiting"
            ),
-         children = TaskHierarchy.get_children(task),
-         true <- MapSet.new(ids) == MapSet.new(children, & &1.id),
-         true <- satisfied?(children, parked_ids(ids)) do
+         :wake <- wake_decision(execution) do
       execution
     else
       _ -> nil
@@ -358,17 +358,20 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
     end
   end
 
-  defp satisfied?(children, parked) do
-    Enum.all?(children, &(not is_nil(&1.completed_at) and not MapSet.member?(parked, &1.id)))
-  end
-
   @spec snapshot_output(Task.t(), [Task.t()]) :: String.t()
   def snapshot_output(parent, direct_children) do
-    parent |> Snapshot.build(load_snapshot(parent, direct_children)) |> Jason.encode!()
+    parent |> Snapshot.build(load_snapshot(direct_children)) |> Jason.encode!()
   end
 
-  defp load_snapshot(parent, direct) do
-    descendants = TaskHierarchy.get_descendants(parent)
+  defp load_snapshot(direct) do
+    ids = Enum.map(direct, & &1.id)
+
+    descendants =
+      Task
+      |> where([t], t.id in ^ids)
+      |> TaskHierarchy.descendants_query()
+      |> where([t], t.id in ^ids or is_nil(t.completed_at))
+      |> Repo.all()
 
     tasks =
       (direct ++ descendants) |> Enum.uniq_by(& &1.id) |> Repo.preload([:workflow, :current_step])
@@ -380,7 +383,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
       direct_children: Enum.map(direct, &Map.fetch!(by_id, &1.id)),
       descendants: Enum.map(descendants, &Map.fetch!(by_id, &1.id)),
       blocked_ids: MapSet.new(TaskDependencies.incomplete_direct_blocker_task_ids(ids)),
-      parked_ids: parked_ids(ids)
+      parked_ids: parked_ids(for task <- tasks, is_nil(task.completed_at), do: task.id)
     }
   end
 
