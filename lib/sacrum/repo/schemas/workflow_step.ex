@@ -343,8 +343,14 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
       else: :ok
   end
 
-  defp validate_harness_schema("acp", _schema),
-    do: {:error, "is not supported for acp harness"}
+  defp validate_harness_schema("acp", schema) do
+    Strict.require_exact_value(
+      schema,
+      "type",
+      "object",
+      "must be ACP StructuredOutput-compatible: top-level type must be object"
+    )
+  end
 
   defp validate_harness_schema(_harness, _schema), do: :ok
 

@@ -18,6 +18,20 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
     "additionalProperties" => false
   }
 
+  @verdict_schema %{
+    "type" => "object",
+    "properties" => %{
+      "verdict" => %{"type" => "string", "enum" => ["needs_changes", "ready"]},
+      "explanation" => %{"type" => "string"}
+    },
+    "required" => ["verdict", "explanation"],
+    "additionalProperties" => false
+  }
+
+  @scalar_schema %{"type" => "string"}
+  @malformed_schema %{"type" => 1}
+  @artifact_persistence %{"artifact" => %{"logical_name" => "review"}}
+
   @acp_unsupported_agent_config %{
     "reasoning_effort" => "high",
     "personality" => "pragmatic",
@@ -88,17 +102,18 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
       end
     end
 
-    property "acp llm_inference config oracle rejects output_schema and unsupported agent_config keys on create and update" do
+    property "acp llm_inference config oracle matches output_schema, persistence_options and agent_config errors on create and update" do
       unsupported_keys = Map.keys(@acp_unsupported_agent_config)
 
       check all(
+              operation <- member_of([:create, :update_config, :update_harness]),
+              output_schema <- member_of(acp_output_schemas(operation)),
+              persistence_options <- member_of([nil, @artifact_persistence]),
               provider <- member_of([nil, "acp", "gemini-neon", Ecto.UUID.generate()]),
               include_model? <- boolean(),
               include_speed_tier? <- boolean(),
-              include_output_schema? <- boolean(),
               bad_keys <- uniq_list_of(member_of(unsupported_keys), max_length: 4),
-              operation <- member_of([:create, :update]),
-              max_runs: 200
+              max_runs: 300
             ) do
         allowed_config =
           %{}
@@ -106,66 +121,96 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
           |> maybe_put("model", if(include_model?, do: "gemini-4-neon"))
           |> maybe_put("speed_tier", if(include_speed_tier?, do: "fast"))
 
-        unsupported_config = Map.take(@acp_unsupported_agent_config, bad_keys)
-        agent_config = Map.merge(allowed_config, unsupported_config)
+        agent_config =
+          Map.merge(allowed_config, Map.take(@acp_unsupported_agent_config, bad_keys))
 
         config =
           %{"prompt" => "Implement the task", "agent_config" => agent_config}
-          |> maybe_put("output_schema", if(include_output_schema?, do: @strict_schema))
+          |> maybe_put("output_schema", output_schema)
 
-        changeset = build_acp_llm_changeset(operation, config)
+        changeset = build_acp_llm_changeset(operation, config, persistence_options)
 
-        expected_valid? =
-          not is_nil(provider) and not include_output_schema? and bad_keys == []
+        expected_errors =
+          oracle_acp_errors(output_schema, persistence_options, provider, bad_keys)
 
-        assert changeset.valid? == expected_valid?,
-               "mismatch for operation=#{operation} output_schema=#{include_output_schema?} bad_keys=#{inspect(bad_keys)} errors=#{inspect(errors_on(changeset))}"
+        assert sorted_errors(changeset) == expected_errors,
+               "mismatch for operation=#{operation} output_schema=#{inspect(output_schema)} persistence_options=#{inspect(persistence_options)} provider=#{inspect(provider)} bad_keys=#{inspect(bad_keys)}"
 
-        if include_output_schema? do
-          assert "is not supported for acp harness" in get_in(errors_on(changeset), [
-                   :config,
-                   :output_schema
-                 ])
-        end
+        assert changeset.valid? == (expected_errors == %{})
 
-        if is_nil(provider) do
-          assert "$.agent_config.provider: is required for acp harness" in errors_on(changeset).config.agent_config
-        end
+        if changeset.valid? do
+          step = apply_changes(changeset)
 
-        for key <- bad_keys do
-          assert "$.agent_config.#{key}: is not supported for acp harness" in get_in(
-                   errors_on(changeset),
-                   [:config, :agent_config]
-                 )
+          assert WorkflowStep.output_schema(step) == output_schema
+          assert step.persistence_options == persistence_options
         end
       end
     end
 
-    test "acp llm_inference rejects artifact persistence with or without output_schema" do
-      without_schema =
-        WorkflowStep.create_changeset(%WorkflowStep{}, %{
-          "name" => "ACP Step",
-          "step_type" => "llm_inference",
-          "harness" => "acp",
-          "persistence_options" => %{"artifact" => %{"logical_name" => "report"}},
-          "config" => %{"prompt" => "Write report", "agent_config" => %{"provider" => "vibe"}}
+    test "acp llm_inference output_schema fields feed previous_output route rules and reject undeclared refs" do
+      {user, project} = create_user_and_project()
+      {:ok, workflow} = Workflows.insert(project, %{name: "ACP Routing", user_id: user.id})
+
+      {:ok, review} =
+        WorkflowSteps.insert(workflow, %{
+          name: "ACP Review",
+          step_order: 1,
+          step_type: :llm_inference,
+          harness: "acp",
+          persistence_options: @artifact_persistence,
+          config: %{
+            "prompt" => "Review {{ task.title }}",
+            "output_schema" => @verdict_schema,
+            "agent_config" => %{"provider" => "gemini-neon"}
+          }
         })
 
-      refute without_schema.valid?
-
-      assert "artifact persistence requires output_schema" in errors_on(without_schema).persistence_options
-
-      with_schema =
-        WorkflowStep.create_changeset(%WorkflowStep{}, %{
-          "name" => "ACP Step",
-          "step_type" => "llm_inference",
-          "harness" => "acp",
-          "persistence_options" => %{"artifact" => %{"logical_name" => "report"}},
-          "config" => %{"prompt" => "Write report", "output_schema" => @strict_schema}
+      {:ok, done} =
+        WorkflowSteps.insert(workflow, %{
+          name: "Done",
+          step_order: 2,
+          step_type: :finish,
+          harness: "acp"
         })
 
-      refute with_schema.valid?
-      assert "is not supported for acp harness" in errors_on(with_schema).config.output_schema
+      {:ok, route} =
+        WorkflowSteps.insert(workflow, %{
+          name: "Router",
+          step_order: 3,
+          step_type: :route,
+          harness: "acp"
+        })
+
+      assert {:ok, _} = WorkflowSteps.sync_transitions(review, [%{to_step_id: route.id}])
+      assert {:ok, _} = WorkflowSteps.sync_transitions(route, [%{to_step_id: done.id}])
+
+      for field <- ["verdict", "explanation", "missing"],
+          value <- ["ready", "maybe"] do
+        route_config = %{
+          "version" => 1,
+          "match_policy" => "exactly_one",
+          "rules" => [
+            %{
+              "id" => "by_#{field}",
+              "when" => %{"ref" => "previous_output.#{field}", "op" => "eq", "value" => value},
+              "transition" => %{"type" => "intra_workflow", "step_id" => done.id}
+            }
+          ],
+          "default" => %{"transition" => %{"type" => "intra_workflow", "step_id" => done.id}}
+        }
+
+        result = WorkflowSteps.update(route, %{config: %{"route_config" => route_config}})
+
+        if oracle_route_ref_declared?(@verdict_schema, field, value) do
+          assert {:ok, _route} = result,
+                 "expected previous_output.#{field} == #{value} to be accepted"
+        else
+          assert {:error, changeset} = result,
+                 "expected previous_output.#{field} == #{value} to be rejected"
+
+          assert Enum.any?(errors_on(changeset).route_config, &(&1 =~ "is not declared"))
+        end
+      end
     end
   end
 
@@ -487,7 +532,7 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
   end
 
   describe "end-to-end ACP bundle, dispatch, daemon report, session logs, and GraphQL metadata" do
-    test "workflow bundles import acp steps with resume/fork directives and reject cross-provider acp bundles" do
+    test "workflow bundles round-trip acp steps with output_schema, persistence_options and resume/fork directives and reject cross-provider acp bundles" do
       {user, project} = create_user_and_project()
 
       bundle = %{
@@ -502,9 +547,11 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
                 "step_type" => "llm_inference",
                 "step_order" => 1,
                 "harness" => "acp",
+                "persistence_options" => @artifact_persistence,
                 "config" => %{
                   "version" => 1,
                   "prompt" => "Solve {{ task.title }}",
+                  "output_schema" => @verdict_schema,
                   "agent_config" => %{
                     "provider" => "gemini-neon",
                     "model" => "gemini-4-neon",
@@ -574,6 +621,8 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
       assert step.config.agent_config["provider"] == "gemini-neon"
       assert step.config.agent_config["model"] == "gemini-4-neon"
       assert step.config.agent_config["speed_tier"] == "fast"
+      assert step.config.output_schema == @verdict_schema
+      assert step.persistence_options == @artifact_persistence
 
       wait_step = Repo.get!(WorkflowStep, wait_id)
       assert wait_step.config.session == %{"mode" => "fork", "step_id" => step_id}
@@ -790,35 +839,107 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
     WorkflowStep.update_changeset(existing, attrs)
   end
 
-  defp build_acp_llm_changeset(:create, config) do
+  defp build_acp_llm_changeset(:create, config, persistence_options) do
     WorkflowStep.create_changeset(%WorkflowStep{}, %{
       "name" => "ACP Step",
       "step_type" => "llm_inference",
       "harness" => "acp",
+      "persistence_options" => persistence_options,
       "config" => config
     })
   end
 
-  defp build_acp_llm_changeset(:update, config) do
-    existing =
-      %WorkflowStep{}
-      |> WorkflowStep.create_changeset(%{
-        "name" => "Existing Step",
-        "step_type" => "llm_inference",
-        "harness" => "codex",
-        "config" =>
-          Map.put(
-            config,
-            "agent_config",
-            Map.drop(config["agent_config"], ["provider"])
-          )
-      })
-      |> apply_changes()
+  defp build_acp_llm_changeset(:update_config, config, persistence_options) do
+    existing = %WorkflowStep{
+      name: "Existing Step",
+      step_type: :llm_inference,
+      harness: "codex",
+      config: %LlmInference{prompt: "Existing prompt"}
+    }
 
-    updated_config = %{existing.config | agent_config: config["agent_config"]}
-    existing = %{existing | config: updated_config}
+    WorkflowStep.update_changeset(existing, %{
+      "harness" => "acp",
+      "persistence_options" => persistence_options,
+      "config" => config
+    })
+  end
 
-    WorkflowStep.update_changeset(existing, %{"harness" => "acp"})
+  defp build_acp_llm_changeset(:update_harness, config, persistence_options) do
+    existing = %WorkflowStep{
+      name: "Existing Step",
+      step_type: :llm_inference,
+      harness: "codex",
+      config: %LlmInference{
+        prompt: config["prompt"],
+        output_schema: config["output_schema"],
+        agent_config: config["agent_config"]
+      }
+    }
+
+    WorkflowStep.update_changeset(existing, %{
+      "harness" => "acp",
+      "persistence_options" => persistence_options
+    })
+  end
+
+  defp acp_output_schemas(:update_harness),
+    do: [nil, @strict_schema, @verdict_schema, @scalar_schema]
+
+  defp acp_output_schemas(_operation),
+    do: [@malformed_schema | acp_output_schemas(:update_harness)]
+
+  defp oracle_acp_errors(output_schema, persistence_options, provider, bad_keys) do
+    schema_errors =
+      case output_schema do
+        @malformed_schema -> ["must be a valid JSON Schema"]
+        %{"type" => "object"} -> []
+        nil -> []
+        _non_object -> ["must be ACP StructuredOutput-compatible: top-level type must be object"]
+      end
+
+    provider_errors =
+      if is_nil(provider), do: ["$.agent_config.provider: is required for acp harness"], else: []
+
+    agent_config_errors =
+      Enum.map(bad_keys, &"$.agent_config.#{&1}: is not supported for acp harness") ++
+        provider_errors
+
+    persistence_errors =
+      if persistence_options && is_nil(output_schema),
+        do: ["artifact persistence requires output_schema"],
+        else: []
+
+    config_errors =
+      %{}
+      |> put_errors(:output_schema, schema_errors)
+      |> put_errors(:agent_config, agent_config_errors)
+
+    %{}
+    |> put_errors(:config, config_errors)
+    |> put_errors(:persistence_options, persistence_errors)
+  end
+
+  defp put_errors(errors, _key, empty) when empty in [[], %{}], do: errors
+  defp put_errors(errors, key, list) when is_list(list), do: Map.put(errors, key, Enum.sort(list))
+  defp put_errors(errors, key, nested), do: Map.put(errors, key, nested)
+
+  defp sorted_errors(changeset) do
+    changeset
+    |> errors_on()
+    |> sort_error_lists()
+  end
+
+  defp sort_error_lists(errors) when is_map(errors),
+    do: Map.new(errors, fn {key, value} -> {key, sort_error_lists(value)} end)
+
+  defp sort_error_lists(messages) when is_list(messages), do: Enum.sort(messages)
+
+  defp oracle_route_ref_declared?(schema, field, value) do
+    case get_in(schema, ["properties", field]) do
+      nil -> false
+      %{"enum" => allowed} -> value in allowed
+      _open_string -> true
+    end
   end
 
   defp step_config_for("llm_inference", nil), do: %{"prompt" => "Do work"}
