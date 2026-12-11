@@ -319,7 +319,7 @@ defmodule Sacrum.Realtime.ProjectChannelCdcContractTest do
     ]
 
     assert_payload_includes("session_log_created", session_log_payload_keys)
-    assert_payload_includes("session_log_updated", session_log_payload_keys)
+    refute "session_log_updated" in ProjectChannelCdcContract.regular_event_names()
 
     assert_payload_includes("code_ref_created", [
       :schema_version,

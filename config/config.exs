@@ -18,25 +18,6 @@ config :sacrum, :cdc,
   publication: "sacrum_cdc_publication",
   slot_name: "sacrum_cdc_slot",
   durable_slot: true,
-  subscriptions: [
-    "tasks",
-    "workflows",
-    "workflow_steps",
-    "step_transitions",
-    "workflow_transitions",
-    "step_executions",
-    "task_runs",
-    "session_logs",
-    "task_sections",
-    "task_dependencies",
-    "code_refs",
-    "artifacts",
-    "artifact_links",
-    "daemons",
-    "chat_catalog_entries",
-    "review_threads",
-    "notifications"
-  ],
   modules: [Sacrum.Realtime.Cdc.WalExConsumer]
 
 # Configure the endpoint

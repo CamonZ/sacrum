@@ -7,9 +7,10 @@ defmodule Sacrum.Accounts.SessionLogs.Ingestion do
   process, which replies as soon as the event is accepted. Accepting an event
   assigns its row id and timestamps and broadcasts it as `session_log_created`
   on the project channel, so every event reaches clients in arrival order
-  without waiting on the database or CDC. A row persisted later keeps that id
-  and `inserted_at`, so its CDC `session_log_created` replaces the live entry
-  and history sorts it where it was accepted.
+  without waiting on the database. This broadcast is the only live delivery:
+  `session_logs` is not in the CDC publication. A row persisted later keeps
+  that id and `inserted_at`, so history matches the live entry and sorts it
+  where it was accepted.
 
   Events are grouped by `Sacrum.Accounts.SessionLogs.HarnessItem`:
 

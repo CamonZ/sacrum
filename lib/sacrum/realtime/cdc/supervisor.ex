@@ -3,7 +3,9 @@ defmodule Sacrum.Realtime.Cdc.Supervisor do
 
   use Supervisor
 
-  alias Sacrum.Realtime.Cdc.Config
+  alias Sacrum.Realtime.Cdc.{Config, SlotLag}
+
+  @slot_lag_period :timer.seconds(30)
 
   @spec start_link(term()) :: Supervisor.on_start()
   def start_link(init_arg) do
@@ -22,7 +24,13 @@ defmodule Sacrum.Realtime.Cdc.Supervisor do
 
   defp walex_children do
     if Config.start_consumer?() do
-      [{WalEx.Supervisor, Config.walex_config()}]
+      [
+        {WalEx.Supervisor, Config.walex_config()},
+        {:telemetry_poller,
+         name: Sacrum.Realtime.Cdc.SlotLagPoller,
+         measurements: [{SlotLag, :measure, []}],
+         period: @slot_lag_period}
+      ]
     else
       []
     end

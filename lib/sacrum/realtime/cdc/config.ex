@@ -1,6 +1,8 @@
 defmodule Sacrum.Realtime.Cdc.Config do
   @moduledoc false
 
+  alias Sacrum.Realtime.Cdc.ReplicationGate
+
   @default_tables ~w(
     tasks
     workflows
@@ -9,7 +11,6 @@ defmodule Sacrum.Realtime.Cdc.Config do
     workflow_transitions
     step_executions
     task_runs
-    session_logs
     task_sections
     task_dependencies
     code_refs
@@ -21,16 +22,34 @@ defmodule Sacrum.Realtime.Cdc.Config do
     notifications
   )
 
+  @default_max_transaction_changes 5_000
+  @default_max_transaction_bytes 32 * 1024 * 1024
+  @default_lag_warning_bytes 256 * 1024 * 1024
+
   @spec start_consumer?() :: boolean()
-  def start_consumer? do
-    :sacrum
-    |> Application.get_env(:cdc, [])
-    |> Keyword.get(:start_consumer, false)
+  def start_consumer?, do: Keyword.get(cdc_config(), :start_consumer, false)
+
+  @spec slot_name() :: String.t()
+  def slot_name, do: Keyword.fetch!(cdc_config(), :slot_name)
+
+  @spec lag_warning_bytes() :: pos_integer()
+  def lag_warning_bytes,
+    do: Keyword.get(cdc_config(), :lag_warning_bytes, @default_lag_warning_bytes)
+
+  @spec transaction_budget() :: keyword()
+  def transaction_budget do
+    cdc_config = cdc_config()
+
+    [
+      max_changes:
+        Keyword.get(cdc_config, :max_transaction_changes, @default_max_transaction_changes),
+      max_bytes: Keyword.get(cdc_config, :max_transaction_bytes, @default_max_transaction_bytes)
+    ]
   end
 
   @spec walex_config() :: keyword()
   def walex_config do
-    cdc_config = Application.get_env(:sacrum, :cdc, [])
+    cdc_config = cdc_config()
     repo_config = Application.get_env(:sacrum, Sacrum.Repo, [])
 
     Keyword.merge(
@@ -40,11 +59,14 @@ defmodule Sacrum.Realtime.Cdc.Config do
         subscriptions: Keyword.get(cdc_config, :subscriptions, @default_tables),
         modules: Keyword.get(cdc_config, :modules, [Sacrum.Realtime.Cdc.WalExConsumer]),
         slot_name: Keyword.fetch!(cdc_config, :slot_name),
-        durable_slot: Keyword.get(cdc_config, :durable_slot, true)
+        durable_slot: Keyword.get(cdc_config, :durable_slot, true),
+        message_middleware: ReplicationGate.middleware(transaction_budget())
       ],
       database_config(repo_config)
     )
   end
+
+  defp cdc_config, do: Application.get_env(:sacrum, :cdc, [])
 
   defp database_config(repo_config) do
     case Keyword.get(repo_config, :url) do

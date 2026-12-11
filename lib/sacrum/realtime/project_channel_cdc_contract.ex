@@ -634,22 +634,7 @@ defmodule Sacrum.Realtime.ProjectChannelCdcContract do
       payload_keys: @session_log_event_payload_keys,
       schema_version: @schema_version,
       completeness:
-        "Complete log projection keyed by step_execution_id; clients append this event. Streaming text deltas are published directly by session-log ingestion with the same payload and no stored row."
-    },
-    %{
-      event: "session_log_updated",
-      classification: @entity_projection,
-      source_changes: [
-        %{
-          table: "session_logs",
-          operation: :update,
-          after_image_fields: @session_log_payload_keys
-        }
-      ],
-      payload_keys: @session_log_event_payload_keys,
-      schema_version: @schema_version,
-      completeness:
-        "Complete logical-key log projection keyed by id and step_execution_id; clients replace the existing log row."
+        "Complete log projection keyed by step_execution_id; clients append this event. Session-log ingestion publishes it when an event is accepted, before the row is stored under the same id; session_logs is not in the CDC publication, so no committed-row copy follows. Streaming text deltas use the same payload and are never stored."
     },
     %{
       event: "section_created",

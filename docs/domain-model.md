@@ -997,6 +997,24 @@ completeness guarantees, daemon command exclusions, and snapshot/gap recovery
 rules are defined in
 [WalEx CDC GUI Projection Contract](vtb://artifact/67649d4c-8f2f-43b4-a03a-8a7bc7f9afe6).
 
+#### CDC resource bounds and gaps
+
+`Sacrum.Realtime.Cdc.ReplicationGate` feeds WalEx one decoded message at a
+time, synchronously, so WAL decoding never runs ahead of projection. Each
+transaction is bounded by `max_transaction_changes` (default 5,000) and
+`max_transaction_bytes` of tuple data (default 32 MiB) in `config :sacrum, :cdc`.
+A transaction past either bound, such as a workflow delete that nilifies many
+historical step executions, is skipped instead of buffered: nothing from it is
+projected, `[:sacrum, :cdc, :transaction_skipped]` is emitted, and every user
+owning one of its rows has their sockets disconnected. Clients reconnect and
+refetch their snapshots, which is the gap recovery path. Because the skip
+happens while streaming, a durable slot restarted behind such a transaction
+replays through it instead of crash-looping.
+
+`Sacrum.Realtime.Cdc.SlotLag` polls the slot every 30 seconds and emits
+`[:sacrum, :cdc, :slot_lag]` with the lag in bytes behind the current WAL
+position, logging a warning past `lag_warning_bytes` (default 256 MiB).
+
 Daemon management clients use the authenticated `accounts:me` channel for
 `daemon_created`, `daemon_updated`, and `daemon_deleted` projections. Sacrum
 derives the account from the socket and routes internally through
@@ -1024,8 +1042,7 @@ do not receive those imperative work commands. See
 | `task_run_created` / `task_run_updated` | TaskRun fields | TaskRun lifecycle changes |
 | `task_run_step_changed` | `{schema_version, task_run_id, task_id, from_step_id, to_step_id, status, level}` | Emitted at root or child run start, whenever a task's `current_step_id` changes while a TaskRun exists, and at run-end paths (`to_step_id` is `nil`). Lets pipeline views decrement the source step bucket and increment the destination bucket without refetching. |
 | `task_step_changed` | `{schema_version, task_id, from_step_id, to_step_id, workflow_id, level}` | Emitted when `current_step_id` changes outside orchestrator execution (`assign_workflow`, `advance_to_step`, `move_to_step`). Mirrors `task_run_step_changed` for the manual-move case where no TaskRun exists; only fires when `from != to`. |
-| `session_log_created` | Log fields, including required `logical_key` for new events | Harness event accepted (broadcast live, before persistence), then again from CDC with the same `id` once the row commits; streaming text deltas are only broadcast live |
-| `session_log_updated` | Log fields, including nullable `logical_key` | Historical row updates only; ingestion retries do not update events |
+| `session_log_created` | Log fields, including required `logical_key` for new events | Harness event accepted, broadcast once by session-log ingestion before persistence; the stored row keeps the same `id`. `session_logs` is not in the CDC publication |
 | `section_created` / `section_updated` / `section_deleted` | Section fields | Task section changes |
 | `code_ref_created` / `code_ref_updated` / `code_ref_deleted` | Code reference fields: task/section owner, path, line range, name, description, timestamps | Task detail and evidence reference changes |
 | `run_step` | Execution + step config, project ID | **Daemon channel only** — Run a step |

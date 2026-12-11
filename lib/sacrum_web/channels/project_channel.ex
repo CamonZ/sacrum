@@ -335,16 +335,6 @@ defmodule SacrumWeb.ProjectChannel do
     )
   end
 
-  @spec broadcast_session_log_updated(String.t(), map()) :: :ok | {:error, term()}
-  def broadcast_session_log_updated(project_id, log) do
-    broadcast_project(
-      project_id,
-      "session_log_updated",
-      session_log_payload(log),
-      log
-    )
-  end
-
   # Section broadcasts
 
   @spec broadcast_section_created(String.t(), map()) :: :ok | {:error, term()}
