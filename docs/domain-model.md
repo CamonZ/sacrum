@@ -1015,6 +1015,16 @@ replays through it instead of crash-looping.
 `[:sacrum, :cdc, :slot_lag]` with the lag in bytes behind the current WAL
 position, logging a warning past `lag_warning_bytes` (default 256 MiB).
 
+`Sacrum.Realtime.Cdc.SlotReset` runs at boot, before the Endpoint accepts
+sockets. If the slot trails the current WAL position by more than
+`reset_threshold_bytes` (default 1 GiB), it drops the slot so WalEx recreates
+it at the current position, logs a warning, and emits
+`[:sacrum, :cdc, :slot_reset]` with the discarded lag in bytes. Every client
+connects after the reset and loads fresh snapshots. A slot still held by a
+walsender, such as one left by a killed node, is retried every
+`reset_retry_interval_ms` (default 5 s) for `reset_retry_attempts` (default 15)
+and then kept and replayed; its backend is never terminated.
+
 Daemon management clients use the authenticated `accounts:me` channel for
 `daemon_created`, `daemon_updated`, and `daemon_deleted` projections. Sacrum
 derives the account from the socket and routes internally through

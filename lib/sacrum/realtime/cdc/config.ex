@@ -25,6 +25,9 @@ defmodule Sacrum.Realtime.Cdc.Config do
   @default_max_transaction_changes 5_000
   @default_max_transaction_bytes 32 * 1024 * 1024
   @default_lag_warning_bytes 256 * 1024 * 1024
+  @default_reset_threshold_bytes 1024 * 1024 * 1024
+  @default_reset_retry_attempts 15
+  @default_reset_retry_interval_ms 5_000
 
   @spec start_consumer?() :: boolean()
   def start_consumer?, do: Keyword.get(cdc_config(), :start_consumer, false)
@@ -35,6 +38,20 @@ defmodule Sacrum.Realtime.Cdc.Config do
   @spec lag_warning_bytes() :: pos_integer()
   def lag_warning_bytes,
     do: Keyword.get(cdc_config(), :lag_warning_bytes, @default_lag_warning_bytes)
+
+  @spec slot_reset() :: keyword()
+  def slot_reset do
+    cdc_config = cdc_config()
+
+    [
+      threshold_bytes:
+        Keyword.get(cdc_config, :reset_threshold_bytes, @default_reset_threshold_bytes),
+      retry_attempts:
+        Keyword.get(cdc_config, :reset_retry_attempts, @default_reset_retry_attempts),
+      retry_interval_ms:
+        Keyword.get(cdc_config, :reset_retry_interval_ms, @default_reset_retry_interval_ms)
+    ]
+  end
 
   @spec transaction_budget() :: keyword()
   def transaction_budget do

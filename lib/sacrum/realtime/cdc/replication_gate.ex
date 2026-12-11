@@ -6,8 +6,7 @@ defmodule Sacrum.Realtime.Cdc.ReplicationGate do
   Admitted messages reach the WalEx publisher synchronously, so decoding WAL
   never runs ahead of projection and no mailbox buffers a backlog. The budget
   lives in the connection's process dictionary, the only state WalEx gives a
-  middleware; a reconnect starts a fresh budget, matching Postgres resending
-  relations on a new replication session.
+  middleware.
 
   A skipped transaction is a CDC gap. It is logged, emitted as
   `[:sacrum, :cdc, :transaction_skipped]` telemetry, and recovered by
