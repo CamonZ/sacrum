@@ -68,8 +68,79 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
   def harnesses, do: @harnesses
 
   @spec supports_session_routing?(String.t() | nil) :: boolean()
-  def supports_session_routing?("acp"), do: false
-  def supports_session_routing?(_harness), do: true
+  def supports_session_routing?(harness), do: harness in @harnesses
+
+  @doc """
+  Returns the normalized provider configured on a step, config struct, or config
+  changeset, or `nil` when unset or blank.
+  """
+  @spec configured_provider(with_config() | Config.t() | Ecto.Changeset.t() | nil) ::
+          String.t() | nil
+  def configured_provider(%{config: config}), do: config_provider(config)
+  def configured_provider(config), do: config_provider(config)
+
+  @doc """
+  Normalizes a provider identifier for case-insensitive comparison.
+  Blank strings and non-provider values normalize to `nil`.
+  """
+  @spec normalize_provider(term()) :: String.t() | nil
+  def normalize_provider(provider)
+      when is_atom(provider) and not is_nil(provider) and not is_boolean(provider),
+      do: provider |> Atom.to_string() |> normalize_provider()
+
+  def normalize_provider(provider) when is_binary(provider) do
+    case provider |> String.trim() |> String.downcase() do
+      "" -> nil
+      normalized -> normalized
+    end
+  end
+
+  def normalize_provider(_provider), do: nil
+
+  @doc """
+  Checks whether a session turn from `{source_harness, source_provider}` can be
+  resumed or forked by `{dest_harness, dest_provider}`.
+
+  Both sides must support session routing and share the same harness. When the
+  harness is `"acp"`, both sides must also share the same normalized provider
+  because ACP hosts distinct named agents whose session IDs are not
+  interchangeable.
+  """
+  @spec session_compatibility(
+          {String.t() | nil, term()},
+          {String.t() | nil, term()}
+        ) ::
+          :ok
+          | {:error, {:harness_unsupported, :source | :destination, String.t() | nil}}
+          | {:error, {:harness_mismatch, String.t() | nil, String.t() | nil}}
+          | {:error, {:provider_mismatch, String.t() | nil, String.t() | nil}}
+  def session_compatibility(
+        {source_harness, source_provider},
+        {dest_harness, dest_provider}
+      ) do
+    cond do
+      not supports_session_routing?(dest_harness) ->
+        {:error, {:harness_unsupported, :destination, dest_harness}}
+
+      not supports_session_routing?(source_harness) ->
+        {:error, {:harness_unsupported, :source, source_harness}}
+
+      source_harness != dest_harness ->
+        {:error, {:harness_mismatch, source_harness, dest_harness}}
+
+      dest_harness == "acp" ->
+        compare_acp_providers(
+          normalize_provider(source_provider),
+          normalize_provider(dest_provider)
+        )
+
+      true ->
+        :ok
+    end
+  end
+
+  defp compare_acp_providers(provider, provider), do: :ok
+  defp compare_acp_providers(source, dest), do: {:error, {:provider_mismatch, source, dest}}
 
   @spec step_type_wire_value(atom() | String.t() | nil) :: String.t() | nil
   def step_type_wire_value(nil), do: nil
@@ -85,6 +156,7 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
     |> validate_provider_harness()
     |> validate_provider_output_schema()
     |> validate_harness_agent_config()
+    |> validate_acp_provider()
     |> validate_required([:name])
     |> validate_length(:name, min: 1, max: 255)
     |> validate_inclusion(:harness, @harnesses)
@@ -103,6 +175,7 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
     |> validate_provider_harness()
     |> validate_provider_output_schema()
     |> validate_harness_agent_config()
+    |> validate_acp_provider()
     |> validate_length(:name, min: 1, max: 255)
     |> validate_inclusion(:harness, @harnesses)
     |> validate_persistence_options()
@@ -239,6 +312,24 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
     end
   end
 
+  # ACP fronts several named agents, so the step must say which one it runs.
+  defp validate_acp_provider(changeset) do
+    config = get_field(changeset, :config)
+
+    with :llm_inference <- get_field(changeset, :step_type),
+         "acp" <- get_field(changeset, :harness),
+         nil <- config_provider(config) do
+      add_config_error(
+        changeset,
+        config,
+        :agent_config,
+        "$.agent_config.provider: is required for acp harness"
+      )
+    else
+      _valid -> changeset
+    end
+  end
+
   defp validate_harness_schema("codex", schema) do
     case Strict.validate(schema) do
       :ok -> :ok
@@ -345,14 +436,6 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
   end
 
   defp agent_config_provider(_agent_config), do: nil
-
-  defp normalize_provider(provider) when is_atom(provider) and not is_nil(provider),
-    do: provider |> Atom.to_string() |> normalize_provider()
-
-  defp normalize_provider(provider) when is_binary(provider),
-    do: provider |> String.trim() |> String.downcase()
-
-  defp normalize_provider(_provider), do: nil
 
   defp add_config_error(changeset, config, field, message) do
     invalid_config =

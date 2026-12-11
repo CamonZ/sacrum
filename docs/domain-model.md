@@ -240,10 +240,12 @@ capabilities and does not probe the client's machine.
 | `syncStepTransitions` | `id!`, `transitions!` (list of `StepTransitionInput`: `to_step_id`, `label`, `session`) | `:workflow_step` |
 
 Workflow steps other than `execute` require an explicit `harness` selector with
-the values `codex`, `claude`, and `typesafe`; Sacrum does not infer or default it
-from config. `execute` is provider-independent and rejects a non-null harness.
+the values `codex`, `claude`, `typesafe`, and `acp`; Sacrum does not infer or
+default it from config. `execute` is provider-independent and rejects a non-null harness.
 Built-in providers must use their matching harness: `openai`/`codex` with
-`codex`, `anthropic`/`claude` with `claude`, and `typesafe` with `typesafe`.
+`codex`, `anthropic`/`claude` with `claude`, `typesafe` with `typesafe`, and
+`acp` with `acp`. An `acp` `llm_inference` step must set `agent_config.provider`
+to name the agent it runs.
 These checks apply to `llm_inference` `agent_config.provider` and
 `structured_inference` `provider`. Other provider identifiers are daemon
 configuration and are accepted with any supported harness. Output-schema

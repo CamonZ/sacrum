@@ -40,6 +40,13 @@ defmodule Sacrum.Orchestrator.SessionBinding do
           | {:session_harness_unsupported, %{step_id: Ecto.UUID.t(), harness: String.t() | nil}}
           | {:session_harness_mismatch,
              %{step_id: Ecto.UUID.t(), bound: String.t() | nil, step: String.t() | nil}}
+          | {:session_provider_mismatch,
+             %{
+               step_id: Ecto.UUID.t(),
+               harness: String.t() | nil,
+               bound: String.t() | nil,
+               step: String.t() | nil
+             }}
           | {:session_requires_llm_inference, Ecto.UUID.t()}
 
   @none %{
@@ -97,15 +104,8 @@ defmodule Sacrum.Orchestrator.SessionBinding do
       is_nil(turn) ->
         {:error, {:session_not_found, source}}
 
-      not WorkflowStep.supports_session_routing?(turn.harness) ->
-        {:error, {:session_harness_unsupported, %{step_id: source, harness: turn.harness}}}
-
-      turn.harness == step.harness ->
-        {:ok, continuation(mode, turn, execution_id)}
-
       true ->
-        {:error,
-         {:session_harness_mismatch, %{step_id: source, bound: turn.harness, step: step.harness}}}
+        resolve_compatible_turn(step, mode, source, turn, execution_id)
     end
   end
 
@@ -113,6 +113,34 @@ defmodule Sacrum.Orchestrator.SessionBinding do
     do: {:ok, %{@none | conversation_root_execution_id: execution_id}}
 
   def resolve_turn(_step, _directive, _turn, _execution_id), do: {:ok, @none}
+
+  defp resolve_compatible_turn(step, mode, source, turn, execution_id) do
+    source_pair = {turn.harness, turn_provider(turn)}
+    dest_pair = {step.harness, WorkflowStep.configured_provider(step)}
+
+    case WorkflowStep.session_compatibility(source_pair, dest_pair) do
+      :ok ->
+        {:ok, continuation(mode, turn, execution_id)}
+
+      {:error, {:harness_unsupported, :source, harness}} ->
+        {:error, {:session_harness_unsupported, %{step_id: source, harness: harness}}}
+
+      {:error, {:harness_mismatch, bound, step_harness}} ->
+        {:error,
+         {:session_harness_mismatch, %{step_id: source, bound: bound, step: step_harness}}}
+
+      {:error, {:provider_mismatch, bound, step_provider}} ->
+        {:error,
+         {:session_provider_mismatch,
+          %{step_id: source, harness: step.harness, bound: bound, step: step_provider}}}
+    end
+  end
+
+  defp turn_provider(turn) do
+    WorkflowStep.normalize_provider(Map.get(turn, :provider)) ||
+      WorkflowStep.normalize_provider(Map.get(turn, :model_provider)) ||
+      WorkflowStep.configured_provider(Map.get(turn, :config))
+  end
 
   defp continuation(:resume, turn, _execution_id) do
     %{
@@ -187,9 +215,28 @@ defmodule Sacrum.Orchestrator.SessionBinding do
       id: e.id,
       root: e.conversation_root_execution_id,
       native_session_id: e.native_session_id,
-      harness: e.harness
+      harness: e.harness,
+      model_provider: e.model_provider,
+      config: e.config
     })
     |> Repo.one()
+    |> normalize_turn()
+  end
+
+  defp normalize_turn(nil), do: nil
+
+  defp normalize_turn(turn) do
+    provider =
+      WorkflowStep.normalize_provider(turn.model_provider) ||
+        WorkflowStep.configured_provider(turn.config)
+
+    %{
+      id: turn.id,
+      root: turn.root,
+      native_session_id: turn.native_session_id,
+      harness: turn.harness,
+      provider: provider
+    }
   end
 
   defp completed(scope, task_run_id) do

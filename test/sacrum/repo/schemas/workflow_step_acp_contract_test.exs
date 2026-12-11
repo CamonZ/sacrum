@@ -6,9 +6,9 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
   alias Sacrum.Accounts.SessionLogs.UsageRollups
   alias Sacrum.HarnessDaemonGen
   alias Sacrum.Orchestrator.{ExecutionDispatcher, SessionBinding}
-  alias Sacrum.QueryCounter
   alias Sacrum.Repo.{Projects, Users, WorkflowBundles, Workflows, WorkflowSteps}
   alias Sacrum.Repo.Schemas.{DaemonReport, SessionLog, StepExecution, Task, TaskRun, WorkflowStep}
+  alias Sacrum.Repo.Schemas.WorkflowStep.Config.LlmInference
   alias Sacrum.Routing.SessionDirective
 
   @strict_schema %{
@@ -75,8 +75,15 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
         assert changeset.valid? == expected_valid?,
                "mismatch for operation=#{operation} step_type=#{step_type} harness=#{inspect(harness)} provider=#{inspect(provider)} errors=#{inspect(errors_on(changeset))}"
 
-        unless expected_valid? do
-          assert Map.has_key?(errors_on(changeset), :harness)
+        cond do
+          expected_valid? ->
+            :ok
+
+          step_type == "llm_inference" and harness == "acp" and is_nil(provider) ->
+            assert "$.agent_config.provider: is required for acp harness" in errors_on(changeset).config.agent_config
+
+          true ->
+            assert Map.has_key?(errors_on(changeset), :harness)
         end
       end
     end
@@ -107,7 +114,9 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
           |> maybe_put("output_schema", if(include_output_schema?, do: @strict_schema))
 
         changeset = build_acp_llm_changeset(operation, config)
-        expected_valid? = not include_output_schema? and bad_keys == []
+
+        expected_valid? =
+          not is_nil(provider) and not include_output_schema? and bad_keys == []
 
         assert changeset.valid? == expected_valid?,
                "mismatch for operation=#{operation} output_schema=#{include_output_schema?} bad_keys=#{inspect(bad_keys)} errors=#{inspect(errors_on(changeset))}"
@@ -117,6 +126,10 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
                    :config,
                    :output_schema
                  ])
+        end
+
+        if is_nil(provider) do
+          assert "$.agent_config.provider: is required for acp harness" in errors_on(changeset).config.agent_config
         end
 
         for key <- bad_keys do
@@ -135,7 +148,7 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
           "step_type" => "llm_inference",
           "harness" => "acp",
           "persistence_options" => %{"artifact" => %{"logical_name" => "report"}},
-          "config" => %{"prompt" => "Write report"}
+          "config" => %{"prompt" => "Write report", "agent_config" => %{"provider" => "vibe"}}
         })
 
       refute without_schema.valid?
@@ -157,55 +170,65 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
   end
 
   describe "session routing oracle across directives, carriers, and dispatch" do
-    property "SessionDirective.validate_source and validate_workflow_source match the harness routing oracle" do
+    property "SessionDirective.validate_source and validate_workflow_source match the harness and ACP provider oracle" do
       workflow_id = Ecto.UUID.generate()
+
+      provider_gen =
+        member_of([
+          nil,
+          "",
+          "   ",
+          "antigravity",
+          " Antigravity ",
+          "vibe",
+          "gemini-neon"
+        ])
 
       check all(
               source_harness <- member_of(["codex", "claude", "typesafe", "acp"]),
               dest_harness <- member_of(["codex", "claude", "typesafe", "acp"]),
+              source_provider <- provider_gen,
+              dest_provider <- provider_gen,
               mode <- member_of([:new, :resume, :fork]),
               explicit_source? <- boolean(),
-              max_runs: 200
+              max_runs: 300
             ) do
         source_step = %WorkflowStep{
           id: Ecto.UUID.generate(),
           workflow_id: workflow_id,
           step_type: :llm_inference,
-          harness: source_harness
+          harness: source_harness,
+          config: %LlmInference{agent_config: maybe_put(%{}, "provider", source_provider)}
         }
 
         dest_step = %WorkflowStep{
           id: Ecto.UUID.generate(),
           workflow_id: workflow_id,
           step_type: :llm_inference,
-          harness: dest_harness
+          harness: dest_harness,
+          config: %LlmInference{agent_config: maybe_put(%{}, "provider", dest_provider)}
         }
 
         steps = %{source_step.id => source_step, dest_step.id => dest_step}
         step_id = if mode != :new and explicit_source?, do: source_step.id
         directive = %{mode: mode, step_id: step_id}
 
-        expected_source_ok? =
-          case {mode, step_id} do
-            {:new, _} ->
-              true
-
-            {_, nil} ->
-              dest_harness != "acp"
-
-            {_, _id} ->
-              source_harness != "acp" and dest_harness != "acp" and source_harness == dest_harness
-          end
+        expected_source =
+          oracle_validate_source(
+            mode,
+            step_id,
+            source_harness,
+            source_provider,
+            dest_harness,
+            dest_provider
+          )
 
         result = SessionDirective.validate_source(directive, dest_step, "$.session", steps)
-        assert result == :ok == expected_source_ok?
 
-        expected_workflow_ok? =
-          case {mode, step_id} do
-            {:new, _} -> true
-            {_, nil} -> false
-            {_, _id} -> source_harness != "acp"
-          end
+        assert result == expected_source,
+               "source mismatch for mode=#{mode} explicit=#{explicit_source?} source={#{source_harness}, #{inspect(source_provider)}} dest={#{dest_harness}, #{inspect(dest_provider)}} got=#{inspect(result)} expected=#{inspect(expected_source)}"
+
+        expected_workflow_ok? = mode == :new or not is_nil(step_id)
 
         wf_result =
           SessionDirective.validate_workflow_source(directive, workflow_id, "$.session", steps)
@@ -214,17 +237,23 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
       end
     end
 
-    property "SessionBinding.resolve_turn rejects resume and fork when step or turn uses acp" do
+    property "SessionBinding.resolve_turn enforces harness and ACP same-provider compatibility across provider sources" do
+      provider_gen = member_of([nil, "", "  ", "antigravity", " Antigravity ", "vibe"])
+
       check all(
               step_harness <- member_of(["codex", "claude", "typesafe", "acp"]),
               turn_harness <- member_of([nil, "codex", "claude", "typesafe", "acp"]),
+              step_provider <- provider_gen,
+              turn_model_provider <- provider_gen,
+              turn_config_provider <- provider_gen,
               mode <- member_of([:new, :resume, :fork]),
-              max_runs: 200
+              max_runs: 300
             ) do
         step = %WorkflowStep{
           id: Ecto.UUID.generate(),
           step_type: :llm_inference,
-          harness: step_harness
+          harness: step_harness,
+          config: %LlmInference{agent_config: maybe_put(%{}, "provider", step_provider)}
         }
 
         source_id = Ecto.UUID.generate()
@@ -241,66 +270,67 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
               id: Ecto.UUID.generate(),
               root: Ecto.UUID.generate(),
               native_session_id: "native-session-1",
-              harness: turn_harness
+              harness: turn_harness,
+              model_provider: turn_model_provider,
+              config: %LlmInference{
+                agent_config: maybe_put(%{}, "provider", turn_config_provider)
+              }
             }
           end
 
         actual = SessionBinding.resolve_turn(step, directive, turn, execution_id)
 
-        case {mode, step_harness, turn} do
-          {:new, _, _} ->
-            assert {:ok, %{conversation_root_execution_id: ^execution_id, resume_session_id: nil}} =
-                     actual
+        expected =
+          oracle_resolve_turn(
+            mode,
+            step_harness,
+            step_provider,
+            turn,
+            source_id,
+            execution_id
+          )
 
-          {_, "acp", _} ->
-            assert actual ==
-                     {:error, {:session_harness_unsupported, %{step_id: step.id, harness: "acp"}}}
-
-          {_, _, nil} ->
-            assert actual == {:error, {:session_not_found, source_id}}
-
-          {_, _, %{harness: "acp"}} ->
-            assert actual ==
-                     {:error,
-                      {:session_harness_unsupported, %{step_id: source_id, harness: "acp"}}}
-
-          {_, h, %{harness: h}} ->
-            assert {:ok, %{resume_session_id: "native-session-1"}} = actual
-
-          {_, h, %{harness: other}} ->
-            assert actual ==
-                     {:error,
-                      {:session_harness_mismatch, %{step_id: source_id, bound: other, step: h}}}
-        end
+        assert actual == expected,
+               "resolve_turn mismatch for mode=#{mode} step={#{step_harness}, #{inspect(step_provider)}} turn=#{inspect(turn)} got=#{inspect(actual)} expected=#{inspect(expected)}"
       end
     end
 
-    test "save-time carriers and dispatch reject acp resume/fork and allow mode new" do
+    test "save-time carriers allow same-provider acp resume/fork and reject cross-provider acp" do
       {user, project} = create_user_and_project()
       {:ok, workflow} = Workflows.insert(project, %{name: "ACP Flow", user_id: user.id})
+      {:ok, other_workflow} = Workflows.insert(project, %{name: "ACP Other", user_id: user.id})
 
       {:ok, acp_a} =
         WorkflowSteps.insert(workflow, %{
-          name: "ACP A",
+          name: "ACP Antigravity A",
           step_order: 1,
           step_type: :llm_inference,
           harness: "acp",
-          config: %{"prompt" => "Step A", "agent_config" => %{"provider" => "gemini-neon"}}
+          config: %{"prompt" => "Step A", "agent_config" => %{"provider" => "antigravity"}}
         })
 
       {:ok, acp_b} =
         WorkflowSteps.insert(workflow, %{
-          name: "ACP B",
+          name: "ACP Antigravity B",
           step_order: 2,
           step_type: :llm_inference,
           harness: "acp",
-          config: %{"prompt" => "Step B"}
+          config: %{"prompt" => "Step B", "agent_config" => %{"provider" => " Antigravity "}}
+        })
+
+      {:ok, acp_vibe} =
+        WorkflowSteps.insert(workflow, %{
+          name: "ACP Vibe",
+          step_order: 3,
+          step_type: :llm_inference,
+          harness: "acp",
+          config: %{"prompt" => "Step Vibe", "agent_config" => %{"provider" => "vibe"}}
         })
 
       {:ok, stop_step} =
         WorkflowSteps.insert(workflow, %{
           name: "Pause",
-          step_order: 3,
+          step_order: 5,
           step_type: :stop,
           harness: "acp"
         })
@@ -308,92 +338,115 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
       {:ok, route_step} =
         WorkflowSteps.insert(workflow, %{
           name: "Router",
-          step_order: 4,
+          step_order: 6,
           step_type: :route,
           harness: "acp"
         })
 
-      {:ok, _} =
-        WorkflowSteps.sync_transitions(acp_a, [
-          %{to_step_id: acp_b.id, session: %{"mode" => "new"}}
-        ])
+      {:ok, _other_entry} =
+        WorkflowSteps.insert(other_workflow, %{
+          name: "Other Entry",
+          step_order: 1,
+          step_type: :llm_inference,
+          harness: "acp",
+          config: %{"prompt" => "Other", "agent_config" => %{"provider" => "antigravity"}}
+        })
 
-      assert {:error, transition_cs} =
+      # Same-provider ACP step transitions (mode new, resume, fork) succeed.
+      assert {:ok, _} =
                WorkflowSteps.sync_transitions(acp_a, [
-                 %{to_step_id: acp_b.id, session: %{"mode" => "resume"}}
+                 %{to_step_id: acp_b.id, session: %{"mode" => "resume", "step_id" => acp_a.id}}
                ])
 
-      assert Enum.any?(
-               errors_on(transition_cs).session,
-               &(&1 =~ "resume and fork are not supported for acp harness")
-             )
-
-      assert {:error, stop_cs} =
+      assert {:ok, _} =
                WorkflowSteps.sync_transitions(stop_step, [
                  %{to_step_id: acp_b.id, session: %{"mode" => "fork", "step_id" => acp_a.id}}
                ])
 
+      # Cross-provider ACP step transitions are rejected.
+      assert {:error, cross_provider_cs} =
+               WorkflowSteps.sync_transitions(acp_a, [
+                 %{to_step_id: acp_vibe.id, session: %{"mode" => "resume", "step_id" => acp_a.id}}
+               ])
+
       assert Enum.any?(
-               errors_on(stop_cs).session,
-               &(&1 =~ "resume and fork are not supported for acp harness")
+               errors_on(cross_provider_cs).session,
+               &(&1 =~ "must use the same ACP provider as the destination step")
              )
 
-      route_config = %{
+      # Updating a step's ACP provider to mismatch an existing resume/fork edge is rejected.
+      assert {:error, update_provider_cs} =
+               WorkflowSteps.update(acp_b, %{
+                 config: %{"prompt" => "Step B", "agent_config" => %{"provider" => "vibe"}}
+               })
+
+      assert Enum.any?(
+               errors_on(update_provider_cs).session,
+               &(&1 =~ "must use the same ACP provider as the destination step")
+             )
+
+      # wait_children accepts fork:<acp_step>.
+      assert {:ok, wait_step} =
+               WorkflowSteps.insert(workflow, %{
+                 name: "Wait",
+                 step_order: 7,
+                 step_type: :wait_children,
+                 harness: "acp",
+                 config: %{"session" => %{"mode" => "fork", "step_id" => acp_a.id}}
+               })
+
+      assert wait_step.config.session == %{"mode" => "fork", "step_id" => acp_a.id}
+
+      # Route rules accept intra-workflow same-provider ACP resume and inter-workflow ACP fork.
+      valid_route_config = %{
         "version" => 1,
         "match_policy" => "exactly_one",
         "rules" => [
           %{
-            "id" => "continue",
+            "id" => "continue_same",
             "when" => %{"ref" => "task.level", "op" => "eq", "value" => "task"},
             "transition" => %{"type" => "intra_workflow", "step_id" => acp_b.id},
+            "session" => %{"mode" => "resume", "step_id" => acp_a.id}
+          },
+          %{
+            "id" => "handoff_inter",
+            "when" => %{"ref" => "task.level", "op" => "eq", "value" => "ticket"},
+            "transition" => %{
+              "type" => "inter_workflow",
+              "workflow_id" => other_workflow.id
+            },
+            "session" => %{"mode" => "fork", "step_id" => acp_a.id}
+          }
+        ]
+      }
+
+      assert {:ok, _} =
+               WorkflowSteps.update(route_step, %{config: %{"route_config" => valid_route_config}})
+
+      # Route rule rejects cross-provider ACP resume.
+      bad_route_config = %{
+        "version" => 1,
+        "match_policy" => "exactly_one",
+        "rules" => [
+          %{
+            "id" => "continue_cross",
+            "when" => %{"ref" => "task.level", "op" => "eq", "value" => "task"},
+            "transition" => %{"type" => "intra_workflow", "step_id" => acp_vibe.id},
             "session" => %{"mode" => "resume", "step_id" => acp_a.id}
           }
         ]
       }
 
       assert {:error, route_cs} =
-               WorkflowSteps.update(route_step, %{config: %{"route_config" => route_config}})
+               WorkflowSteps.update(route_step, %{config: %{"route_config" => bad_route_config}})
 
       assert Enum.any?(
                errors_on(route_cs).route_config,
-               &(&1 =~ "resume and fork are not supported for acp harness")
+               &(&1 =~ "must use the same ACP provider as the destination step")
              )
-
-      assert {:error, wait_cs} =
-               WorkflowSteps.insert(workflow, %{
-                 name: "Wait",
-                 step_order: 5,
-                 step_type: :wait_children,
-                 harness: "acp",
-                 config: %{"session" => %{"mode" => "fork", "step_id" => acp_a.id}}
-               })
-
-      assert Enum.any?(
-               errors_on(wait_cs).config,
-               &(&1 =~ "resume and fork are not supported for acp harness")
-             )
-
-      task_run = %TaskRun{
-        id: Ecto.UUID.generate(),
-        user_id: user.id,
-        project_id: project.id,
-        task_id: Ecto.UUID.generate()
-      }
-
-      assert {{:error, {:session_harness_unsupported, %{step_id: acp_b_id, harness: "acp"}}}, []} =
-               QueryCounter.capture(fn ->
-                 SessionBinding.resolve(
-                   task_run,
-                   acp_b,
-                   %SessionDirective{mode: :resume, step_id: acp_a.id},
-                   Ecto.UUID.generate()
-                 )
-               end)
-
-      assert acp_b_id == acp_b.id
     end
 
-    test "switching an existing codex step to acp is rejected when referenced by resume or fork" do
+    test "switching an existing codex step to acp is rejected as a harness mismatch when referenced by resume or fork" do
       {user, project} = create_user_and_project()
       {:ok, workflow} = Workflows.insert(project, %{name: "Switch Flow", user_id: user.id})
 
@@ -420,17 +473,21 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
           %{to_step_id: step_b.id, session: %{"mode" => "resume", "step_id" => step_a.id}}
         ])
 
-      assert {:error, changeset} = WorkflowSteps.update(step_b, %{harness: "acp"})
+      assert {:error, changeset} =
+               WorkflowSteps.update(step_b, %{
+                 harness: "acp",
+                 config: %{"prompt" => "B", "agent_config" => %{"provider" => "vibe"}}
+               })
 
       assert Enum.any?(
                errors_on(changeset).session,
-               &(&1 =~ "resume and fork are not supported for acp harness")
+               &(&1 =~ "must use the same harness as the destination step")
              )
     end
   end
 
   describe "end-to-end ACP bundle, dispatch, daemon report, session logs, and GraphQL metadata" do
-    test "workflow bundles import acp steps and reject invalid acp bundle configs" do
+    test "workflow bundles import acp steps with resume/fork directives and reject cross-provider acp bundles" do
       {user, project} = create_user_and_project()
 
       bundle = %{
@@ -456,10 +513,35 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
                 }
               },
               %{
+                "step_ref" => "review",
+                "name" => "Review",
+                "step_type" => "llm_inference",
+                "step_order" => 2,
+                "harness" => "acp",
+                "config" => %{
+                  "version" => 1,
+                  "prompt" => "Review {{ task.title }}",
+                  "agent_config" => %{
+                    "provider" => "gemini-neon"
+                  }
+                }
+              },
+              %{
+                "step_ref" => "wait",
+                "name" => "Wait Children",
+                "step_type" => "wait_children",
+                "step_order" => 3,
+                "harness" => "acp",
+                "config" => %{
+                  "version" => 1,
+                  "session" => %{"mode" => "fork", "step_ref" => "implement"}
+                }
+              },
+              %{
                 "step_ref" => "done",
                 "name" => "Done",
                 "step_type" => "finish",
-                "step_order" => 2,
+                "step_order" => 4,
                 "harness" => "acp"
               }
             ]
@@ -468,6 +550,15 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
         "step_edges" => [
           %{
             "from" => %{"workflow_ref" => "acp_flow", "step_ref" => "implement"},
+            "to" => %{"workflow_ref" => "acp_flow", "step_ref" => "review"},
+            "session" => %{"mode" => "resume", "step_ref" => "implement"}
+          },
+          %{
+            "from" => %{"workflow_ref" => "acp_flow", "step_ref" => "review"},
+            "to" => %{"workflow_ref" => "acp_flow", "step_ref" => "wait"}
+          },
+          %{
+            "from" => %{"workflow_ref" => "acp_flow", "step_ref" => "wait"},
             "to" => %{"workflow_ref" => "acp_flow", "step_ref" => "done"}
           }
         ]
@@ -475,6 +566,8 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
 
       assert {:ok, imported} = Accounts.WorkflowBundles.import(user.id, project.id, bundle)
       step_id = get_in(imported.step_mappings, ["acp_flow", "implement"])
+      review_id = get_in(imported.step_mappings, ["acp_flow", "review"])
+      wait_id = get_in(imported.step_mappings, ["acp_flow", "wait"])
 
       step = Repo.get!(WorkflowStep, step_id)
       assert step.harness == "acp"
@@ -482,6 +575,18 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
       assert step.config.agent_config["model"] == "gemini-4-neon"
       assert step.config.agent_config["speed_tier"] == "fast"
 
+      wait_step = Repo.get!(WorkflowStep, wait_id)
+      assert wait_step.config.session == %{"mode" => "fork", "step_id" => step_id}
+
+      transition =
+        Repo.get_by!(Sacrum.Repo.Schemas.StepTransition,
+          from_step_id: step_id,
+          to_step_id: review_id
+        )
+
+      assert transition.session == %{"mode" => "resume", "step_id" => step_id}
+
+      # Rejects unsupported agent_config key in ACP bundle.
       invalid_bundle =
         put_in(bundle, ["workflows", Access.at(0), "name"], "ACP Flow Invalid")
         |> put_in(
@@ -499,6 +604,30 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
 
       assert {:error, %Ecto.Changeset{}} =
                WorkflowBundles.import(user.id, project.id, invalid_bundle)
+
+      # Rejects cross-provider ACP session directive in bundle.
+      cross_provider_bundle =
+        put_in(bundle, ["workflows", Access.at(0), "name"], "ACP Flow Cross Provider")
+        |> put_in(
+          [
+            "workflows",
+            Access.at(0),
+            "steps",
+            Access.at(1),
+            "config",
+            "agent_config",
+            "provider"
+          ],
+          "vibe"
+        )
+
+      assert {:error, %Ecto.Changeset{} = cross_cs} =
+               WorkflowBundles.import(user.id, project.id, cross_provider_bundle)
+
+      assert Enum.any?(
+               errors_on(cross_cs).bundle,
+               &(&1 =~ "must use the same ACP provider as the destination step")
+             )
     end
 
     test "ExecutionDispatcher, CommandBroadcaster, DaemonReport, and UsageRollups handle acp cleanly" do
@@ -723,6 +852,8 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
       oracle_provider_matches_harness?(effective_provider, harness)
   end
 
+  defp oracle_step_valid?("llm_inference", "acp", nil), do: false
+
   defp oracle_step_valid?("llm_inference", harness, provider) do
     harness in ["codex", "claude", "typesafe", "acp"] and
       oracle_provider_matches_harness?(provider, harness)
@@ -739,6 +870,101 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
       "acp" -> harness == "acp"
       _custom_or_nil -> true
     end
+  end
+
+  defp oracle_normalize_provider(value) when is_binary(value) do
+    case value |> String.trim() |> String.downcase() do
+      "" -> nil
+      normalized -> normalized
+    end
+  end
+
+  defp oracle_normalize_provider(_), do: nil
+
+  defp oracle_validate_source(:new, _step_id, _sh, _sp, _dh, _dp), do: :ok
+  defp oracle_validate_source(_mode, nil, _sh, _sp, _dh, _dp), do: :ok
+
+  defp oracle_validate_source(_mode, _step_id, sh, _sp, dh, _dp) when sh != dh do
+    {:error,
+     %{path: "$.session.step_id", message: "must use the same harness as the destination step"}}
+  end
+
+  defp oracle_validate_source(_mode, _step_id, "acp", sp, "acp", dp) do
+    if oracle_normalize_provider(sp) == oracle_normalize_provider(dp) do
+      :ok
+    else
+      {:error,
+       %{
+         path: "$.session.step_id",
+         message: "must use the same ACP provider as the destination step"
+       }}
+    end
+  end
+
+  defp oracle_validate_source(_mode, _step_id, _sh, _sp, _dh, _dp), do: :ok
+
+  defp oracle_resolve_turn(:new, _step_harness, _step_provider, _turn, _source_id, execution_id) do
+    {:ok,
+     %{
+       resume_session_id: nil,
+       conversation_root_execution_id: execution_id,
+       forked_from_execution_id: nil
+     }}
+  end
+
+  defp oracle_resolve_turn(_mode, _step_harness, _step_provider, nil, source_id, _execution_id) do
+    {:error, {:session_not_found, source_id}}
+  end
+
+  defp oracle_resolve_turn(
+         _mode,
+         step_harness,
+         _step_provider,
+         %{harness: turn_harness},
+         source_id,
+         _eid
+       )
+       when step_harness != turn_harness do
+    {:error,
+     {:session_harness_mismatch, %{step_id: source_id, bound: turn_harness, step: step_harness}}}
+  end
+
+  defp oracle_resolve_turn(mode, "acp", step_provider, turn, source_id, execution_id) do
+    turn_provider =
+      oracle_normalize_provider(turn.model_provider) ||
+        oracle_normalize_provider(turn.config.agent_config["provider"])
+
+    step_norm = oracle_normalize_provider(step_provider)
+
+    if turn_provider == step_norm do
+      oracle_continuation(mode, turn, execution_id)
+    else
+      {:error,
+       {:session_provider_mismatch,
+        %{step_id: source_id, harness: "acp", bound: turn_provider, step: step_norm}}}
+    end
+  end
+
+  defp oracle_resolve_turn(mode, _step_harness, _step_provider, turn, _source_id, execution_id) do
+    oracle_continuation(mode, turn, execution_id)
+  end
+
+  defp oracle_continuation(:resume, turn, _execution_id) do
+    {:ok,
+     %{
+       resume_session_id: turn.native_session_id,
+       conversation_root_execution_id: turn.root,
+       forked_from_execution_id: nil
+     }}
+  end
+
+  defp oracle_continuation(:fork, turn, execution_id) do
+    {:ok,
+     %{
+       resume_session_id: turn.native_session_id,
+       conversation_root_execution_id: execution_id,
+       forked_from_execution_id: turn.id
+     }}
   end
 
   defp maybe_put(map, _key, nil), do: map
