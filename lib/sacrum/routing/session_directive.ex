@@ -7,7 +7,7 @@ defmodule Sacrum.Routing.SessionDirective do
   names the step whose conversation is resumed or forked and defaults to the
   destination; it is not allowed with `new`. The step it names must be an
   `llm_inference` step of the destination's workflow on the destination's
-  harness.
+  harness (and, for `acp`, the same configured provider).
 
   This module owns the shape and those step rules; which destinations a
   carrier may point a directive at is checked by the carrier's validator.
@@ -142,23 +142,36 @@ defmodule Sacrum.Routing.SessionDirective do
 
   def validate_source(%{step_id: step_id}, destination, path, steps) do
     case Map.get(steps, step_id) do
-      %{step_type: :llm_inference, workflow_id: workflow_id, harness: harness}
+      %{step_type: :llm_inference, workflow_id: workflow_id} = source
       when workflow_id == destination.workflow_id ->
-        validate_pair_harnesses(harness, destination.harness, path)
+        validate_pair(source, destination, path)
 
       _step ->
         {:error, error("#{path}.step_id", "must be an llm_inference step in this workflow")}
     end
   end
 
-  defp validate_pair_harnesses(source_harness, destination_harness, path) do
-    with :ok <- validate_session_harness(destination_harness, path),
-         :ok <- validate_session_harness(source_harness, "#{path}.step_id") do
-      if source_harness == destination_harness do
+  defp validate_pair(source, destination, path) do
+    source_pair = {source.harness, WorkflowStep.configured_provider(source)}
+    dest_pair = {destination.harness, WorkflowStep.configured_provider(destination)}
+
+    case WorkflowStep.session_compatibility(source_pair, dest_pair) do
+      :ok ->
         :ok
-      else
+
+      {:error, {:harness_unsupported, :destination, harness}} ->
+        {:error, error(path, "resume and fork are not supported for #{harness} harness")}
+
+      {:error, {:harness_unsupported, :source, harness}} ->
+        {:error,
+         error("#{path}.step_id", "resume and fork are not supported for #{harness} harness")}
+
+      {:error, {:harness_mismatch, _source_harness, _dest_harness}} ->
         {:error, error("#{path}.step_id", "must use the same harness as the destination step")}
-      end
+
+      {:error, {:provider_mismatch, _source_provider, _dest_provider}} ->
+        {:error,
+         error("#{path}.step_id", "must use the same ACP provider as the destination step")}
     end
   end
 

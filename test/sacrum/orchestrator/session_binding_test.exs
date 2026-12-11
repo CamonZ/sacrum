@@ -87,18 +87,32 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
 
     property "completed conversation turns match a newest-first scan after each history change",
              ctx do
-      steps = [create_step(ctx, "Source"), create_step(ctx, "Other", harness: "claude")]
+      steps = [
+        create_step(ctx, "Source"),
+        create_step(ctx, "Other", harness: "claude"),
+        create_step(ctx, "ACP Antigravity",
+          harness: "acp",
+          config: %{"prompt" => "work", "agent_config" => %{"provider" => "antigravity"}}
+        ),
+        create_step(ctx, "ACP Vibe",
+          harness: "acp",
+          config: %{"prompt" => "work", "agent_config" => %{"provider" => "vibe"}}
+        )
+      ]
 
       command =
         tuple(
-          {integer(0..1), integer(0..1), member_of([:new, :resume, :retry]),
-           member_of(["completed", "failed"]), member_of([nil, "native"])}
+          {integer(0..1), integer(0..3), member_of([:new, :resume, :retry]),
+           member_of(["completed", "failed"]), member_of([nil, "native"]),
+           member_of([nil, "antigravity", "vibe"])}
         )
 
       check all(commands <- list_of(command, min_length: 1, max_length: 12), max_runs: 30) do
         runs = [create_task_run(ctx), create_task_run(ctx)]
 
-        Enum.reduce(commands, [], fn {run_index, step_index, mode, status, native}, history ->
+        Enum.reduce(commands, [], fn {run_index, step_index, mode, status, native,
+                                      reported_provider},
+                                     history ->
           run = Enum.at(runs, run_index)
           step = Enum.at(steps, step_index)
           id = Ecto.UUID.generate()
@@ -120,6 +134,8 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
               step_id: step.id,
               step_name: step.name,
               harness: step.harness,
+              model_provider: reported_provider,
+              config: step.config,
               status: status,
               native_session_id: native && "native-#{id}",
               conversation_root_execution_id: root
@@ -138,7 +154,7 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
               directive = %SessionDirective{mode: mode, step_id: source_step.id}
 
               assert SessionBinding.resolve_turn(destination, directive, actual, next_id) ==
-                       oracle_resolution(expected, destination.harness, directive, next_id)
+                       oracle_resolution(expected, destination, directive, next_id)
             end
           end
 
@@ -316,6 +332,71 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
       assert mismatch == %{step_id: a.id, bound: a1.harness, step: "claude"}
     end
 
+    test "resolves matching-provider acp resume/fork and rejects cross-provider acp at dispatch",
+         ctx do
+      acp_a =
+        create_step(ctx, "ACP A",
+          harness: "acp",
+          config: %{"prompt" => "Step A", "agent_config" => %{"provider" => "antigravity"}}
+        )
+
+      acp_b =
+        create_step(ctx, "ACP B",
+          harness: "acp",
+          config: %{"prompt" => "Step B", "agent_config" => %{"provider" => " Antigravity "}}
+        )
+
+      acp_vibe =
+        create_step(ctx, "ACP Vibe",
+          harness: "acp",
+          config: %{"prompt" => "Step Vibe", "agent_config" => %{"provider" => "vibe"}}
+        )
+
+      a1 = dispatch!(ctx, acp_a)
+      complete(a1, "acp-native-1")
+      flush_broadcasts()
+
+      # Same-provider ACP resume (resolved from rendered config.agent_config.provider when model_provider is nil).
+      assert {:ok, b1} = dispatch(ctx, acp_b, resume(acp_a))
+      assert b1.resume_session_id == "acp-native-1"
+      assert b1.conversation_root_execution_id == a1.id
+      assert b1.forked_from_execution_id == nil
+      assert_receive %Phoenix.Socket.Broadcast{event: "run_step", payload: resume_payload}
+      assert resume_payload.session == %{mode: "resume", resume_id: "acp-native-1"}
+
+      # Same-provider ACP fork across a linked run (e.g. inter_workflow / child run).
+      linked = create_task_run(ctx)
+
+      assert {:ok, f1} =
+               dispatch(ctx, acp_b, Map.put(fork(acp_a), "task_run_id", ctx.task_run.id), linked)
+
+      assert f1.resume_session_id == "acp-native-1"
+      assert f1.conversation_root_execution_id == f1.id
+      assert f1.forked_from_execution_id == a1.id
+      assert_receive %Phoenix.Socket.Broadcast{event: "run_step", payload: fork_payload}
+      assert fork_payload.session == %{mode: "fork", resume_id: "acp-native-1"}
+
+      # Cross-provider ACP continuation across a linked run fails at dispatch without broadcasting.
+      cross_run = create_task_run(ctx)
+
+      assert {:error, {:session_provider_mismatch, mismatch}} =
+               dispatch(
+                 ctx,
+                 acp_vibe,
+                 Map.put(fork(acp_a), "task_run_id", ctx.task_run.id),
+                 cross_run
+               )
+
+      assert mismatch == %{
+               step_id: acp_a.id,
+               harness: "acp",
+               bound: "antigravity",
+               step: "vibe"
+             }
+
+      refute_receive %Phoenix.Socket.Broadcast{event: "run_step"}
+    end
+
     test "fork roots a new conversation that later resumes keep apart from the source", ctx do
       a = create_step(ctx, "A")
       f = create_step(ctx, "F")
@@ -464,20 +545,46 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
              completed,
              &(&1.conversation_root_execution_id == root and &1.native_session_id)
            ) do
-      %{id: turn.id, harness: turn.harness, native_session_id: turn.native_session_id, root: root}
+      provider =
+        oracle_normalize_provider(turn.model_provider) ||
+          oracle_normalize_provider(get_in(turn.config && turn.config.agent_config, ["provider"]))
+
+      %{
+        id: turn.id,
+        harness: turn.harness,
+        native_session_id: turn.native_session_id,
+        root: root,
+        provider: provider
+      }
     end
   end
 
-  defp oracle_resolution(nil, _harness, directive, _id),
+  defp oracle_resolution(nil, _step, directive, _id),
     do: {:error, {:session_not_found, directive.step_id}}
 
-  defp oracle_resolution(turn, harness, directive, _id) when turn.harness != harness,
+  defp oracle_resolution(turn, step, directive, _id) when turn.harness != step.harness,
     do:
       {:error,
        {:session_harness_mismatch,
-        %{bound: turn.harness, step: harness, step_id: directive.step_id}}}
+        %{bound: turn.harness, step: step.harness, step_id: directive.step_id}}}
 
-  defp oracle_resolution(turn, _harness, directive, id) do
+  defp oracle_resolution(turn, %{harness: "acp"} = step, directive, id) do
+    step_provider =
+      oracle_normalize_provider(get_in(step.config && step.config.agent_config, ["provider"]))
+
+    if turn.provider == step_provider do
+      oracle_continuation(turn, directive, id)
+    else
+      {:error,
+       {:session_provider_mismatch,
+        %{step_id: directive.step_id, harness: "acp", bound: turn.provider, step: step_provider}}}
+    end
+  end
+
+  defp oracle_resolution(turn, _step, directive, id),
+    do: oracle_continuation(turn, directive, id)
+
+  defp oracle_continuation(turn, directive, id) do
     {root, fork} = if directive.mode == :resume, do: {turn.root, nil}, else: {id, turn.id}
 
     {:ok,
@@ -487,6 +594,15 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
        resume_session_id: turn.native_session_id
      }}
   end
+
+  defp oracle_normalize_provider(value) when is_binary(value) do
+    case value |> String.trim() |> String.downcase() do
+      "" -> nil
+      normalized -> normalized
+    end
+  end
+
+  defp oracle_normalize_provider(_), do: nil
 
   defp resume(step), do: %{"mode" => "resume", "step_id" => step.id}
   defp fork(step), do: %{"mode" => "fork", "step_id" => step.id}
@@ -537,7 +653,7 @@ defmodule Sacrum.Orchestrator.SessionBindingTest do
           }
 
         nil ->
-          %{"config" => @config}
+          %{"config" => opts[:config] || @config}
       end
       |> Map.merge(%{
         "name" => name,
