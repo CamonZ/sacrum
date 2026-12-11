@@ -43,6 +43,18 @@ defmodule SacrumWeb.UserSocketTest do
     end
   end
 
+  describe "disconnect/1" do
+    test "broadcasts a disconnect to the sockets identified by the user's socket id" do
+      {user, token} = create_user_and_token()
+      {:ok, socket} = UserSocket.connect(%{"token" => token}, %Phoenix.Socket{}, %{})
+      :ok = SacrumWeb.Endpoint.subscribe(UserSocket.id(socket))
+
+      :ok = UserSocket.disconnect(user.id)
+
+      assert_receive %Phoenix.Socket.Broadcast{event: "disconnect"}
+    end
+  end
+
   test "standalone principal derives owner and credential from a verified access token" do
     {user, _} = create_user_and_token()
     {:ok, daemon, bootstrap} = Sacrum.Accounts.Daemons.create(user.id)

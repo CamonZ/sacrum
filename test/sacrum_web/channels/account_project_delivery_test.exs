@@ -7,7 +7,7 @@ defmodule SacrumWeb.AccountProjectDeliveryTest do
   alias Sacrum.Realtime.ProjectChannelCdcContract, as: Contract
   alias Sacrum.Repo.{Projects, Tasks, Users}
   alias Sacrum.Repo.Schemas
-  alias SacrumWeb.UserSocket
+  alias SacrumWeb.{ProjectChannel, UserSocket}
 
   @endpoint SacrumWeb.Endpoint
   @rows [
@@ -31,8 +31,7 @@ defmodule SacrumWeb.AccountProjectDeliveryTest do
      ["step_execution_created", "step_execution_status_changed"]},
     {"task_runs", Schemas.TaskRun, [:insert, :update],
      ["task_run_created", "task_run_updated", "task_run_step_changed"]},
-    {"session_logs", Schemas.SessionLog, [:insert, :update],
-     ["session_log_created", "session_log_updated"]},
+    {"session_logs", Schemas.SessionLog, [:insert], ["session_log_created"]},
     {"task_sections", Schemas.TaskSection, [:insert, :update, :delete],
      ["section_created", "section_updated", "section_deleted"]},
     {"code_refs", Schemas.CodeRef, [:insert, :update, :delete],
@@ -45,7 +44,7 @@ defmodule SacrumWeb.AccountProjectDeliveryTest do
      ["notification_created", "notification_updated", "notification_deleted"]}
   ]
 
-  test "all CDC event types have exact channel parity and preserve legacy filtering" do
+  test "all project event types have exact channel parity and preserve legacy filtering" do
     {user, project, task} = fixture()
     account = client(user, "accounts:me", %{"user_id" => Ecto.UUID.generate()})
     sibling = client(user, "accounts:me")
@@ -56,10 +55,9 @@ defmodule SacrumWeb.AccountProjectDeliveryTest do
     clients = [account, sibling, project_client, daemon, foreign]
 
     seen =
-      for {table, schema, operations, expected} <- @rows, reduce: MapSet.new() do
+      for {_table, _schema, _operations, expected} = row <- @rows, reduce: MapSet.new() do
         seen ->
-          events = for op <- operations, do: row_event(table, schema, op, user, project, task)
-          assert {:ok, results} = Projector.project_events(events)
+          results = deliver(row, user, project, task)
           assert MapSet.new(Enum.map(results, & &1.event)) == MapSet.new(expected)
           flush_channels(clients)
           project_messages = ChannelCollector.take(project_client.collector)
@@ -226,6 +224,20 @@ defmodule SacrumWeb.AccountProjectDeliveryTest do
 
   defp parity(messages, project_id),
     do: Enum.map(messages, &{&1.event, Map.put(&1.payload, :project_id, project_id)})
+
+  defp deliver({"session_logs" = table, schema, [:insert], _expected}, user, project, task) do
+    log = struct(schema, row_event(table, schema, :insert, user, project, task).new_record)
+    :ok = ProjectChannel.broadcast_session_log_created(project.id, log)
+
+    [%{event: "session_log_created"}]
+  end
+
+  defp deliver({table, schema, operations, _expected}, user, project, task) do
+    events = for op <- operations, do: row_event(table, schema, op, user, project, task)
+    assert {:ok, results} = Projector.project_events(events)
+
+    results
+  end
 
   defp row_event(table, schema, operation, user, project, task) do
     now = DateTime.utc_now()

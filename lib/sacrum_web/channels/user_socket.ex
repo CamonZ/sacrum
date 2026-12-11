@@ -48,5 +48,16 @@ defmodule SacrumWeb.UserSocket do
   def id(%{assigns: %{principal: %{type: :daemon} = principal}}),
     do: "daemon_socket:#{principal.daemon_id}:#{principal.credential_id}"
 
-  def id(socket), do: "user_socket:#{socket.assigns.current_user.id}"
+  def id(socket), do: user_socket_id(socket.assigns.current_user.id)
+
+  @doc """
+  Disconnects every user socket of `user_id`. Clients reconnect and refetch
+  their snapshots, which is how a CDC gap is recovered.
+  """
+  @spec disconnect(String.t()) :: :ok | {:error, term()}
+  def disconnect(user_id) do
+    SacrumWeb.Endpoint.broadcast(user_socket_id(user_id), "disconnect", %{})
+  end
+
+  defp user_socket_id(user_id), do: "user_socket:#{user_id}"
 end

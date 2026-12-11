@@ -522,6 +522,10 @@ For the complete WalEx CDC mapping, payload completeness rules, daemon-event
 exclusions, and snapshot/reconnect recovery contract, see
 [WalEx CDC GUI Projection Contract](vtb://artifact/67649d4c-8f2f-43b4-a03a-8a7bc7f9afe6).
 
+A transaction too large to project is a CDC gap: Sacrum skips it and
+disconnects the sockets of every user owning one of its rows. Treat a socket
+disconnect as a gap and refetch snapshots on reconnect.
+
 Connect with the API token, then join:
 
 ```text
@@ -545,8 +549,7 @@ Handle these events for run-aware GUI/CLI state:
 | `task_run_updated` | Upsert TaskRun and replace `task.runControls` with payload `run_controls`; TaskRun events remain authoritative replacement updates after task events. |
 | `task_run_step_changed` | Emitted whenever a task's `current_step_id` changes while a TaskRun exists, and at run-end paths (completion, retry exhaustion, stop). Lets pipeline views decrement the `from_step_id` bucket and increment the `to_step_id` bucket without refetching. |
 | `task_step_changed` | Emitted whenever a task's `current_step_id` changes outside orchestrator execution (manual `assign_workflow`, `advance_to_step`, `move_to_step`). Same pipeline use as `task_run_step_changed`, without `task_run_id` / `status` since no run is involved. |
-| `session_log_created` | Append log to the matching step execution, or replace the entry with the same `id`. New events include the required `harness:<event_id>` logical key. Every event is broadcast as soon as `createSessionLog` accepts it, carrying the row id it will be stored with; once stored, the row's CDC projection arrives again with the same `id` and must replace the live entry rather than append. Only completed items are stored: text and reasoning deltas, tool input/progress deltas (`tool_call`/`tool_output` with `semantics: delta`) and superseded tool snapshots (for example a `running` `tool_output`) are broadcast but never stored, so they are absent from history. A tool item (`tool_call`, `tool_output`, `file_change` sharing a `tool_call_id`) is stored once it reaches a terminal status, as its latest snapshot per event type; text is stored as its final snapshot. Items still open when their stream's `turn_finished`/`run_finished`/`session_closed` arrives, or when the step's status changes, are stored as they stand. A delta may be delivered more than once. A `usage` event is stored whatever its `semantics`, since it carries the token counts. |
-| `session_log_updated` | Historical row updates only; harness ingestion retries emit no log update. |
+| `session_log_created` | Append log to the matching step execution, or replace the entry with the same `id`. New events include the required `harness:<event_id>` logical key. Every event is broadcast once, as soon as `createSessionLog` accepts it, carrying the row id it will be stored with; `session_logs` is not in the CDC publication, so no second copy follows when the row commits. Only completed items are stored: text and reasoning deltas, tool input/progress deltas (`tool_call`/`tool_output` with `semantics: delta`) and superseded tool snapshots (for example a `running` `tool_output`) are broadcast but never stored, so they are absent from history. A tool item (`tool_call`, `tool_output`, `file_change` sharing a `tool_call_id`) is stored once it reaches a terminal status, as its latest snapshot per event type; text is stored as its final snapshot. Items still open when their stream's `turn_finished`/`run_finished`/`session_closed` arrives, or when the step's status changes, are stored as they stand. A delta may be delivered more than once. A `usage` event is stored whatever its `semantics`, since it carries the token counts. |
 | `code_ref_created` / `code_ref_updated` / `code_ref_deleted` | Upsert/remove task or section code references in detail/evidence stores by id. |
 | `artifact_created` / `artifact_updated` / `artifact_deleted` | Upsert/remove project-scoped file rows by id, including full file bodies. |
 | `artifact_link_created` / `artifact_link_updated` / `artifact_link_deleted` | Upsert/remove subject attachments by id using `artifact_id`, subject identity, nullable `logical_name`, and the versioned JSON `metadata` envelope. |
@@ -566,8 +569,8 @@ are stored unchanged, including future event types. This is a storage/accounting
 boundary, not full validation of the producer's payload contract.
 
 Events are immutable within a step execution. An identical byte-for-byte content
-retry returns the original row, including its timestamps, and emits no log CDC
-change. A different payload for the same identity returns
+retry returns the original row, including its timestamps, and is not broadcast
+again. A different payload for the same identity returns
 `event_identity_conflict`; it does not replace the row. Clients key rows by `id`.
 
 Only top-level `usage` events contribute to totals: `turn_delta` is summed once

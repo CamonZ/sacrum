@@ -608,10 +608,6 @@ defmodule SacrumWeb.ProjectChannelTest do
         SacrumWeb.ProjectChannel.broadcast_session_log_created(project.id, session_log)
       end)
 
-      assert_broadcast_payload_keys("session_log_updated", fn ->
-        SacrumWeb.ProjectChannel.broadcast_session_log_updated(project.id, session_log)
-      end)
-
       assert_broadcast_payload_keys("section_created", fn ->
         SacrumWeb.ProjectChannel.broadcast_section_created(project.id, section)
       end)

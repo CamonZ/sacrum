@@ -13,6 +13,7 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
   alias Sacrum.Accounts.SessionLogs.Ingestion
   alias Sacrum.Orchestrator.{ExecutionDispatcher, FSMData}
   alias Sacrum.Orchestrator.Routing.RouteStep
+  alias Sacrum.Realtime.Cdc.{Config, ReplicationGate}
   alias Sacrum.Repo
 
   alias Sacrum.Repo.Schemas.{
@@ -44,7 +45,7 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
 
   alias Sacrum.Repo.Users
 
-  setup do
+  setup context do
     committed_db(&cleanup_committed_cdc_rows/0)
 
     owner = Sandbox.start_owner!(Repo, shared: true)
@@ -52,9 +53,10 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
     slot = "sacrum_cdc_test_#{System.unique_integer([:positive])}"
 
     config =
-      Sacrum.Realtime.Cdc.Config.walex_config()
+      Config.walex_config()
       |> Keyword.put(:slot_name, slot)
       |> Keyword.put(:durable_slot, false)
+      |> put_transaction_budget(context[:transaction_budget])
 
     {:ok, walex} = start_supervised({WalEx.Supervisor, config})
 
@@ -65,6 +67,12 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
     end)
 
     await_slot(slot, System.monotonic_time(:millisecond) + 10_000)
+  end
+
+  defp put_transaction_budget(config, nil), do: config
+
+  defp put_transaction_budget(config, limits) do
+    Keyword.put(config, :message_middleware, ReplicationGate.middleware(limits))
   end
 
   # Supervisor startup precedes logical slot creation. Earlier commits would
@@ -1657,48 +1665,84 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
     end)
   end
 
-  test "committed session log inserts are projected" do
+  @tag transaction_budget: [max_changes: 3, max_bytes: 1_000_000]
+  test "an oversized transaction is skipped as a gap that disconnects its owner while later commits keep projecting" do
     with_project(fn user, project ->
-      {workflow, step, _next_step} = create_workflow_with_steps(user, project)
-      task = create_task(project, "CDC session log", %{workflow_id: workflow.id})
-
-      {:ok, execution} =
-        %StepExecution{user_id: user.id, task_id: task.id, project_id: project.id}
-        |> StepExecution.create_changeset(%{
-          task_id: task.id,
-          workflow_id: workflow.id,
-          step_id: step.id,
-          step_name: step.name,
-          status: "started"
-        })
-        |> Repo.insert()
-
       :ok = subscribe_project(project.id)
+      :ok = SacrumWeb.Endpoint.subscribe("user_socket:#{user.id}")
+      attach_transaction_skipped_handler()
 
-      {:ok, log} =
-        Accounts.SessionLogs.insert(
-          user.id,
-          Sacrum.HarnessFixture.with_event(%{
-            step_execution_id: execution.id,
-            project_id: project.id,
-            content: "CDC log"
-          })
-        )
+      {:ok, _bulk} = Repo.transaction(fn -> insert_tasks(project, "Bulk", 4) end)
+      {:ok, survivor} = Tasks.insert(project, %{title: "After the gap"})
 
-      assert_project_broadcast(
-        "session_log_created",
-        %{
-          id: log.id,
-          step_execution_id: execution.id,
-          project_id: project.id,
-          content: Sacrum.HarnessFixture.content("CDC log")
-        },
-        1_000
-      )
+      assert_transaction_skipped_and_resumed(user, survivor)
     end)
   end
 
-  test "text deltas are published directly and the final snapshot's CDC copy keeps its live id" do
+  test "a durable slot restarted behind an oversized transaction skips it instead of crash-looping" do
+    with_project(fn user, project ->
+      stop_supervised!(WalEx.Supervisor)
+
+      slot = "sacrum_cdc_backlog_#{System.unique_integer([:positive])}"
+      Repo.query!("SELECT pg_create_logical_replication_slot($1, 'pgoutput')", [slot])
+      on_exit(fn -> drop_replication_slot(slot) end)
+
+      {:ok, _bulk} = Repo.transaction(fn -> insert_tasks(project, "Backlog", 4) end)
+      {:ok, survivor} = Tasks.insert(project, %{title: "After the backlog"})
+
+      :ok = subscribe_project(project.id)
+      :ok = SacrumWeb.Endpoint.subscribe("user_socket:#{user.id}")
+      attach_transaction_skipped_handler()
+
+      config =
+        Config.walex_config()
+        |> Keyword.put(:slot_name, slot)
+        |> Keyword.put(:durable_slot, true)
+        |> put_transaction_budget(max_changes: 3, max_bytes: 1_000_000)
+
+      start_supervised!({WalEx.Supervisor, config})
+
+      assert_transaction_skipped_and_resumed(user, survivor)
+    end)
+  end
+
+  defp insert_tasks(project, prefix, count) do
+    for index <- 1..count do
+      {:ok, task} = Tasks.insert(project, %{title: "#{prefix} #{index}"})
+      task
+    end
+  end
+
+  defp attach_transaction_skipped_handler do
+    handler_id = {__MODULE__, make_ref()}
+    test_pid = self()
+
+    :telemetry.attach(
+      handler_id,
+      [:sacrum, :cdc, :transaction_skipped],
+      fn _event, measurements, _metadata, _config ->
+        send(test_pid, {:transaction_skipped, measurements})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+  end
+
+  defp assert_transaction_skipped_and_resumed(user, survivor) do
+    socket_topic = "user_socket:#{user.id}"
+
+    assert_receive {:transaction_skipped, %{changes: changes, bytes: bytes}}, 10_000
+    assert changes >= 4
+    assert bytes > 0
+
+    assert_receive %Phoenix.Socket.Broadcast{topic: ^socket_topic, event: "disconnect"}, 1_000
+
+    assert_receive %Phoenix.Socket.Broadcast{event: "task_created", payload: created}, 10_000
+    assert created.id == survivor.id
+  end
+
+  test "session logs are broadcast once on acceptance and stored under their live id" do
     with_project(fn user, project ->
       {workflow, step, _next_step} = create_workflow_with_steps(user, project)
       task = create_task(project, "CDC text deltas", %{workflow_id: workflow.id})
@@ -1739,15 +1783,13 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
       snapshot = Sacrum.HarnessFixture.text("snapshot", "snapshot", "Hello", sequence: 3)
       assert {:ok, log} = ingest.(snapshot)
 
-      # Broadcast live on acceptance, then projected from the committed row
-      # with the same id, so clients replace the live entry.
-      for _copy <- [:live, :cdc] do
-        assert_project_broadcast(
-          "session_log_created",
-          %{id: log.id, content: snapshot.content, logical_key: snapshot.logical_key},
-          1_000
-        )
-      end
+      assert_project_broadcast(
+        "session_log_created",
+        %{id: log.id, content: snapshot.content, logical_key: snapshot.logical_key},
+        1_000
+      )
+
+      assert Ingestion.flush(execution.id) == :flushed
 
       refute_project_broadcast("session_log_created", 200)
 
@@ -1761,7 +1803,7 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
     end)
   end
 
-  test "immutable session log retries are broadcast live and projected once" do
+  test "immutable session log retries are broadcast live once" do
     with_project(fn user, project ->
       {workflow, step, _next_step} = create_workflow_with_steps(user, project)
       task = create_task(project, "CDC logical session log", %{workflow_id: workflow.id})
@@ -1797,19 +1839,17 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
       assert first_log["content"] == attrs.content
       assert first_log["logicalKey"] == attrs.logical_key
 
-      for _copy <- [:live, :cdc] do
-        assert_project_broadcast(
-          "session_log_created",
-          %{
-            id: first_log["id"],
-            step_execution_id: execution.id,
-            project_id: project.id,
-            content: attrs.content,
-            logical_key: attrs.logical_key
-          },
-          1_000
-        )
-      end
+      assert_project_broadcast(
+        "session_log_created",
+        %{
+          id: first_log["id"],
+          step_execution_id: execution.id,
+          project_id: project.id,
+          content: attrs.content,
+          logical_key: attrs.logical_key
+        },
+        1_000
+      )
 
       second_log =
         run_graphql!(user, """
@@ -1828,7 +1868,6 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
       assert second_log["content"] == attrs.content
 
       refute_project_broadcast("session_log_created", 100)
-      refute_project_broadcast("session_log_updated", 100)
 
       listed_logs =
         run_graphql!(user, """
@@ -1991,9 +2030,7 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
             severity: "info"
           })
 
-        # The live broadcast and the committed row's CDC projection share an id.
         assert_parallel_delivery(clients, [
-          {project.id, "session_log_created", final.id},
           {project.id, "session_log_created", final.id},
           {project.id, "notification_created", snapshot_barrier.id}
         ])

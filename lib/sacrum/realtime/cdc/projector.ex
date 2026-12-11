@@ -21,7 +21,6 @@ defmodule Sacrum.Realtime.Cdc.Projector do
     Daemon,
     Notification,
     ReviewThread,
-    SessionLog,
     StepExecution,
     StepTransition,
     Task,
@@ -54,7 +53,6 @@ defmodule Sacrum.Realtime.Cdc.Projector do
     "workflow_transitions" => WorkflowTransition,
     "step_executions" => StepExecution,
     "task_runs" => TaskRun,
-    "session_logs" => SessionLog,
     "task_sections" => TaskSection,
     "task_dependencies" => TaskDependency,
     "code_refs" => CodeRef,
@@ -94,8 +92,6 @@ defmodule Sacrum.Realtime.Cdc.Projector do
     "task_run_updated" => :broadcast_task_run_updated,
     "task_run_step_changed" => :broadcast_task_run_step_changed,
     "task_step_changed" => :broadcast_task_step_changed,
-    "session_log_created" => :broadcast_session_log_created,
-    "session_log_updated" => :broadcast_session_log_updated,
     "section_created" => :broadcast_section_created,
     "section_updated" => :broadcast_section_updated,
     "section_deleted" => :broadcast_section_deleted,
@@ -332,24 +328,6 @@ defmodule Sacrum.Realtime.Cdc.Projector do
     else
       []
     end
-  end
-
-  defp projections(%WalEx.Event{
-         source: %{table: "session_logs"},
-         type: :insert,
-         new_record: record
-       }) do
-    log = record_to_struct!("session_logs", record)
-    [projection("session_log_created", log.project_id, log)]
-  end
-
-  defp projections(%WalEx.Event{
-         source: %{table: "session_logs"},
-         type: :update,
-         new_record: record
-       }) do
-    log = record_to_struct!("session_logs", record)
-    [projection("session_log_updated", log.project_id, log)]
   end
 
   defp projections(%WalEx.Event{

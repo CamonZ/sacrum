@@ -21,6 +21,7 @@ defmodule Sacrum.Application do
       # Writer tasks outlive the ingestion processes that await them on shutdown
       {Task.Supervisor, name: Sacrum.Accounts.SessionLogs.IngestionWriterSupervisor},
       {DynamicSupervisor, name: Sacrum.Accounts.SessionLogs.IngestionSupervisor},
+      Sacrum.Realtime.Cdc.SlotReset,
       # Start to serve requests before Absinthe.Subscription
       SacrumWeb.Endpoint,
       # Absinthe subscriptions (must come after Endpoint)
