@@ -33,7 +33,6 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
   @artifact_persistence %{"artifact" => %{"logical_name" => "review"}}
 
   @acp_unsupported_agent_config %{
-    "reasoning_effort" => "high",
     "personality" => "pragmatic",
     "verbosity" => "high",
     "permission_mode" => "acceptEdits",
@@ -112,6 +111,7 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
               provider <- member_of([nil, "acp", "gemini-neon", Ecto.UUID.generate()]),
               include_model? <- boolean(),
               include_speed_tier? <- boolean(),
+              reasoning_effort <- member_of([nil, "low", "high", "xhigh", "unrecognized"]),
               bad_keys <- uniq_list_of(member_of(unsupported_keys), max_length: 4),
               max_runs: 300
             ) do
@@ -120,6 +120,7 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
           |> maybe_put("provider", provider)
           |> maybe_put("model", if(include_model?, do: "gemini-4-neon"))
           |> maybe_put("speed_tier", if(include_speed_tier?, do: "fast"))
+          |> maybe_put("reasoning_effort", reasoning_effort)
 
         agent_config =
           Map.merge(allowed_config, Map.take(@acp_unsupported_agent_config, bad_keys))
@@ -143,6 +144,7 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
 
           assert WorkflowStep.output_schema(step) == output_schema
           assert step.persistence_options == persistence_options
+          assert step.config.agent_config == agent_config
         end
       end
     end
@@ -711,7 +713,8 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
             "agent_config" => %{
               "provider" => "gemini-neon",
               "model" => "gemini-4-neon",
-              "speed_tier" => "fast"
+              "speed_tier" => "fast",
+              "reasoning_effort" => "high"
             }
           }
         })
@@ -752,7 +755,8 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepAcpContractTest do
       assert payload.agent_config == %{
                "provider" => "gemini-neon",
                "model" => "gemini-4-neon",
-               "speed_tier" => "fast"
+               "speed_tier" => "fast",
+               "reasoning_effort" => "high"
              }
 
       usage_spec = %{
