@@ -888,6 +888,62 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
     end)
   end
 
+  test "unchanged artifact link metadata does not emit artifact_link_updated CDC events" do
+    with_project(fn user, project ->
+      :ok = subscribe_project(project.id)
+
+      original_metadata = artifact_metadata("raw")
+
+      {:ok, artifact} =
+        Artifacts.insert(user.id, project.id, %{filename: "presentation.md", body: "v1"})
+
+      assert_project_broadcast("artifact_created", %{id: artifact.id}, 1_000)
+
+      {:ok, link} =
+        ArtifactLinks.insert(user.id, project.id, artifact.id, %{
+          subject_type: "project",
+          subject_id: project.id,
+          logical_name: "presentation",
+          metadata: original_metadata
+        })
+
+      assert_project_broadcast("artifact_link_created", %{id: link.id}, 1_000)
+
+      {:ok, _unchanged} =
+        Sacrum.Accounts.Artifacts.update(
+          user.id,
+          artifact.id,
+          %{body: "v2"},
+          %{logical_name: "presentation", metadata: original_metadata}
+        )
+
+      assert_project_broadcast("artifact_updated", %{id: artifact.id, body: "v2"}, 1_000)
+      refute_project_broadcast("artifact_link_updated", 300)
+
+      updated_metadata = artifact_metadata("rendered")
+
+      {:ok, _changed} =
+        Sacrum.Accounts.Artifacts.update(
+          user.id,
+          artifact.id,
+          %{},
+          %{metadata: updated_metadata}
+        )
+
+      assert_project_broadcast(
+        "artifact_link_updated",
+        %{
+          id: link.id,
+          artifact_id: artifact.id,
+          project_id: project.id,
+          logical_name: "presentation",
+          metadata: updated_metadata
+        },
+        1_000
+      )
+    end)
+  end
+
   test "task updates publish sparse previous bucket identity fields" do
     with_project(fn _user, project ->
       task = create_task(project, "CDC bucket identity task", %{})

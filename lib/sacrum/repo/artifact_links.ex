@@ -10,6 +10,7 @@ defmodule Sacrum.Repo.ArtifactLinks do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.Artifact
   alias Sacrum.Repo.Schemas.ArtifactLink
+  alias Sacrum.Repo.Schemas.ArtifactLinkMetadata
   alias Sacrum.Repo.Schemas.Project
   alias Sacrum.Repo.Schemas.StepExecution
   alias Sacrum.Repo.Schemas.Task
@@ -40,9 +41,13 @@ defmodule Sacrum.Repo.ArtifactLinks do
 
   @spec update(ArtifactLink.t(), map()) :: {:ok, ArtifactLink.t()} | {:error, Ecto.Changeset.t()}
   def update(%ArtifactLink{} = artifact_link, attrs) when is_attrs(attrs) do
-    artifact_link
-    |> ArtifactLink.update_changeset(attrs)
-    |> Repo.update()
+    changeset = ArtifactLink.update_changeset(artifact_link, attrs)
+
+    if unchanged_link?(artifact_link, changeset) do
+      {:ok, artifact_link}
+    else
+      Repo.update(changeset)
+    end
   end
 
   @spec list_by_subject(String.t(), String.t(), String.t(), String.t()) :: [ArtifactLink.t()]
@@ -114,6 +119,16 @@ defmodule Sacrum.Repo.ArtifactLinks do
     })
     |> Repo.all()
   end
+
+  defp unchanged_link?(%ArtifactLink{} = artifact_link, %Ecto.Changeset{valid?: true} = changeset) do
+    updated = Ecto.Changeset.apply_changes(changeset)
+
+    updated.logical_name == artifact_link.logical_name and
+      ArtifactLinkMetadata.normalize(updated.metadata) ==
+        ArtifactLinkMetadata.normalize(artifact_link.metadata)
+  end
+
+  defp unchanged_link?(_artifact_link, _changeset), do: false
 
   defp artifact_in_scope?(user_id, project_id, artifact_id) do
     exists? =
