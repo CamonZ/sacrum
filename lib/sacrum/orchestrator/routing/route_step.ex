@@ -4,6 +4,9 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
 
   Routes are entered from `:awaiting_execution` before any execution-pool
   allocation and persist their audit and transition atomically.
+
+  Each planned decision emits `[:sacrum, :routing, :route, :planned]` before
+  its commit, with the task, run, source and route execution ids.
   """
 
   require Logger
@@ -40,6 +43,7 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
              execution_id: Ecto.UUID.generate(),
              now: DateTime.utc_now()
            }),
+         :ok <- announce_plan(data, provenance, plan),
          {:ok, committed} <- commit(data, provenance, context.execution.step_visit_count, plan) do
       Logger.info(
         "[TaskOrchestrator:#{data.task.id}] route decision execution=#{committed.route_execution.id} destination=#{committed.task.current_step_id}"
@@ -172,6 +176,15 @@ defmodule Sacrum.Orchestrator.Routing.RouteStep do
     do: [{:notify_task_completed, id}]
 
   defp effects(_decision, _id), do: []
+
+  defp announce_plan(data, provenance, plan) do
+    :telemetry.execute([:sacrum, :routing, :route, :planned], %{}, %{
+      task_id: data.task.id,
+      task_run_id: provenance.task_run.id,
+      source_execution_id: provenance.source_execution.id,
+      route_execution_id: plan.execution_id
+    })
+  end
 
   @dialyzer {:no_opaque, commit: 4}
   defp commit(data, provenance, visit, plan) do

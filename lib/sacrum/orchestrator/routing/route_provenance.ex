@@ -16,6 +16,9 @@ defmodule Sacrum.Orchestrator.Routing.RouteProvenance do
 
   alias Sacrum.TaskRuns.Status
 
+  @run_fields ~w(id task_id project_id user_id status latest_step_execution_id)a
+  @source_fields ~w(id task_run_id task_id project_id user_id workflow_id step_id status output)a
+
   @type provenance :: %{
           task_run: Sacrum.Repo.Schemas.TaskRun.t(),
           source_execution: StepExecution.t(),
@@ -69,7 +72,8 @@ defmodule Sacrum.Orchestrator.Routing.RouteProvenance do
 
   @doc """
   Resolves the active TaskRun's completed cursor and proves that its source
-  step is an incoming edge to `route_step` in the already loaded graph.
+  step is an incoming edge to `route_step` in the already loaded graph, and
+  that the execution, its step and the task share one workflow.
 
   The returned map is intentionally reused by context construction and the
   atomic route commit so neither phase can independently choose another input.
@@ -89,27 +93,44 @@ defmodule Sacrum.Orchestrator.Routing.RouteProvenance do
     end
   end
 
-  @doc "Rechecks the planned cursor while holding the run and its execution in canonical lock order."
+  @doc """
+  Rechecks the planned cursor while holding the run and its execution in
+  canonical lock order.
+
+  Only the fields that make the decision authoritative are compared: run
+  ownership, status and cursor, and the source execution's identity,
+  ownership, workflow position, completion and output. Telemetry written to
+  the source after planning, such as session logs and usage counters, does not
+  invalidate the decision.
+  """
   @spec lock_cursor(provenance()) :: {:ok, TaskRun.t()} | {:error, term()}
   def lock_cursor(%{task_run: run, source_execution: source}) do
     with {:ok, locked} <- Lookup.fetch_locked(run.id),
          {:ok, locked} <- Status.validate_dispatchable(locked),
-         true <- locked.status == run.status and locked.latest_step_execution_id == source.id,
-         ^source <-
-           Repo.one(from e in StepExecution, where: e.id == ^source.id, lock: "FOR UPDATE") do
+         true <- Map.take(locked, @run_fields) == Map.take(run, @run_fields),
+         true <- lock_source(source.id) == Map.take(source, @source_fields) do
       {:ok, locked}
     else
       {:error, _} = error -> error
-      _ -> {:error, :route_provenance_stale_cursor}
+      false -> {:error, :route_provenance_stale_cursor}
     end
+  end
+
+  defp lock_source(id) do
+    Repo.one(
+      from e in StepExecution,
+        where: e.id == ^id,
+        lock: "FOR UPDATE",
+        select: map(e, ^@source_fields)
+    )
   end
 
   defp fetch_source_step(%StepExecution{step_id: nil}, _data),
     do: {:error, :route_provenance_source_step_not_found}
 
-  defp fetch_source_step(%StepExecution{step_id: step_id}, data) do
+  defp fetch_source_step(%StepExecution{step_id: step_id, workflow_id: workflow_id}, data) do
     case Map.get(data.steps, step_id) do
-      %WorkflowStep{workflow_id: workflow_id} = source_step
+      %WorkflowStep{workflow_id: ^workflow_id} = source_step
       when workflow_id == data.task.workflow_id ->
         {:ok, source_step}
 
