@@ -22,7 +22,6 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
   ]
   @harnesses ~w(codex claude typesafe acp)
   @acp_unsupported_agent_config_keys ~w(
-    reasoning_effort
     personality
     verbosity
     permission_mode
