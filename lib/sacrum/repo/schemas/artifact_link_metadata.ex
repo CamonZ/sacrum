@@ -21,6 +21,19 @@ defmodule Sacrum.Repo.Schemas.ArtifactLinkMetadata do
     field :extensions, :map
   end
 
+  @spec normalize(t() | nil) :: t() | nil
+  def normalize(%__MODULE__{
+        version: nil,
+        content_kind: nil,
+        format: nil,
+        origin: nil,
+        presentation: nil,
+        extensions: nil
+      }),
+      do: nil
+
+  def normalize(metadata), do: metadata
+
   @spec changeset(t(), map()) :: Ecto.Changeset.t()
   def changeset(metadata, attrs) do
     metadata

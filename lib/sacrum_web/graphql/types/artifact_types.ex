@@ -27,6 +27,15 @@ defmodule SacrumWeb.Graphql.Types.ArtifactTypes do
       end)
     end
 
+    field :artifact_presentation, :artifact do
+      arg(:project_id, non_null(:uuid4))
+      arg(:id, non_null(:uuid4))
+
+      resolve(fn %{project_id: project_id, id: id}, %{context: %{current_user: user}} ->
+        Accounts.Artifacts.get_presentation(user.id, project_id, id)
+      end)
+    end
+
     field :artifact_by_logical_name, :artifact do
       arg(:project_id, non_null(:uuid4))
       arg(:subject_type, non_null(:string))

@@ -25,6 +25,17 @@ defmodule Sacrum.Accounts.Artifacts do
   end
 
   @doc """
+  Retrieve an artifact in the caller's project scope with its deterministic
+  attachment logical name and metadata.
+  """
+  @spec get_presentation(String.t(), String.t(), String.t()) ::
+          {:ok, Artifact.t()} | {:error, :not_found}
+  def get_presentation(user_id, project_id, artifact_id)
+      when is_binary(user_id) and is_binary(project_id) and is_binary(artifact_id) do
+    ArtifactsRepo.get_presentation(user_id, project_id, artifact_id)
+  end
+
+  @doc """
   Create an artifact and attach it to a supported subject.
 
   Attaching a waiting human_input StepExecution's configured `artifact`
@@ -300,25 +311,21 @@ defmodule Sacrum.Accounts.Artifacts do
   defp artifact_with_optional_link(artifact, nil), do: artifact
   defp artifact_with_optional_link(artifact, link), do: artifact_with_link(artifact, link)
 
-  defp metadata_params(%ArtifactLinkMetadata{
-         version: nil,
-         content_kind: nil,
-         format: nil,
-         origin: nil,
-         presentation: nil,
-         extensions: nil
-       }),
-       do: nil
-
   defp metadata_params(%ArtifactLinkMetadata{} = metadata) do
-    %{
-      "version" => metadata.version,
-      "content_kind" => metadata.content_kind,
-      "format" => metadata.format,
-      "origin" => metadata.origin,
-      "presentation" => metadata.presentation,
-      "extensions" => metadata.extensions
-    }
+    case ArtifactLinkMetadata.normalize(metadata) do
+      nil ->
+        nil
+
+      %ArtifactLinkMetadata{} = normalized ->
+        %{
+          "version" => normalized.version,
+          "content_kind" => normalized.content_kind,
+          "format" => normalized.format,
+          "origin" => normalized.origin,
+          "presentation" => normalized.presentation,
+          "extensions" => normalized.extensions
+        }
+    end
   end
 
   defp metadata_params(metadata), do: metadata

@@ -12,6 +12,7 @@ defmodule Sacrum.Repo.Artifacts do
   alias Sacrum.Repo.Schemas.ArtifactLink
   alias Sacrum.Repo.Schemas.Project
   alias Sacrum.Repo.Schemas.StepExecution
+  alias Sacrum.Repo.Schemas.Task
 
   defguardp is_user_project_scope(user_id, project_id)
             when is_binary(user_id) and is_binary(project_id)
@@ -71,13 +72,9 @@ defmodule Sacrum.Repo.Artifacts do
   def list_for_subject(user_id, project_id, subject_type, subject_id)
       when is_user_project_scope(user_id, project_id) and is_binary(subject_type) and
              is_binary(subject_id) do
-    query = subject_artifacts_query(user_id, project_id, subject_type, subject_id)
-
-    query
-    |> select_merge([_artifact, link], %{
-      logical_name: link.logical_name,
-      metadata: link.metadata
-    })
+    user_id
+    |> subject_artifacts_query(project_id, subject_type, subject_id)
+    |> select_link_fields()
     |> distinct(true)
     |> apply_artifact_order()
     |> Repo.all()
@@ -153,6 +150,34 @@ defmodule Sacrum.Repo.Artifacts do
     )
   end
 
+  @spec get_presentation(String.t(), String.t(), String.t()) ::
+          {:ok, Artifact.t()} | {:error, :not_found}
+  def get_presentation(user_id, project_id, artifact_id)
+      when is_user_project_scope(user_id, project_id) and is_binary(artifact_id) do
+    user_id
+    |> scoped_links(project_id)
+    |> join(:left, [_artifact, link], task in Task,
+      on:
+        link.subject_type == "task" and task.id == link.subject_id and
+          task.user_id == ^user_id and task.project_id == ^project_id
+    )
+    |> where([artifact, _link, _task], artifact.id == ^artifact_id)
+    |> where(
+      [_artifact, link, task],
+      (link.subject_type == "project" and link.subject_id == ^project_id) or
+        (link.subject_type == "task" and not is_nil(task.id))
+    )
+    |> order_by([_artifact, link, _task],
+      desc: link.subject_type == "project",
+      asc: link.subject_id,
+      desc: link.inserted_at,
+      desc: link.id
+    )
+    |> limit(1)
+    |> select_link_fields()
+    |> fetch_one()
+  end
+
   @spec get_for_subject_by_logical_name(
           String.t(),
           String.t(),
@@ -163,15 +188,18 @@ defmodule Sacrum.Repo.Artifacts do
   def get_for_subject_by_logical_name(user_id, project_id, subject_type, subject_id, logical_name)
       when is_user_project_scope(user_id, project_id) and is_binary(subject_type) and
              is_binary(subject_id) and is_binary(logical_name) do
-    query = subject_artifacts_query(user_id, project_id, subject_type, subject_id)
-
-    query
+    user_id
+    |> subject_artifacts_query(project_id, subject_type, subject_id)
     |> where([_artifact, link], link.logical_name == ^logical_name)
-    |> select_merge([_artifact, link], %{
+    |> select_link_fields()
+    |> fetch_one()
+  end
+
+  defp select_link_fields(query) do
+    select_merge(query, [_artifact, link], %{
       logical_name: link.logical_name,
       metadata: link.metadata
     })
-    |> fetch_one()
   end
 
   defp subject_artifacts_query(user_id, project_id, subject_type, subject_id) do

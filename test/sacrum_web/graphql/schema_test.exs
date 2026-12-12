@@ -475,6 +475,171 @@ defmodule SacrumWeb.Graphql.SchemaTest do
       assert [%{"message" => message}] = result["errors"]
       assert message =~ "Argument \"id\" has invalid value \"not-an-artifact-uuid\""
     end
+
+    test "gets artifactPresentation with deterministic attachment precedence and strict scope", %{
+      conn: conn,
+      user: user,
+      project: project
+    } do
+      project_metadata = %{
+        "version" => 1,
+        "content_kind" => "diagram",
+        "format" => "json",
+        "origin" => "agent",
+        "presentation" => "flow",
+        "extensions" => %{"scope" => "project"}
+      }
+
+      task_metadata = Map.put(project_metadata, "extensions", %{"scope" => "task"})
+      archived_metadata = Map.put(project_metadata, "extensions", %{"scope" => "archived"})
+
+      {:ok, first_task} = Accounts.Tasks.insert(user.id, project.id, %{title: "First task"})
+      {:ok, second_task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Second task"})
+      [lower_task, higher_task] = Enum.sort_by([first_task, second_task], & &1.id)
+      {:ok, archived_task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Archived task"})
+      {:ok, archived_task} = Accounts.Tasks.update(archived_task, %{archived: true})
+
+      multi_task_artifact =
+        create_artifact(user, project, %{filename: "tasks.json", body: ~s({"nodes":[]})})
+
+      {:ok, _} =
+        ArtifactLinks.insert(user.id, project.id, multi_task_artifact.id, %{
+          subject_type: "task",
+          subject_id: higher_task.id,
+          logical_name: "higher-task",
+          metadata: Map.put(task_metadata, "extensions", %{"scope" => "higher"})
+        })
+
+      {:ok, _} =
+        ArtifactLinks.insert(user.id, project.id, multi_task_artifact.id, %{
+          subject_type: "task",
+          subject_id: lower_task.id,
+          logical_name: "lower-task",
+          metadata: task_metadata
+        })
+
+      task_result =
+        conn
+        |> authenticate(user)
+        |> graphql("""
+          {
+            artifactPresentation(projectId: "#{project.id}", id: "#{multi_task_artifact.id}") {
+              id filename body logicalName metadata
+            }
+          }
+        """)
+        |> json_response(200)
+
+      assert task_result["data"]["artifactPresentation"] == %{
+               "id" => multi_task_artifact.id,
+               "filename" => "tasks.json",
+               "body" => ~s({"nodes":[]}),
+               "logicalName" => "lower-task",
+               "metadata" => task_metadata
+             }
+
+      {:ok, _} =
+        ArtifactLinks.insert(user.id, project.id, multi_task_artifact.id, %{
+          subject_type: "project",
+          subject_id: project.id,
+          logical_name: "project-doc",
+          metadata: project_metadata
+        })
+
+      project_result =
+        conn
+        |> recycle()
+        |> authenticate(user)
+        |> graphql("""
+          {
+            artifactPresentation(projectId: "#{project.id}", id: "#{multi_task_artifact.id}") {
+              id logicalName metadata
+            }
+          }
+        """)
+        |> json_response(200)
+
+      assert project_result["data"]["artifactPresentation"] == %{
+               "id" => multi_task_artifact.id,
+               "logicalName" => "project-doc",
+               "metadata" => project_metadata
+             }
+
+      archived_artifact =
+        create_artifact(user, project, %{filename: "archived.md", body: "# Archived"})
+
+      {:ok, _} =
+        ArtifactLinks.insert(user.id, project.id, archived_artifact.id, %{
+          subject_type: "task",
+          subject_id: archived_task.id,
+          logical_name: "archived-doc",
+          metadata: archived_metadata
+        })
+
+      archived_result =
+        conn
+        |> recycle()
+        |> authenticate(user)
+        |> graphql("""
+          {
+            artifactPresentation(projectId: "#{project.id}", id: "#{archived_artifact.id}") {
+              id logicalName metadata
+            }
+          }
+        """)
+        |> json_response(200)
+
+      assert archived_result["data"]["artifactPresentation"] == %{
+               "id" => archived_artifact.id,
+               "logicalName" => "archived-doc",
+               "metadata" => archived_metadata
+             }
+
+      unattached = create_artifact(user, project, %{filename: "unattached.md"})
+      {:ok, other_project} = Accounts.Projects.insert(user.id, %{name: "Other Scope Project"})
+
+      other_user =
+        create_user(%{
+          email: "other-presentation-user@example.com",
+          username: "other_presentation_user"
+        })
+
+      {:ok, other_user_project} =
+        Accounts.Projects.insert(other_user.id, %{name: "Private Presentation Project"})
+
+      other_user_artifact =
+        create_artifact(other_user, other_user_project, %{filename: "private.md"})
+
+      link_artifact(
+        other_user,
+        other_user_project,
+        other_user_artifact,
+        "project",
+        other_user_project.id
+      )
+
+      for {scoped_project_id, target_artifact_id} <- [
+            {project.id, unattached.id},
+            {other_project.id, multi_task_artifact.id},
+            {other_user_project.id, other_user_artifact.id}
+          ] do
+        denied =
+          conn
+          |> recycle()
+          |> authenticate(user)
+          |> graphql("""
+            {
+              artifactPresentation(projectId: "#{scoped_project_id}", id: "#{target_artifact_id}") {
+                id
+              }
+            }
+          """)
+          |> json_response(200)
+
+        assert denied["data"]["artifactPresentation"] == nil
+        assert [%{"message" => _}] = denied["errors"]
+      end
+    end
   end
 
   describe "project mutations" do
