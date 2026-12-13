@@ -12,6 +12,13 @@ defmodule Sacrum.Accounts.SessionLogs.Ingestion do
   that id and `inserted_at`, so history matches the live entry and sorts it
   where it was accepted.
 
+  Every event also carries `item_started_at`: the acceptance time of the first
+  event of its item, keyed by stream and item identity, so all parts of one
+  tool share it. Deltas, superseded snapshots, terminal events and the closing
+  of open items never move it, and stored rows keep it, so an item sorts where
+  it began in both views even after its first event is compacted away. An
+  event outside any item starts its own.
+
   Events are grouped by `Sacrum.Accounts.SessionLogs.HarnessItem`:
 
   - Deltas (text, reasoning, tool input, tool progress output) are broadcast
@@ -37,8 +44,8 @@ defmodule Sacrum.Accounts.SessionLogs.Ingestion do
   accepted log without broadcasting it again. Delta identities are not tracked,
   so a retried delta is broadcast again.
 
-  The process seeds its totals, completed items and accepted keys from
-  persisted history on its first event, and stops after `@idle_timeout`
+  The process seeds its totals, completed items, item starts and accepted keys
+  from persisted history on its first event, and stops after `@idle_timeout`
   without events once no item is open and nothing is unwritten.
   """
 
@@ -60,6 +67,7 @@ defmodule Sacrum.Accounts.SessionLogs.Ingestion do
   @shutdown_write_timeout :timer.seconds(4)
   @retry_base_ms 50
   @retry_max_ms :timer.seconds(5)
+  @stamp_fields [:id, :inserted_at, :updated_at, :item_started_at]
 
   @doc "Ingest one harness event for an authorized execution."
   @spec ingest(StepExecution.t(), map()) ::
@@ -151,6 +159,7 @@ defmodule Sacrum.Accounts.SessionLogs.Ingestion do
        rollup: UsageRollups.new(),
        # Items whose final state was accepted.
        completed: MapSet.new(),
+       origins: %{},
        # Open tool items: key => %{event_type => latest snapshot log}.
        open: %{},
        accepted: %{},
@@ -265,13 +274,19 @@ defmodule Sacrum.Accounts.SessionLogs.Ingestion do
 
   defp load(state) do
     logs = SessionLogRepo.harness_logs(state.execution_id, caller: state.caller)
+    events = for log <- logs, {:ok, event} <- [Jason.decode(log.content)], do: {log, event}
 
     completed =
-      for log <- logs,
-          {:ok, event} <- [Jason.decode(log.content)],
+      for {_log, event} <- events,
           HarnessItem.completes?(event),
           into: MapSet.new(),
           do: HarnessItem.item_key(event)
+
+    origins =
+      for {log, event} <- Enum.reverse(events),
+          key when not is_nil(key) <- [HarnessItem.item_key(event)],
+          into: %{},
+          do: {key, log.item_started_at || log.inserted_at}
 
     {:ok,
      %{
@@ -279,6 +294,7 @@ defmodule Sacrum.Accounts.SessionLogs.Ingestion do
        | loaded?: true,
          rollup: Enum.reduce(logs, UsageRollups.new(), &UsageRollups.add(&2, &1)),
          completed: completed,
+         origins: origins,
          accepted: Map.new(logs, &{&1.logical_key, identity(&1)}),
          last_inserted_at: logs |> List.last() |> then(&(&1 && &1.inserted_at))
      }}
@@ -292,8 +308,8 @@ defmodule Sacrum.Accounts.SessionLogs.Ingestion do
       :error
   end
 
-  defp accept(log, {:delta, key}, state) do
-    {log, state} = stamp(log, state)
+  defp accept(log, {:delta, key} = item, state) do
+    {log, state} = stamp(log, item, state)
 
     unless MapSet.member?(state.completed, key) do
       ProjectChannel.broadcast_session_log_created(log.project_id, log)
@@ -306,13 +322,13 @@ defmodule Sacrum.Accounts.SessionLogs.Ingestion do
     case Map.fetch(state.accepted, log.logical_key) do
       {:ok, accepted} ->
         if accepted.format == log.format and accepted.hash == hash(log.content) do
-          {{:ok, Map.merge(log, Map.take(accepted, [:id, :inserted_at, :updated_at]))}, state}
+          {{:ok, Map.merge(log, Map.take(accepted, @stamp_fields))}, state}
         else
           {{:error, :event_identity_conflict}, state}
         end
 
       :error ->
-        {log, state} = stamp(log, state)
+        {log, state} = stamp(log, item, state)
         state = %{state | accepted: Map.put(state.accepted, log.logical_key, identity(log))}
         ProjectChannel.broadcast_session_log_created(log.project_id, log)
         {{:ok, log}, place(log, item, state)}
@@ -389,10 +405,10 @@ defmodule Sacrum.Accounts.SessionLogs.Ingestion do
     %{state | rollup: rollup, units: :queue.in(unit, state.units)}
   end
 
-  # Ids and strictly increasing timestamps are assigned on acceptance, so the
-  # broadcast, the reply and the persisted row agree, and history reloads in
-  # acceptance order.
-  defp stamp(%SessionLog{} = log, state) do
+  # Ids, strictly increasing timestamps and item starts are assigned on
+  # acceptance, so the broadcast, the reply and the persisted row agree, and
+  # history reloads in acceptance order.
+  defp stamp(%SessionLog{} = log, item, state) do
     now = DateTime.utc_now()
 
     at =
@@ -400,18 +416,30 @@ defmodule Sacrum.Accounts.SessionLogs.Ingestion do
         do: DateTime.add(state.last_inserted_at, 1, :microsecond),
         else: now
 
-    log = %SessionLog{log | id: Ecto.UUID.generate(), inserted_at: at, updated_at: at}
-    {log, %{state | last_inserted_at: at}}
+    {started_at, origins} = item_start(state.origins, HarnessItem.origin(item), at)
+
+    log = %SessionLog{
+      log
+      | id: Ecto.UUID.generate(),
+        inserted_at: at,
+        updated_at: at,
+        item_started_at: started_at
+    }
+
+    {log, %{state | last_inserted_at: at, origins: origins}}
+  end
+
+  defp item_start(origins, nil, at), do: {at, origins}
+
+  defp item_start(origins, key, at) do
+    origins = Map.put_new(origins, key, at)
+    {Map.fetch!(origins, key), origins}
   end
 
   defp identity(log) do
-    %{
-      id: log.id,
-      inserted_at: log.inserted_at,
-      updated_at: log.updated_at,
-      format: log.format,
-      hash: hash(log.content)
-    }
+    log
+    |> Map.take(@stamp_fields)
+    |> Map.merge(%{format: log.format, hash: hash(log.content)})
   end
 
   defp hash(content), do: :crypto.hash(:sha256, content)

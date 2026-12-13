@@ -850,6 +850,7 @@ defmodule SacrumWeb.ProjectChannel do
       content: log.content,
       format: field_value(log, :format),
       logical_key: field_value(log, :logical_key),
+      item_started_at: field_value(log, :item_started_at),
       inserted_at: log.inserted_at,
       updated_at: log.updated_at
     })

@@ -62,6 +62,16 @@ defmodule Sacrum.Accounts.SessionLogs.HarnessItem do
   defp role(key, type, false, true), do: {:complete, key, type}
   defp role(key, type, false, false), do: {:open, key, type}
 
+  @doc """
+  The item whose start a classified event shares, if it has one. Reasoning
+  deltas without an item id share no start.
+  """
+  @spec origin(t()) :: key() | nil
+  def origin({:delta, {:reasoning, _stream_id, nil}}), do: nil
+  def origin({:delta, key}), do: key
+  def origin({kind, key, _type}) when kind in [:open, :complete], do: key
+  def origin(_item), do: nil
+
   @doc "Whether a stored event completes its item."
   @spec completes?(map()) :: boolean()
   def completes?(event), do: match?({:complete, _key, _type}, classify(event))

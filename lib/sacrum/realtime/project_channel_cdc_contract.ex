@@ -170,7 +170,7 @@ defmodule Sacrum.Realtime.ProjectChannelCdcContract do
   )a
 
   @session_log_payload_keys ~w(
-    id step_execution_id project_id content format logical_key inserted_at updated_at
+    id step_execution_id project_id content format logical_key item_started_at inserted_at updated_at
   )a
 
   @session_log_event_payload_keys [:schema_version | @session_log_payload_keys]
