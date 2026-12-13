@@ -369,6 +369,88 @@ defmodule Sacrum.Accounts.SessionLogs.IngestionTest do
       assert stored_keys() == ["harness:open"]
     end
 
+    test "interleaved items keep their first start after their first event is compacted away",
+         context do
+      a_start = harness("a-start", "tool_call", "snapshot", tool("A", "started", %{"input" => 1}))
+      b_start = harness("b-start", "tool_call", "snapshot", tool("B", "started"))
+
+      a_update =
+        harness("a-update", "tool_call", "snapshot", tool("A", "started", %{"input" => 2}))
+
+      b_done = harness("b-done", "tool_output", "snapshot", tool("B", "completed"))
+      a_done = harness("a-done", "tool_output", "snapshot", tool("A", "completed"))
+
+      a_started_at = ingest!(context, a_start).inserted_at
+      b_started_at = ingest!(context, b_start).inserted_at
+      ingest!(context, a_update)
+      assert ingest!(context, a_start).item_started_at == a_started_at
+      ingest!(context, b_done)
+      ingest!(context, a_done)
+
+      expected = %{
+        "harness:a-start" => a_started_at,
+        "harness:a-update" => a_started_at,
+        "harness:a-done" => a_started_at,
+        "harness:b-start" => b_started_at,
+        "harness:b-done" => b_started_at
+      }
+
+      assert broadcast_item_starts() == expected
+
+      flush(context)
+      history = Repo.all(from(log in SessionLog, order_by: log.inserted_at))
+
+      assert Enum.map(history, & &1.logical_key) ==
+               ~w(harness:b-start harness:a-update harness:b-done harness:a-done)
+
+      assert Map.new(history, &{&1.logical_key, &1.item_started_at}) ==
+               Map.drop(expected, ["harness:a-start"])
+
+      assert history
+             |> Enum.sort_by(&{&1.item_started_at, &1.inserted_at}, :asc)
+             |> Enum.map(&(&1.content |> Jason.decode!() |> get_in(["data", "tool_call_id"])))
+             |> Enum.dedup() == ["A", "B"]
+    end
+
+    test "an item start is scoped by stream and survives a delta-first text item", context do
+      text_delta =
+        ingest!(context, HarnessFixture.text("t-delta", "delta", "Hi", stream_id: "s1"))
+
+      s1_call =
+        ingest!(
+          context,
+          harness("s1-call", "tool_call", "snapshot", tool("A", "started"), stream: "s1")
+        )
+
+      s2_call =
+        ingest!(
+          context,
+          harness("s2-call", "tool_call", "snapshot", tool("A", "started"), stream: "s2")
+        )
+
+      text = ingest!(context, HarnessFixture.text("t-final", "snapshot", "Hi", stream_id: "s1"))
+
+      s2_done =
+        ingest!(
+          context,
+          harness("s2-done", "tool_output", "snapshot", tool("A", "completed"), stream: "s2")
+        )
+
+      assert text.item_started_at == text_delta.inserted_at
+      assert s2_call.item_started_at == s2_call.inserted_at
+      assert s2_done.item_started_at == s2_call.inserted_at
+      assert s1_call.item_started_at == s1_call.inserted_at
+
+      flush(context)
+
+      assert Map.new(Repo.all(SessionLog), &{&1.logical_key, &1.item_started_at}) == %{
+               "harness:t-final" => text_delta.inserted_at,
+               "harness:s1-call" => s1_call.inserted_at,
+               "harness:s2-call" => s2_call.inserted_at,
+               "harness:s2-done" => s2_call.inserted_at
+             }
+    end
+
     test "a restarted process treats stored completed tool items as complete", context do
       ingest!(context, harness("call", "tool_call", "snapshot", tool("t1", "started")))
 
@@ -423,6 +505,15 @@ defmodule Sacrum.Accounts.SessionLogs.IngestionTest do
   end
 
   defp flush(context), do: assert(Ingestion.flush(context.execution.id) == :flushed)
+
+  defp broadcast_item_starts(starts \\ %{}) do
+    receive do
+      %Phoenix.Socket.Broadcast{event: "session_log_created", payload: payload} ->
+        broadcast_item_starts(Map.put(starts, payload.logical_key, payload.item_started_at))
+    after
+      0 -> starts
+    end
+  end
 
   defp drain_broadcasts do
     receive do

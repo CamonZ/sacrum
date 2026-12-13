@@ -14,6 +14,7 @@ defmodule Sacrum.Repo.Schemas.SessionLog do
     field :content, :string
     field :format, :string, default: @default_format
     field :logical_key, :string
+    field :item_started_at, :utc_datetime_usec
 
     belongs_to :step_execution, Sacrum.Repo.Schemas.StepExecution
     belongs_to :project, Sacrum.Repo.Schemas.Project

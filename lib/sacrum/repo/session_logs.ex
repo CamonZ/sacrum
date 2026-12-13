@@ -21,7 +21,7 @@ defmodule Sacrum.Repo.SessionLogs do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{SessionLog, StepExecution}
 
-  @row_fields ~w(id content format logical_key step_execution_id project_id user_id inserted_at updated_at)a
+  @row_fields ~w(id content format logical_key item_started_at step_execution_id project_id user_id inserted_at updated_at)a
 
   @doc """
   Build the create changeset for a session log owned by user_id.
@@ -44,7 +44,8 @@ defmodule Sacrum.Repo.SessionLogs do
   Insert accepted harness logs and write the execution's usage counters in one
   transaction.
 
-  The logs carry the ids and timestamps assigned when they were accepted. A log
+  The logs carry the ids, timestamps and item start times assigned when they
+  were accepted. A log
   whose `(step_execution_id, logical_key)` is already stored is skipped. The
   counters are written without locking the execution row: the execution's
   ingestion process is their only writer. `opts` are passed to the transaction.

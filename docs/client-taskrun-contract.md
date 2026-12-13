@@ -420,6 +420,7 @@ query TaskRunTrace($rootTaskRunId: Uuid4!) {
         content
         format
         logicalKey
+        itemStartedAt
         insertedAt
       }
     }
@@ -429,6 +430,7 @@ query TaskRunTrace($rootTaskRunId: Uuid4!) {
       content
       format
       logicalKey
+      itemStartedAt
       insertedAt
     }
   }
@@ -549,7 +551,7 @@ Handle these events for run-aware GUI/CLI state:
 | `task_run_updated` | Upsert TaskRun and replace `task.runControls` with payload `run_controls`; TaskRun events remain authoritative replacement updates after task events. |
 | `task_run_step_changed` | Emitted whenever a task's `current_step_id` changes while a TaskRun exists, and at run-end paths (completion, retry exhaustion, stop). Lets pipeline views decrement the `from_step_id` bucket and increment the `to_step_id` bucket without refetching. |
 | `task_step_changed` | Emitted whenever a task's `current_step_id` changes outside orchestrator execution (manual `assign_workflow`, `advance_to_step`, `move_to_step`). Same pipeline use as `task_run_step_changed`, without `task_run_id` / `status` since no run is involved. |
-| `session_log_created` | Append log to the matching step execution, or replace the entry with the same `id`. New events include the required `harness:<event_id>` logical key. Every event is broadcast once, as soon as `createSessionLog` accepts it, carrying the row id it will be stored with; `session_logs` is not in the CDC publication, so no second copy follows when the row commits. Only completed items are stored: text and reasoning deltas, tool input/progress deltas (`tool_call`/`tool_output` with `semantics: delta`) and superseded tool snapshots (for example a `running` `tool_output`) are broadcast but never stored, so they are absent from history. A tool item (`tool_call`, `tool_output`, `file_change` sharing a `tool_call_id`) is stored once it reaches a terminal status, as its latest snapshot per event type; text is stored as its final snapshot. Items still open when their stream's `turn_finished`/`run_finished`/`session_closed` arrives, or when the step's status changes, are stored as they stand. A delta may be delivered more than once. A `usage` event is stored whatever its `semantics`, since it carries the token counts. |
+| `session_log_created` | Append log to the matching step execution, or replace the entry with the same `id`. New events include the required `harness:<event_id>` logical key. Every event is broadcast once, as soon as `createSessionLog` accepts it, carrying the row id it will be stored with; `session_logs` is not in the CDC publication, so no second copy follows when the row commits. Only completed items are stored: text and reasoning deltas, tool input/progress deltas (`tool_call`/`tool_output` with `semantics: delta`) and superseded tool snapshots (for example a `running` `tool_output`) are broadcast but never stored, so they are absent from history. A tool item (`tool_call`, `tool_output`, `file_change` sharing a `tool_call_id`) is stored once it reaches a terminal status, as its latest snapshot per event type; text is stored as its final snapshot. Items still open when their stream's `turn_finished`/`run_finished`/`session_closed` arrives, or when the step's status changes, are stored as they stand. A delta may be delivered more than once. A `usage` event is stored whatever its `semantics`, since it carries the token counts. Order items by `item_started_at` (see "Session-log item order"). |
 | `code_ref_created` / `code_ref_updated` / `code_ref_deleted` | Upsert/remove task or section code references in detail/evidence stores by id. |
 | `artifact_created` / `artifact_updated` / `artifact_deleted` | Upsert/remove project-scoped file rows by id, including full file bodies. |
 | `artifact_link_created` / `artifact_link_updated` / `artifact_link_deleted` | Upsert/remove subject attachments by id using `artifact_id`, subject identity, nullable `logical_name`, and the versioned JSON `metadata` envelope. |
@@ -588,6 +590,31 @@ stable identity as `X-Daemon-ID: <daemon_id>`. The server resolves that
 token to the owning account and uses the normal account GraphQL context,
 so the same token can be used by the daemon's CLI during execution. Bootstrap
 credentials remain exchange-only.
+
+### Session-log item order
+
+Every session log carries `item_started_at` (`itemStartedAt` in GraphQL): the
+acceptance time of the first event of its item, with the same microsecond
+precision as `inserted_at`. An item is scoped by step execution, `stream_id`
+and item identity: a text item by `correlation.item_id`, a tool item by
+`tool_call_id`, so its `tool_call`, `tool_output` and `file_change` events
+share one start, while the same id on another stream is a different item. An
+event outside any item, such as `usage`, a lifecycle event or a reasoning delta
+without an item id, starts itself, so its `item_started_at` equals its
+`inserted_at`.
+
+The value is immutable. Deltas, superseded snapshots, terminal events,
+redeliveries and the storing of open items at a stream end or status change
+never move it, and the stored row keeps the value broadcast live. History
+keeps only an item's final state, so its first event may be absent; ordering
+items by `item_started_at`, then events by `inserted_at`, gives history the
+same item order as the live view. Each event keeps its own `id`,
+`inserted_at` and `sequence`.
+
+Rows stored before this field existed have `item_started_at: null`; fall back
+to `inserted_at`. A step whose ingestion restarts while an item has streamed
+only deltas does not know that item's earlier start; its stored snapshot then
+starts at its own acceptance time.
 
 ### Dispatch receipts and terminal acknowledgments
 

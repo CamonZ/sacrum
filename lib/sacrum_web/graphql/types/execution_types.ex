@@ -198,6 +198,7 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
     field :content, :string
     field :format, :string
     field :logical_key, :string
+    field :item_started_at, :datetime
     field :inserted_at, :datetime
     field :updated_at, :datetime
 

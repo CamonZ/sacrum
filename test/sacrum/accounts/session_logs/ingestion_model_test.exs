@@ -10,6 +10,11 @@ defmodule Sacrum.Accounts.SessionLogs.IngestionModelTest do
   execution's token counters must too. At the end, folding the broadcast text
   deltas and snapshots per item, as a client does, must yield the stored text.
 
+  The item-start oracle: an item starts at the acceptance time of its first
+  broadcast, and every later broadcast, reply and stored row of that item
+  carries that start; an event outside any item starts itself. A restarted
+  process knows only the starts of stored items.
+
   Not async: the outage trigger locks `session_logs` for the whole test.
   """
 
@@ -122,6 +127,8 @@ defmodule Sacrum.Accounts.SessionLogs.IngestionModelTest do
       # Non-delta events accepted by the running process: logical key => %{id, content}.
       accepted: %{},
       completed: MapSet.new(),
+      origins: %{},
+      item_started: %{},
       # Open tool items: key => %{event type => spec entry}.
       open: %{},
       # Stored events: logical key => %{order, id, spec}.
@@ -193,15 +200,24 @@ defmodule Sacrum.Accounts.SessionLogs.IngestionModelTest do
     model = close(model, fn _key -> true end)
     assert_settled(model)
 
-    stored = Map.values(model.stored)
-
     %{
       model
       | open: %{},
+        origins:
+          for(
+            {logical_key, %{spec: spec}} <- model.stored,
+            key when not is_nil(key) <- [origin_key(spec)],
+            into: %{},
+            do: {key, model.item_started[logical_key]}
+          ),
         accepted:
           Map.new(model.stored, fn {key, entry} -> {key, Map.take(entry, [:id, :content])} end),
         completed:
-          for(%{spec: %{role: {:complete, key, _type}}} <- stored, into: MapSet.new(), do: key)
+          for(
+            {_logical_key, %{spec: %{role: {:complete, key, _type}}}} <- model.stored,
+            into: MapSet.new(),
+            do: key
+          )
     }
   end
 
@@ -232,7 +248,7 @@ defmodule Sacrum.Accounts.SessionLogs.IngestionModelTest do
 
       if MapSet.member?(model.completed, key),
         do: model,
-        else: expect_broadcast(model, attrs.logical_key, attrs.content)
+        else: expect_broadcast(model, spec, attrs)
     else
       accept(model, spec, attrs, result)
     end
@@ -241,7 +257,8 @@ defmodule Sacrum.Accounts.SessionLogs.IngestionModelTest do
   defp accept(model, spec, attrs, result) do
     case Map.fetch(model.accepted, attrs.logical_key) do
       {:ok, %{id: id, content: content}} when content == attrs.content ->
-        assert {:ok, %{id: ^id}} = result
+        assert {:ok, %{id: ^id, item_started_at: started_at}} = result
+        assert started_at == model.item_started[attrs.logical_key]
         model
 
       {:ok, _accepted} ->
@@ -259,7 +276,7 @@ defmodule Sacrum.Accounts.SessionLogs.IngestionModelTest do
         }
 
         model
-        |> expect_broadcast(attrs.logical_key, attrs.content)
+        |> expect_broadcast(spec, attrs)
         |> place(attrs.logical_key, entry)
     end
   end
@@ -309,11 +326,17 @@ defmodule Sacrum.Accounts.SessionLogs.IngestionModelTest do
 
   defp store(model, entries), do: %{model | stored: Enum.into(entries, model.stored)}
 
-  defp expect_broadcast(model, logical_key, content),
-    do: %{model | expected_broadcasts: [{logical_key, content} | model.expected_broadcasts]}
+  defp expect_broadcast(model, spec, attrs) do
+    expected = %{logical_key: attrs.logical_key, content: attrs.content, origin: origin_key(spec)}
+    %{model | expected_broadcasts: [expected | model.expected_broadcasts]}
+  end
 
   defp delta?(%{role: {:delta, _key}}), do: true
   defp delta?(_spec), do: false
+
+  defp origin_key(%{role: {:delta, key}}), do: key
+  defp origin_key(%{role: {_kind, key, _type}}), do: key
+  defp origin_key(_spec), do: nil
 
   # The usage counters the stored usage events imply: `turn_delta` summed;
   # context from each stream's highest-sequence snapshot, the latest accepted
@@ -373,10 +396,36 @@ defmodule Sacrum.Accounts.SessionLogs.IngestionModelTest do
   # -- assertions ----------------------------------------------------------------
 
   defp assert_broadcasts(model) do
-    execution_id = model.execution.id
-    received = received_broadcasts(execution_id, [])
-    assert received == Enum.reverse(model.expected_broadcasts)
-    %{model | expected_broadcasts: [], broadcasts: model.broadcasts ++ received}
+    expected = Enum.reverse(model.expected_broadcasts)
+    received = received_broadcasts(model.execution.id, [])
+    entries = Enum.map(received, &{&1.logical_key, &1.content})
+
+    assert entries == Enum.map(expected, &{&1.logical_key, &1.content})
+
+    model =
+      expected
+      |> Enum.zip(received)
+      |> Enum.reduce(model, &assert_item_start/2)
+
+    %{model | expected_broadcasts: [], broadcasts: model.broadcasts ++ entries}
+  end
+
+  defp assert_item_start({%{origin: nil}, payload}, model) do
+    assert payload.item_started_at == payload.inserted_at
+    record_item_start(model, payload)
+  end
+
+  defp assert_item_start({%{origin: key}, payload}, model) do
+    started_at = Map.get(model.origins, key, payload.inserted_at)
+    assert payload.item_started_at == started_at
+
+    %{model | origins: Map.put_new(model.origins, key, started_at)}
+    |> record_item_start(payload)
+  end
+
+  defp record_item_start(model, payload) do
+    item_started = Map.put(model.item_started, payload.logical_key, payload.item_started_at)
+    %{model | item_started: item_started}
   end
 
   defp received_broadcasts(execution_id, acc) do
@@ -385,23 +434,26 @@ defmodule Sacrum.Accounts.SessionLogs.IngestionModelTest do
         event: "session_log_created",
         payload: %{step_execution_id: ^execution_id} = payload
       } ->
-        received_broadcasts(execution_id, [{payload.logical_key, payload.content} | acc])
+        received_broadcasts(execution_id, [payload | acc])
     after
       0 -> Enum.reverse(acc)
     end
   end
 
   # Stored rows, in history order, are exactly the model's stored events with
-  # the ids they were accepted under, and the counters match them.
+  # the ids and item starts they were broadcast with, and the counters match
+  # them.
   defp assert_settled(model) do
     rows =
       for log <- SessionLogRepo.harness_logs(model.execution.id),
-          do: {log.logical_key, log.id, log.content}
+          do: {log.logical_key, log.id, log.content, log.item_started_at}
 
     expected =
       model.stored
       |> Enum.sort_by(fn {_key, entry} -> entry.order end)
-      |> Enum.map(fn {key, entry} -> {key, entry.id, entry.content} end)
+      |> Enum.map(fn {key, entry} ->
+        {key, entry.id, entry.content, model.item_started[key]}
+      end)
 
     assert rows == expected
 
