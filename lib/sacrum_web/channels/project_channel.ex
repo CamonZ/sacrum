@@ -473,8 +473,21 @@ defmodule SacrumWeb.ProjectChannel do
   def broadcast_chat_catalog_deleted(project_id, entry),
     do: broadcast_chat_catalog(project_id, "chat_catalog_deleted", entry)
 
-  defp broadcast_chat_catalog(project_id, event, entry) do
-    payload = %{
+  @spec broadcast_chat_catalog_moved(String.t(), map()) :: :ok | {:error, term()}
+  def broadcast_chat_catalog_moved(project_id, entry) do
+    payload =
+      project_id
+      |> chat_catalog_payload(entry)
+      |> Map.put(:destination_project_id, entry.project_id)
+
+    broadcast_project(project_id, "chat_catalog_moved", payload, entry)
+  end
+
+  defp broadcast_chat_catalog(project_id, event, entry),
+    do: broadcast_project(project_id, event, chat_catalog_payload(project_id, entry), entry)
+
+  defp chat_catalog_payload(project_id, entry) do
+    %{
       schema_version: 1,
       project_id: project_id,
       installation_id: entry.installation_id,
@@ -484,8 +497,6 @@ defmodule SacrumWeb.ProjectChannel do
       updated_at: entry.updated_at,
       payload: ChatCatalogEntry.payload(entry)
     }
-
-    broadcast_project(project_id, event, payload, entry)
   end
 
   @spec broadcast_review_thread_created(String.t(), Sacrum.Repo.Schemas.ReviewThread.t()) ::

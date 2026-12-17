@@ -334,6 +334,67 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
     end)
   end
 
+  test "a committed catalog move notifies both projects for every moved row" do
+    with_project(fn user, source ->
+      {:ok, destination} = Projects.insert(user, %{name: "Move destination"})
+      machine = Ecto.UUID.generate()
+      {:ok, _} = Accounts.ChatCatalog.register(user.id, machine)
+
+      for {chat_id, payload} <- [{"root", %{}}, {"child", %{"parent_chat_id" => "root"}}] do
+        {:ok, _} =
+          Accounts.ChatCatalog.put(
+            user.id,
+            source.id,
+            machine,
+            chat_id,
+            0,
+            Ecto.UUID.generate(),
+            payload
+          )
+      end
+
+      :ok = subscribe_project(source.id)
+      :ok = subscribe_project(destination.id)
+
+      {:ok, %{status: "accepted", entries: entries}} =
+        Accounts.ChatCatalog.move(
+          user.id,
+          machine,
+          "root",
+          source.id,
+          destination.id,
+          1,
+          Ecto.UUID.generate()
+        )
+
+      for entry <- entries do
+        chat_id = entry.chat_id
+        source_id = source.id
+        destination_id = destination.id
+        expected = ChatCatalogEntry.payload(entry)
+
+        assert_receive %Phoenix.Socket.Broadcast{
+                         event: "chat_catalog_updated",
+                         payload: %{chat_id: ^chat_id, project_id: ^destination_id} = updated
+                       },
+                       1_000
+
+        assert_receive %Phoenix.Socket.Broadcast{
+                         event: "chat_catalog_moved",
+                         payload: %{chat_id: ^chat_id, project_id: ^source_id} = moved
+                       },
+                       1_000
+
+        for payload <- [updated, moved] do
+          assert {payload.installation_id, payload.revision, payload.payload} ==
+                   {machine, 2, expected}
+        end
+
+        assert moved.destination_project_id == destination_id
+      end
+    end)
+  end
+
   test "review thread CDC matches snapshots for writes, trigger revisions and cascade deletes" do
     with_project(fn user, project ->
       machine = Ecto.UUID.generate()

@@ -69,6 +69,7 @@ defmodule Sacrum.Realtime.Cdc.Projector do
     "chat_catalog_created" => :broadcast_chat_catalog_created,
     "chat_catalog_updated" => :broadcast_chat_catalog_updated,
     "chat_catalog_deleted" => :broadcast_chat_catalog_deleted,
+    "chat_catalog_moved" => :broadcast_chat_catalog_moved,
     "task_created" => :broadcast_task_created,
     "task_updated" => :broadcast_task_updated,
     "task_deleted" => :broadcast_task_deleted,
@@ -478,7 +479,11 @@ defmodule Sacrum.Realtime.Cdc.Projector do
     record = if type == :delete, do: event.old_record, else: event.new_record
     entry = record_to_struct!("chat_catalog_entries", record)
     suffix = %{insert: "created", update: "updated", delete: "deleted"}[type]
-    [projection("chat_catalog_" <> suffix, entry.project_id, entry)]
+
+    [
+      projection("chat_catalog_" <> suffix, entry.project_id, entry)
+      | chat_catalog_move_projections(event, entry)
+    ]
   end
 
   defp projections(%WalEx.Event{source: %{table: "review_threads"}, type: type} = event)
@@ -497,6 +502,16 @@ defmodule Sacrum.Realtime.Cdc.Projector do
   end
 
   defp projections(%WalEx.Event{}), do: []
+
+  defp chat_catalog_move_projections(%WalEx.Event{type: :update} = event, entry) do
+    source_id = old_value(event, :project_id)
+
+    if source_id && source_id != entry.project_id,
+      do: [projection("chat_catalog_moved", source_id, entry)],
+      else: []
+  end
+
+  defp chat_catalog_move_projections(_event, _entry), do: []
 
   defp projection_context(events) do
     Enum.reduce(events, %{task_runs_by_task_id: %{}, tasks_by_id: %{}}, fn event, acc ->

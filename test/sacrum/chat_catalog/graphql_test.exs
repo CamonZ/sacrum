@@ -1,5 +1,6 @@
 defmodule Sacrum.ChatCatalog.GraphqlTest do
   use SacrumWeb.ConnCase, async: true
+  import Ecto.Query, only: [from: 2]
   alias Sacrum.Accounts.{ChatCatalog, Projects, ReviewThreads, Tasks}
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{ChatCatalogEntry, StepExecution, TaskRun}
@@ -19,6 +20,16 @@ defmodule Sacrum.ChatCatalog.GraphqlTest do
       limit: $limit, includeCompleted: $completed) {
       entries { chatId updatedAt }
       nextCursor
+    }
+  }
+  """
+
+  @move_catalog """
+  mutation($m: Uuid4!, $id: String!, $source: Uuid4!, $destination: Uuid4!, $revision: Int!,
+    $mutation: Uuid4!) {
+    moveChatCatalog(installationId: $m, chatId: $id, sourceProjectId: $source,
+      destinationProjectId: $destination, expectedRevision: $revision, mutationId: $mutation) {
+      status entries { projectId chatId revision payload }
     }
   }
   """
@@ -561,6 +572,103 @@ defmodule Sacrum.ChatCatalog.GraphqlTest do
         "review_thread_id" => thread
       })
     end
+  end
+
+  test "moveChatCatalog moves the group atomically and every read follows the destination", c do
+    {:ok, _} = ChatCatalog.register(c.user.id, c.machine)
+    {:ok, destination} = Projects.insert(c.user.id, %{name: "GraphQL destination"})
+    insert_chat(c, "root", %{"metadata" => %{"providerResumeId" => "native-root"}})
+    insert_chat(c, "child", %{"parent_chat_id" => "root"})
+    variables = move_variables(c, "root", destination.id, 1)
+
+    for _attempt <- 1..2 do
+      result = run(c.conn, @move_catalog, variables)
+      refute result["errors"]
+
+      assert %{"status" => "accepted", "entries" => entries} = result["data"]["moveChatCatalog"]
+
+      assert Enum.map(entries, &Map.take(&1, ["projectId", "chatId", "revision"])) == [
+               %{"projectId" => destination.id, "chatId" => "root", "revision" => 2},
+               %{"projectId" => destination.id, "chatId" => "child", "revision" => 2}
+             ]
+
+      assert hd(entries)["payload"]["metadata"] == %{"providerResumeId" => "native-root"}
+    end
+
+    snapshot =
+      "query($p: Uuid4!, $m: Uuid4!) { chatCatalog(projectId: $p, installationId: $m, includeCompleted: true) { entries { chatId } } }"
+
+    for {project_id, expected} <- [{c.project.id, []}, {destination.id, ["child", "root"]}] do
+      args = %{p: project_id, m: c.machine}
+      ids = &Enum.map(&1, fn entry -> entry["chatId"] end)
+      assert ids.(run(c.conn, snapshot, args)["data"]["chatCatalog"]["entries"]) == expected
+
+      assert Enum.sort(ids.(run(c.conn, @history, args)["data"]["chatCatalogHistory"]["entries"])) ==
+               expected
+    end
+
+    stale =
+      run(c.conn, String.replace(@put_catalog, "entry { chatId", "entry { projectId chatId"), %{
+        p: c.project.id,
+        m: c.machine,
+        id: "child",
+        revision: 2,
+        mutation: Ecto.UUID.generate(),
+        payload: Jason.encode!(%{"status" => "working"})
+      })
+
+    assert %{"status" => "conflict", "entry" => %{"projectId" => project_id, "revision" => 2}} =
+             stale["data"]["putChatCatalog"]
+
+    assert project_id == destination.id
+  end
+
+  test "moveChatCatalog rejections are actionable and never cross owners", c do
+    {:ok, _} = ChatCatalog.register(c.user.id, c.machine)
+    {:ok, destination} = Projects.insert(c.user.id, %{name: "GraphQL destination"})
+    insert_chat(c, "root")
+    {:ok, task} = Tasks.insert(c.user.id, c.project.id, %{title: "Source ticket"})
+    insert_chat(c, "child", %{"parent_chat_id" => "root", "task_id" => task.id})
+
+    other = create_user(%{email: "mover@example.com", username: "mover"})
+    {:ok, foreign} = Projects.insert(other.id, %{name: "Foreign destination"})
+    other_conn = authenticate(build_conn(), other)
+
+    cases = [
+      {c.conn, move_variables(c, "root", destination.id, 1), "project_links", ["child"]},
+      {c.conn, move_variables(c, "child", destination.id, 1), "not_root", nil},
+      {c.conn, move_variables(c, "root", foreign.id, 1), "not_found", nil},
+      {other_conn, move_variables(c, "root", destination.id, 1), "not_found", nil},
+      {c.conn, move_variables(c, "root", c.project.id, 1), "invalid_payload", nil}
+    ]
+
+    for {conn, variables, code, chat_ids} <- cases do
+      result = run(conn, @move_catalog, variables)
+      assert result["data"]["moveChatCatalog"] == nil
+
+      assert [%{"code" => ^code, "message" => message, "path" => ["moveChatCatalog"]} = error] =
+               result["errors"]
+
+      assert is_binary(message)
+      assert error["chat_ids"] == chat_ids
+    end
+
+    assert Enum.map(
+             Repo.all(from e in ChatCatalogEntry, where: e.user_id == ^c.user.id),
+             & &1.project_id
+           ) ==
+             [c.project.id, c.project.id]
+  end
+
+  defp move_variables(c, chat_id, destination_id, revision) do
+    %{
+      m: c.machine,
+      id: chat_id,
+      source: c.project.id,
+      destination: destination_id,
+      revision: revision,
+      mutation: Ecto.UUID.generate()
+    }
   end
 
   defp insert_chat(c, id, payload \\ %{}) do

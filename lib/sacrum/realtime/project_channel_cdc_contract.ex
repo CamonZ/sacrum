@@ -868,6 +868,10 @@ defmodule Sacrum.Realtime.ProjectChannelCdcContract do
   }
 
   @chat_catalog_keys ~w(schema_version project_id installation_id chat_id status revision payload updated_at)a
+  @chat_catalog_row_fields ~w(
+    id user_id project_id installation_id chat_id status revision metadata classifications task_id
+    parent_chat_id review_thread_id gate_execution_id gate_task_run_id deleted updated_at
+  )a
   @contracts @contracts ++
                Enum.map(
                  [
@@ -886,7 +890,7 @@ defmodule Sacrum.Realtime.ProjectChannelCdcContract do
                            do: :before_image_fields,
                            else: :after_image_fields
                          ),
-                         ~w(id user_id project_id installation_id chat_id status revision metadata classifications task_id parent_chat_id review_thread_id gate_execution_id gate_task_run_id deleted updated_at)a
+                         @chat_catalog_row_fields
                        )
                      ],
                      payload_keys: @chat_catalog_keys,
@@ -896,6 +900,26 @@ defmodule Sacrum.Realtime.ProjectChannelCdcContract do
                    }
                  end
                )
+  @contracts [
+    %{
+      event: "chat_catalog_moved",
+      classification: @relation_change,
+      source_changes: [
+        %{
+          table: "chat_catalog_entries",
+          operation: :update,
+          before_image_fields: ~w(id project_id)a,
+          after_image_fields: @chat_catalog_row_fields
+        }
+      ],
+      payload_keys: [:destination_project_id | @chat_catalog_keys],
+      schema_version: @schema_version,
+      completeness:
+        "Sent to the project the chat left. Remove the chat from project_id without deleting its transcript or local sidecars; destination_project_id receives the complete replacement as chat_catalog_updated at the same revision."
+    }
+    | @contracts
+  ]
+
   @review_thread_row_fields ~w(
     id user_id project_id installation_id revision updated_at parent_chat_id path side home_kind
     tool_use_id original_commit_id original_blob_id original_start_line original_line

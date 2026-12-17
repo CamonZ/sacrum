@@ -15,6 +15,7 @@ defmodule SacrumWeb.AccountProjectDeliveryTest do
      ["review_thread_created", "review_thread_updated", "review_thread_deleted"]},
     {"chat_catalog_entries", Schemas.ChatCatalogEntry, [:insert, :update, :delete],
      ["chat_catalog_created", "chat_catalog_updated", "chat_catalog_deleted"]},
+    {"chat_catalog_moves", Schemas.ChatCatalogEntry, [:update], ["chat_catalog_moved"]},
     {"tasks", Schemas.Task, [:insert, :update, :delete],
      ["task_created", "task_updated", "task_deleted", "task_parent_changed", "task_step_changed"]},
     {"task_dependencies", Schemas.TaskDependency, [:insert, :delete],
@@ -230,6 +231,14 @@ defmodule SacrumWeb.AccountProjectDeliveryTest do
     :ok = ProjectChannel.broadcast_session_log_created(project.id, log)
 
     [%{event: "session_log_created"}]
+  end
+
+  defp deliver({"chat_catalog_moves", schema, [:update], _expected}, user, project, task) do
+    record = row_event("chat_catalog_entries", schema, :update, user, project, task).new_record
+    entry = struct(schema, %{record | project_id: Ecto.UUID.generate()})
+    :ok = ProjectChannel.broadcast_chat_catalog_moved(project.id, entry)
+
+    [%{event: "chat_catalog_moved"}]
   end
 
   defp deliver({table, schema, operations, _expected}, user, project, task) do

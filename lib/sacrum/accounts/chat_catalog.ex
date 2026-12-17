@@ -102,6 +102,31 @@ defmodule Sacrum.Accounts.ChatCatalog do
     end
   end
 
+  @spec move(
+          String.t(),
+          String.t(),
+          String.t(),
+          String.t(),
+          String.t(),
+          non_neg_integer(),
+          String.t()
+        ) :: {:ok, map()} | {:error, term()}
+  def move(user_id, installation_id, chat_id, source_id, destination_id, revision, mutation_id) do
+    if is_integer(revision) and revision >= 0 and source_id != destination_id do
+      CatalogRepo.move(
+        user_id,
+        installation_id,
+        chat_id,
+        source_id,
+        destination_id,
+        revision,
+        mutation_id
+      )
+    else
+      {:error, :invalid_payload}
+    end
+  end
+
   defp limit_valid(limit) when is_integer(limit) and limit in 1..200, do: :ok
   defp limit_valid(_), do: {:error, "limit must be between 1 and 200"}
   defp include_completed_valid(value) when is_boolean(value), do: :ok
