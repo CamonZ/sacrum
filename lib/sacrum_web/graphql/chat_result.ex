@@ -3,10 +3,27 @@ defmodule SacrumWeb.Graphql.ChatResult do
 
   alias Sacrum.Repo.WriteError
 
+  @move_blockers %{
+    project_links:
+      "Chats in this group link tasks or gates of the source project; clear them before moving",
+    review_threads: "Chats in this group have review threads, which cannot move between projects"
+  }
+
+  @type move_blocker :: {:project_links | :review_threads, [String.t()]}
+
   @spec format(
-          {:ok, map()} | {:error, :invalid_payload | :not_found | Ecto.Changeset.t()},
+          {:ok, map()}
+          | {:error,
+             :invalid_payload | :not_found | :not_root | move_blocker() | Ecto.Changeset.t()},
           String.t()
-        ) :: {:ok, map()} | {:error, %{message: String.t(), code: String.t()}}
+        ) ::
+          {:ok, map()}
+          | {:error,
+             %{
+               required(:message) => String.t(),
+               required(:code) => String.t(),
+               optional(:chat_ids) => [String.t()]
+             }}
   def format({:ok, %{status: status} = write}, _resource) when is_atom(status),
     do: {:ok, %{write | status: Atom.to_string(status)}}
 
@@ -22,4 +39,21 @@ defmodule SacrumWeb.Graphql.ChatResult do
     do:
       {:error,
        %{message: "#{String.capitalize(resource)} or its scope was not found", code: "not_found"}}
+
+  def format({:error, :not_root}, resource),
+    do:
+      {:error,
+       %{
+         message: "#{String.capitalize(resource)} has a parent chat; move its root chat instead",
+         code: "not_root"
+       }}
+
+  def format({:error, {reason, chat_ids}}, _resource) when is_map_key(@move_blockers, reason),
+    do:
+      {:error,
+       %{
+         message: Map.fetch!(@move_blockers, reason),
+         code: Atom.to_string(reason),
+         chat_ids: chat_ids
+       }}
 end

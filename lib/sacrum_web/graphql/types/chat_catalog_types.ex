@@ -10,6 +10,7 @@ defmodule SacrumWeb.Graphql.Types.ChatCatalogTypes do
   end
 
   object :chat_catalog_entry do
+    field :project_id, :uuid4
     field :chat_id, :string
     field :revision, :integer
     field :updated_at, :datetime
@@ -31,6 +32,11 @@ defmodule SacrumWeb.Graphql.Types.ChatCatalogTypes do
   object :chat_catalog_write do
     field :status, :string
     field :entry, :chat_catalog_entry
+  end
+
+  object :chat_catalog_move do
+    field :status, :string
+    field :entries, list_of(:chat_catalog_entry)
   end
 
   object :chat_catalog_queries do
@@ -114,6 +120,33 @@ defmodule SacrumWeb.Graphql.Types.ChatCatalogTypes do
           args.expected_revision,
           args.mutation_id,
           args.payload
+        )
+        |> ChatResult.format("chat catalog entry")
+      end)
+    end
+
+    field :move_chat_catalog, :chat_catalog_move do
+      description("""
+      Moves a root chat and every provider descendant from the source to the destination project
+      in one transaction. Retry with the same mutationId to receive the moved group again.
+      """)
+
+      arg(:installation_id, non_null(:uuid4))
+      arg(:chat_id, non_null(:string))
+      arg(:source_project_id, non_null(:uuid4))
+      arg(:destination_project_id, non_null(:uuid4))
+      arg(:expected_revision, non_null(:integer), description: "The root chat's revision.")
+      arg(:mutation_id, non_null(:uuid4))
+
+      resolve(fn args, %{context: %{current_user: user}} ->
+        user.id
+        |> ChatCatalog.move(
+          args.installation_id,
+          args.chat_id,
+          args.source_project_id,
+          args.destination_project_id,
+          args.expected_revision,
+          args.mutation_id
         )
         |> ChatResult.format("chat catalog entry")
       end)
