@@ -277,6 +277,17 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
     end
   end
 
+  object :task_subtree_run_target do
+    field :task_id, non_null(:id)
+    field :task_run_id, non_null(:id)
+  end
+
+  object :task_subtree_execution_summary do
+    field :total_runs, non_null(:integer)
+    field :total_executions, non_null(:integer)
+    field :latest_run, :task_subtree_run_target
+  end
+
   object :execution_queries do
     field :active_run, :task_run do
       arg(:task_id, non_null(:uuid4))
@@ -308,6 +319,14 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
         with {:ok, _task} <- Accounts.Tasks.find(user.id, task_id) do
           {:ok, Accounts.TaskRuns.list_by(user.id, conditions: [task_id: task_id])}
         end
+      end)
+    end
+
+    field :task_subtree_execution_summary, :task_subtree_execution_summary do
+      arg(:task_id, non_null(:uuid4))
+
+      resolve(fn %{task_id: task_id}, %{context: %{current_user: user}} ->
+        Accounts.TaskRuns.subtree_execution_summary(user.id, task_id)
       end)
     end
 

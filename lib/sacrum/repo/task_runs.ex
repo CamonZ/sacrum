@@ -8,6 +8,7 @@ defmodule Sacrum.Repo.TaskRuns do
   import Ecto.Query
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{SessionLog, StepExecution, Task, TaskRun, Workflow}
+  alias Sacrum.Repo.TaskHierarchy
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
 
   @type concurrency_scope :: %{id: String.t(), max_concurrency: pos_integer() | nil}
@@ -27,6 +28,14 @@ defmodule Sacrum.Repo.TaskRuns do
         }
 
   @type history_entry :: %{task_run: TaskRun.t(), task: history_task()}
+
+  @type subtree_run_target :: %{task_id: String.t(), task_run_id: String.t()}
+
+  @type subtree_execution_summary :: %{
+          total_runs: non_neg_integer(),
+          total_executions: non_neg_integer(),
+          latest_run: subtree_run_target() | nil
+        }
 
   # Finished runs that count as completed history; failed runs stay visible.
   @completed_history_statuses [:completed, :stopped]
@@ -358,6 +367,91 @@ defmodule Sacrum.Repo.TaskRuns do
       fragment("?::text LIKE ?", tr.id, ^prefix) or fragment("?::text LIKE ?", t.id, ^prefix) or
         ilike(t.title, ^substring)
     )
+  end
+
+  @spec subtree_execution_summary(String.t(), String.t()) ::
+          {:ok, subtree_execution_summary()} | {:error, :not_found}
+  def subtree_execution_summary(user_id, task_id)
+      when is_binary(user_id) and is_binary(task_id) do
+    with {:ok, cast_task_id} <- Ecto.UUID.cast(task_id),
+         row when not is_nil(row) <-
+           user_id
+           |> subtree_execution_summary_query(cast_task_id)
+           |> Repo.one() do
+      {:ok, format_subtree_execution_summary(row)}
+    else
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp subtree_execution_summary_query(user_id, task_id) do
+    subtree =
+      Task
+      |> where([t], t.id == ^task_id and t.user_id == ^user_id)
+      |> TaskHierarchy.descendants_query()
+      |> exclude(:select)
+      |> exclude(:order_by)
+      |> select([t], %{id: t.id, project_id: t.project_id})
+
+    runs_agg =
+      from(s in "subtree",
+        left_join: tr in TaskRun,
+        on: tr.task_id == s.id and tr.user_id == ^user_id and tr.project_id == s.project_id,
+        select: %{total_runs: count(tr.id)}
+      )
+
+    executions_agg =
+      from(s in "subtree",
+        left_join: e in StepExecution,
+        on: e.task_id == s.id and e.user_id == ^user_id and e.project_id == s.project_id,
+        select: %{total_executions: count(e.id)}
+      )
+
+    latest_run =
+      from(tr in TaskRun,
+        join: s in "subtree",
+        on: tr.task_id == s.id and tr.user_id == ^user_id and tr.project_id == s.project_id,
+        order_by: [desc: tr.updated_at, desc: tr.id],
+        limit: 1,
+        select: %{task_id: tr.task_id, task_run_id: tr.id}
+      )
+
+    summary_query =
+      from(root in Task,
+        where: root.id == ^task_id and root.user_id == ^user_id,
+        join: r in subquery(runs_agg),
+        on: true,
+        join: e in subquery(executions_agg),
+        on: true,
+        left_join: latest in subquery(latest_run),
+        on: true,
+        select: %{
+          total_runs: r.total_runs,
+          total_executions: e.total_executions,
+          latest_run_task_id: latest.task_id,
+          latest_run_id: latest.task_run_id
+        }
+      )
+
+    with_cte(summary_query, "subtree", as: ^subtree)
+  end
+
+  defp format_subtree_execution_summary(%{
+         total_runs: total_runs,
+         total_executions: total_executions,
+         latest_run_task_id: latest_task_id,
+         latest_run_id: latest_run_id
+       }) do
+    latest_run =
+      if is_binary(latest_task_id) and is_binary(latest_run_id) do
+        %{task_id: latest_task_id, task_run_id: latest_run_id}
+      end
+
+    %{
+      total_runs: total_runs,
+      total_executions: total_executions,
+      latest_run: latest_run
+    }
   end
 
   defp escape_like(value), do: String.replace(value, ["\\", "%", "_"], &("\\" <> &1))
