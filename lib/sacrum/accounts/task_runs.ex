@@ -73,6 +73,10 @@ defmodule Sacrum.Accounts.TaskRuns do
   @spec list_session_logs_for_run(String.t(), String.t()) :: [SessionLog.t()]
   defdelegate list_session_logs_for_run(user_id, task_run_id), to: TaskRunsRepo
 
+  @spec subtree_execution_summary(String.t(), String.t()) ::
+          {:ok, TaskRunsRepo.subtree_execution_summary()} | {:error, :not_found}
+  defdelegate subtree_execution_summary(user_id, task_id), to: TaskRunsRepo
+
   @spec max_history_page_size() :: pos_integer()
   def max_history_page_size, do: @max_history_page_size
 
