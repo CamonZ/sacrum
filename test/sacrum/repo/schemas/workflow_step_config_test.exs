@@ -217,7 +217,14 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepConfigTest do
     test "registers provider-independent definitions with only authored fields" do
       assert :execute in WorkflowStep.step_types()
       assert Config.module(:execute) == Config.Execute
-      assert Config.definition_fields(Config.Execute) == [:version, :script, :output_schema]
+
+      assert Config.definition_fields(Config.Execute) == [
+               :version,
+               :script,
+               :context,
+               :output_schema
+             ]
+
       changeset = execute(@execute_config)
       assert changeset.valid?, inspect(errors_on(changeset))
       assert %Config.Execute{version: 1, context: nil} = get_field(changeset, :config)
@@ -244,7 +251,7 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepConfigTest do
                )
     end
 
-    test "rejects obsolete input, authored context, provider harnesses, and inference config" do
+    test "rejects obsolete input, provider harnesses, and inference config" do
       for harness <- WorkflowStep.harnesses() do
         assert %{harness: ["must be null for execute steps"]} =
                  errors_on(execute(@execute_config, %{harness: harness}))
@@ -252,7 +259,7 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepConfigTest do
 
       step = execute(@execute_config) |> apply_changes()
 
-      for key <- ["input", "context", "prompt", "agent_config", "provider", "model", "state"] do
+      for key <- ["input", "prompt", "agent_config", "provider", "model", "state"] do
         message = "$.#{key}: is not supported for execute steps"
 
         for value <- [nil, false, %{}] do
@@ -282,17 +289,34 @@ defmodule Sacrum.Repo.Schemas.WorkflowStepConfigTest do
                errors_on(execute(Map.put(@execute_config, "output_schema", %{type: "object"})))
     end
 
-    test "patches authored fields without casting the server snapshot" do
+    test "accepts an authored context object and rejects any other value" do
+      context = %{"threshold" => 3, "labels" => ["a", "b"], "nested" => %{"on" => true}}
+
+      changeset = execute(Map.put(@execute_config, "context", context))
+      assert changeset.valid?, inspect(errors_on(changeset))
+      assert %Config.Execute{context: ^context} = get_field(changeset, :config)
+
+      for value <- [[1], "inputs", 3, true] do
+        assert %{config: %{context: [_message]}} =
+                 errors_on(execute(Map.put(@execute_config, "context", value)))
+      end
+    end
+
+    test "patches the authored context and keeps it when other fields change" do
       config = %Config.Execute{
         script: "original",
         output_schema: %{"type" => "object"},
-        context: %{"execution" => %{"previous_output" => false}}
+        context: %{"limit" => 1}
       }
 
-      patched = Config.Execute.changeset(config, %{"script" => "changed", "context" => %{}})
-      assert patched.valid?
-      assert apply_changes(patched).context === config.context
-      assert apply_changes(patched).output_schema == config.output_schema
+      kept = Config.Execute.changeset(config, %{"script" => "changed"})
+      assert apply_changes(kept).context == %{"limit" => 1}
+
+      replaced = Config.Execute.changeset(config, %{"context" => %{"limit" => 2}})
+      assert apply_changes(replaced).context == %{"limit" => 2}
+
+      cleared = Config.Execute.changeset(config, %{"context" => nil})
+      assert apply_changes(cleared).context == nil
     end
   end
 

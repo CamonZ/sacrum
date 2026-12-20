@@ -6,8 +6,9 @@ defmodule Sacrum.Orchestrator.ExecutionConfig do
   verbatim `agent_config` MCP settings, so a stored config that predates the
   write-time check cannot reach a daemon malformed; `human_input` its
   question, keeping its role verbatim; `structured_inference` resolves its state. `execute` strictly
-  renders its script and snapshots the complete canonical context for
-  daemon-owned variable binding. Other variants are used as configured, and
+  renders its script and snapshots the complete canonical context, with the
+  step's authored `context` merged under `inputs`, for daemon-owned variable
+  binding. Other variants are used as configured, and
   null-config step types stay null.
   """
 
@@ -44,6 +45,8 @@ defmodule Sacrum.Orchestrator.ExecutionConfig do
   end
 
   def render(%WorkflowStep{config: %Config.Execute{} = config} = step, context) do
+    context = Config.Execute.with_authored_inputs(context, config.context)
+
     with :ok <- Config.Execute.validate_context(context),
          {:ok, script} <- ScriptRenderer.render(config.script, context) do
       {:ok, %{config | context: context, script: script}}

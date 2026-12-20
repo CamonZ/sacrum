@@ -25,7 +25,7 @@ defmodule SacrumWeb.Graphql.WorkflowStepConfigTest do
     %{user: user, workflow: workflow}
   end
 
-  test "execute create/read/update round-trips authored config without input or a harness",
+  test "execute create/read/update round-trips authored config and context without a harness",
        %{conn: conn, user: user, workflow: workflow} do
     config = %{
       "version" => 1,
@@ -79,22 +79,33 @@ defmodule SacrumWeb.Graphql.WorkflowStepConfigTest do
     assert updated["data"]["updateWorkflowStep"]["config"] ==
              Map.put(step["config"], "script", "changed")
 
-    for key <- ["input", "context"] do
-      result =
-        conn
-        |> recycle()
-        |> authenticate(user)
-        |> graphql("""
-        mutation { updateWorkflowStep(id: "#{step["id"]}", config: #{json_arg(%{key => nil})}) { id } }
-        """)
-        |> json_response(200)
+    with_context =
+      conn
+      |> recycle()
+      |> authenticate(user)
+      |> graphql("""
+      mutation { updateWorkflowStep(id: "#{step["id"]}", config: #{json_arg(%{"context" => %{"limit" => 2}})}) { #{@execute_fields} } }
+      """)
+      |> json_response(200)
 
-      assert [%{"message" => message}] = result["errors"]
-      assert message == "config: $.#{key}: is not supported for execute steps"
-    end
+    refute with_context["errors"]
+    assert with_context["data"]["updateWorkflowStep"]["config"]["context"] == %{"limit" => 2}
+    assert with_context["data"]["updateWorkflowStep"]["config"]["script"] == "changed"
+
+    result =
+      conn
+      |> recycle()
+      |> authenticate(user)
+      |> graphql("""
+      mutation { updateWorkflowStep(id: "#{step["id"]}", config: #{json_arg(%{"input" => nil})}) { id } }
+      """)
+      |> json_response(200)
+
+    assert [%{"message" => "config: $.input: is not supported for execute steps"}] =
+             result["errors"]
   end
 
-  test "execute rejects obsolete input, authored context, provider config, and harness",
+  test "execute rejects obsolete input, a non-object context, provider config, and harness",
        %{conn: conn, user: user, workflow: workflow} do
     config = %{"script" => "transform(task)", "output_schema" => %{"type" => "null"}}
 
@@ -104,8 +115,7 @@ defmodule SacrumWeb.Graphql.WorkflowStepConfigTest do
            "config: $.provider: is not supported for execute steps"},
           {"", Map.put(config, "input", nil),
            "config: $.input: is not supported for execute steps"},
-          {"", Map.put(config, "context", %{}),
-           "config: $.context: is not supported for execute steps"}
+          {"", Map.put(config, "context", [1]), "config.context: is invalid"}
         ] do
       result =
         conn
