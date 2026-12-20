@@ -1,9 +1,10 @@
 defmodule Sacrum.Repo.Schemas.WorkflowStep.Config.Execute do
   @moduledoc """
   Versioned script execution owned by the daemon.
-  Authored definitions contain `version`, `script`, and `output_schema`.
-  The server strictly renders the Liquid script and records the entire
-  canonical PromptContext in the execution-only `context` snapshot.
+  Authored definitions contain `version`, `script`, `output_schema`, and an
+  optional `context` object of static inputs. The server strictly renders the
+  Liquid script and records the entire canonical PromptContext, with the
+  authored inputs merged under `inputs`, in the execution's `context` snapshot.
   """
 
   use Ecto.Schema
@@ -30,11 +31,24 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep.Config.Execute do
     |> validate_required([:version, :script, :output_schema])
     |> validate_json(:output_schema)
     |> validate_output_schema()
+    |> validate_authored_context()
   end
 
   @doc "The fields clients may author in workflow definitions."
   @spec definition_fields() :: [atom()]
-  def definition_fields, do: [:version, :script, :output_schema]
+  def definition_fields, do: [:version, :script, :context, :output_schema]
+
+  @doc """
+  The dispatch context with the definition's authored `context` merged under
+  `inputs`. Inputs supplied by the dispatch keep precedence over authored ones.
+  """
+  @spec with_authored_inputs(map(), map() | nil) :: map()
+  def with_authored_inputs(context, nil), do: context
+
+  def with_authored_inputs(context, authored) do
+    dispatched = Map.get(context, "inputs") || %{}
+    Map.put(context, "inputs", Map.merge(authored, dispatched))
+  end
 
   @doc "Checks the complete runtime context without interpreting strings as templates."
   @spec validate_context(term()) :: :ok | {:error, map()}
@@ -49,6 +63,12 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep.Config.Execute do
       {:error, %{path: path, message: message}} ->
         add_error(changeset, field, "#{path}: #{message}")
     end
+  end
+
+  defp validate_authored_context(changeset) do
+    if get_field(changeset, :context) == nil,
+      do: changeset,
+      else: validate_json(changeset, :context)
   end
 
   defp validate_output_schema(changeset) do

@@ -159,7 +159,8 @@ defmodule SacrumWeb.Graphql.Types.WorkflowStepType do
     field :script, non_null(:string)
 
     field :context, :json,
-      description: "Server-recorded context snapshot; null on authored workflow definitions."
+      description:
+        "Authored static inputs on workflow definitions; the server-recorded context snapshot, with those inputs merged under `inputs`, on executions."
 
     field :output_schema, non_null(:json)
   end

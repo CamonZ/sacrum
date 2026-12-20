@@ -54,6 +54,24 @@ defmodule Sacrum.Orchestrator.ExecutionConfigTest do
     end
   end
 
+  property "authored context is merged under inputs and dispatched inputs win" do
+    check all(
+            authored <- map_of(string(:alphanumeric, min_length: 1), integer(), max_length: 4),
+            dispatched <-
+              one_of([
+                constant(nil),
+                map_of(string(:alphanumeric, min_length: 1), integer(), max_length: 4)
+              ])
+          ) do
+      step = %WorkflowStep{config: %Config.Execute{script: "x", context: authored}}
+      context = %{"inputs" => dispatched, "task" => %{"title" => "T"}}
+
+      assert {:ok, rendered} = ExecutionConfig.render(step, context)
+      assert rendered.context["inputs"] == Map.merge(authored, dispatched || %{})
+      assert rendered.context["task"] == %{"title" => "T"}
+    end
+  end
+
   test "Solid collection coercion errors remain render diagnostics" do
     assert {:error, %{stage: :render}} =
              ScriptRenderer.render("{% for pair in obj %}{{ pair }}{% endfor %}", %{

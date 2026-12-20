@@ -349,7 +349,7 @@ polymorphic embedded schema whose variant is selected by `stepType`:
 |------------|--------------|-------------------------------|
 | `llm_inference` | `LlmInferenceStepConfig` | `prompt`, `output_schema`, `agents`, `skills`, `agent_config` |
 | `structured_inference` | `StructuredInferenceStepConfig` | `provider`, `model`, `state`, `questions` (all required) |
-| `execute` | `ExecuteStepConfig` | `script`, `output_schema` (required); server-written `context` on dispatched executions |
+| `execute` | `ExecuteStepConfig` | `script`, `output_schema` (required), `context` (optional static inputs merged under `inputs` at dispatch) |
 | `route` | `RouteStepConfig` | `route_config` |
 | `wait_children` | `WaitChildrenStepConfig` | `output_schema` (for artifact persistence), `session` (fork directive for child runs) |
 | `human_input` | `HumanInputStepConfig` | `role` (verbatim), `question` (Liquid template), `artifact` (logical name of the resolving artifact), `output_schema` (all optional; config version 2) |
@@ -548,12 +548,14 @@ Later steps read answers by path from `execution.previous_output` and
 
 An `execute` step delegates an opaque script to the daemon. Sacrum does not
 select or implement its scripting engine. The authored version-1 config
-requires a non-blank `script` and a valid `output_schema` object. It rejects
-authored `input` and `context` fields, inference settings such as `agent_config`,
-`provider`, and `model`, and a non-null harness.
+requires a non-blank `script` and a valid `output_schema` object, and accepts an
+optional `context` JSON object of static inputs. It rejects the obsolete `input`
+field, inference settings such as `agent_config`, `provider`, and `model`, and a
+non-null harness.
 
 At dispatch, Sacrum supplies the complete string-keyed `PromptContext` used for
-interpolation, without an authored input binding. The daemon receives these
+interpolation, with the authored `context` merged under `inputs`; inputs the
+dispatch supplies win over authored ones. The daemon receives these
 namespaces as JSON data and owns binding them to script variables:
 
 | Namespace | Contents |
@@ -562,7 +564,7 @@ namespaces as JSON data and owns binding them to script variables:
 | `execution` | Present `previous_output` and handoff, terminal attempt counts, and nearest-first history; history outputs remain stored text |
 | `steps` | Latest completed named-step outputs, decoded using their execution snapshot schemas |
 | `workflow` | Workflow name, current step/goal, step count, and present output schema |
-| `inputs` | Caller-supplied input map; currently empty in the normal dispatch path |
+| `inputs` | The step's authored `context`, overlaid by any caller-supplied inputs |
 | `artifacts` | Scoped project/task/TaskRun and preceding-execution logical-name-to-ID mappings; no artifact bodies |
 
 Prior and named-step output come only from completed attempts in the current
@@ -597,8 +599,8 @@ use the prior output directly:
 
 Before dispatch, Sacrum persists the rendered `script`, complete JSON `context`,
 `version`, and `output_schema` together in `StepExecution.config` with the
-`execute` discriminator. `config.context` is server-written and read-only;
-it is null on step definitions and unrendered execution configs. It is separate
+`execute` discriminator. On an execution, `config.context` is server-written
+and read-only; on a step definition it holds the authored static inputs. It is separate
 from the mutable `StepExecution.context` field used for execution metadata and
 route audit. The daemon-channel `run_step` command carries the existing
 `id`, `task_id`, `project_id`, and `worktree` envelope plus

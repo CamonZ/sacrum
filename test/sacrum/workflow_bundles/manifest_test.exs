@@ -82,7 +82,7 @@ defmodule Sacrum.WorkflowBundles.ManifestTest do
   end
 
   describe "step config" do
-    test "execute definitions accept authored config and reject runtime context and obsolete input" do
+    test "execute definitions accept authored config and context and reject obsolete input" do
       config = %{
         "version" => 1,
         "script" => "transform(task)",
@@ -106,15 +106,17 @@ defmodule Sacrum.WorkflowBundles.ManifestTest do
       assert {:error, %{path: "workflows[0].steps[0].harness", message: "is required"}} =
                Manifest.validate(structured_bundle(Map.delete(structured_step(), "harness")))
 
-      for key <- ["input", "context"] do
-        for value <- [nil, %{}] do
-          invalid = put_in(step, ["config", key], value)
+      with_context = put_in(step, ["config", "context"], %{"limit" => 2})
+      assert {:ok, bundle} = Manifest.validate(structured_bundle(with_context))
+      assert hd(hd(bundle.workflows).steps).config["context"] == %{"limit" => 2}
 
-          assert {:error, %{path: path, message: "is not supported for execute steps"}} =
-                   Manifest.validate(structured_bundle(invalid))
+      for value <- [nil, %{}] do
+        invalid = put_in(step, ["config", "input"], value)
 
-          assert path == "workflows[0].steps[0].config.#{key}"
-        end
+        assert {:error, %{path: path, message: "is not supported for execute steps"}} =
+                 Manifest.validate(structured_bundle(invalid))
+
+        assert path == "workflows[0].steps[0].config.input"
       end
     end
 
