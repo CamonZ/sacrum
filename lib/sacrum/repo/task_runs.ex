@@ -9,6 +9,7 @@ defmodule Sacrum.Repo.TaskRuns do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{SessionLog, StepExecution, Task, TaskRun, Workflow}
   alias Sacrum.Repo.TaskHierarchy
+  alias Sacrum.TaskRuns.LogHistory
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
 
   @type concurrency_scope :: %{id: String.t(), max_concurrency: pos_integer() | nil}
@@ -28,6 +29,52 @@ defmodule Sacrum.Repo.TaskRuns do
         }
 
   @type history_entry :: %{task_run: TaskRun.t(), task: history_task()}
+
+  @type log_history_execution :: %{
+          id: String.t(),
+          task_id: String.t(),
+          task_run_id: String.t(),
+          workflow_id: String.t() | nil,
+          step_id: String.t() | nil,
+          step_name: String.t(),
+          step_type: atom(),
+          status: String.t() | nil,
+          model: String.t() | nil,
+          model_provider: String.t() | nil,
+          harness: String.t() | nil,
+          duration_ms: integer() | nil,
+          conversation_root_execution_id: String.t() | nil,
+          forked_from_execution_id: String.t() | nil,
+          has_logs: boolean(),
+          inserted_at: DateTime.t(),
+          updated_at: DateTime.t()
+        }
+
+  @type log_history_log :: %{
+          id: String.t(),
+          step_execution_id: String.t(),
+          project_id: String.t(),
+          content: String.t() | nil,
+          content_bytes: non_neg_integer(),
+          oversized: boolean(),
+          format: String.t(),
+          logical_key: String.t() | nil,
+          item_started_at: DateTime.t() | nil,
+          inserted_at: DateTime.t(),
+          updated_at: DateTime.t()
+        }
+
+  @type log_history_entry :: %{
+          session_log: log_history_log(),
+          step_execution: log_history_execution()
+        }
+
+  @type trace_read_stats :: %{
+          execution_count: non_neg_integer(),
+          execution_bytes: non_neg_integer(),
+          log_count: non_neg_integer(),
+          log_bytes: non_neg_integer()
+        }
 
   @type subtree_run_target :: %{task_id: String.t(), task_run_id: String.t()}
 
@@ -261,6 +308,433 @@ defmodule Sacrum.Repo.TaskRuns do
     )
     |> select([_e, log], log)
     |> Repo.all()
+  end
+
+  @spec resolve_for_task(String.t(), String.t(), String.t() | nil) ::
+          {:ok, TaskRun.t() | nil} | {:error, :not_found}
+  def resolve_for_task(user_id, task_id, task_run_id)
+      when is_binary(user_id) and is_binary(task_id) and is_binary(task_run_id) do
+    query =
+      from(tr in TaskRun,
+        where: tr.user_id == ^user_id and tr.task_id == ^task_id and tr.id == ^task_run_id,
+        limit: 1
+      )
+
+    case Repo.one(query) do
+      nil -> {:error, :not_found}
+      task_run -> {:ok, task_run}
+    end
+  end
+
+  def resolve_for_task(user_id, task_id, nil)
+      when is_binary(user_id) and is_binary(task_id) do
+    active =
+      TaskRun
+      |> where(
+        [tr],
+        tr.user_id == ^user_id and tr.task_id == ^task_id and
+          tr.status in ^TaskRunStatus.active_statuses()
+      )
+      |> order_by([tr], desc: tr.inserted_at, desc: tr.id)
+      |> limit(1)
+      |> Repo.one()
+
+    case active do
+      %TaskRun{} = run ->
+        {:ok, run}
+
+      nil ->
+        latest =
+          TaskRun
+          |> where([tr], tr.user_id == ^user_id and tr.task_id == ^task_id)
+          |> order_by(
+            [tr],
+            desc: fragment("COALESCE(?, ?)", tr.started_at, tr.inserted_at),
+            desc: tr.id
+          )
+          |> limit(1)
+          |> Repo.one()
+
+        {:ok, latest}
+    end
+  end
+
+  @spec list_execution_index_for_run(
+          String.t(),
+          String.t(),
+          LogHistory.item_cursor() | nil,
+          pos_integer()
+        ) :: [log_history_execution()]
+  def list_execution_index_for_run(user_id, task_run_id, cursor, limit)
+      when is_binary(user_id) and is_binary(task_run_id) and is_integer(limit) and limit > 0 do
+    StepExecution
+    |> where([e], e.user_id == ^user_id and e.task_run_id == ^task_run_id)
+    |> filter_item_before(cursor)
+    |> order_by([e], desc: e.inserted_at, desc: e.id)
+    |> limit(^limit)
+    |> select_execution_summary()
+    |> Repo.all()
+  end
+
+  @spec fetch_execution_summary_for_run(String.t(), String.t(), String.t()) ::
+          {:ok, log_history_execution()} | {:error, :not_found}
+  def fetch_execution_summary_for_run(user_id, task_run_id, step_execution_id)
+      when is_binary(user_id) and is_binary(task_run_id) and is_binary(step_execution_id) do
+    query =
+      StepExecution
+      |> where(
+        [e],
+        e.user_id == ^user_id and e.task_run_id == ^task_run_id and e.id == ^step_execution_id
+      )
+      |> limit(1)
+      |> select_execution_summary()
+
+    case Repo.one(query) do
+      nil -> {:error, :not_found}
+      summary -> {:ok, summary}
+    end
+  end
+
+  @spec list_log_history_for_execution(
+          String.t(),
+          String.t(),
+          String.t(),
+          LogHistory.item_cursor() | nil,
+          pos_integer(),
+          pos_integer(),
+          pos_integer()
+        ) :: {[log_history_log()], boolean()}
+  def list_log_history_for_execution(
+        user_id,
+        task_run_id,
+        step_execution_id,
+        cursor,
+        limit,
+        max_bytes,
+        max_entry_bytes
+      )
+      when is_binary(user_id) and is_binary(task_run_id) and is_binary(step_execution_id) do
+    candidates =
+      execution_log_history_candidates(user_id, step_execution_id, cursor, limit + 1)
+
+    paginate_candidates(candidates, limit, max_bytes, max_entry_bytes, fn selection ->
+      fetch_execution_log_history_entries(
+        user_id,
+        task_run_id,
+        step_execution_id,
+        selection.ordered_ids,
+        selection.fetch_ids,
+        selection.oversized_ids
+      )
+    end)
+  end
+
+  defp execution_log_history_candidates(user_id, step_execution_id, cursor, fetch_limit) do
+    SessionLog
+    |> where([l], l.user_id == ^user_id and l.step_execution_id == ^step_execution_id)
+    |> filter_item_before(cursor)
+    |> order_by([l], desc: l.inserted_at, desc: l.id)
+    |> limit(^fetch_limit)
+    |> select([l], %{
+      log_id: l.id,
+      content_bytes: fragment("COALESCE(octet_length(?), 0)", l.content)
+    })
+    |> Repo.all()
+  end
+
+  @spec trace_read_stats(String.t(), String.t()) :: trace_read_stats()
+  def trace_read_stats(user_id, task_run_id)
+      when is_binary(user_id) and is_binary(task_run_id) do
+    execution_stats =
+      StepExecution
+      |> where([e], e.user_id == ^user_id and e.task_run_id == ^task_run_id)
+      |> select([e], %{
+        execution_count: count(e.id),
+        execution_bytes:
+          fragment(
+            "COALESCE(SUM(COALESCE(octet_length(?), 0) + COALESCE(octet_length(?::text), 0) + COALESCE(octet_length(?::text), 0) + COALESCE(octet_length(?::text), 0)), 0)::bigint",
+            e.output,
+            e.context,
+            e.config,
+            e.handoff
+          )
+      })
+      |> Repo.one()
+
+    log_stats =
+      StepExecution
+      |> where([e], e.user_id == ^user_id and e.task_run_id == ^task_run_id)
+      |> join(:inner, [e], log in SessionLog,
+        on:
+          log.step_execution_id == e.id and log.user_id == ^user_id and
+            log.project_id == e.project_id
+      )
+      |> select([_e, log], %{
+        log_count: count(log.id),
+        log_bytes: fragment("COALESCE(SUM(octet_length(?)), 0)::bigint", log.content)
+      })
+      |> Repo.one()
+
+    %{
+      execution_count: execution_stats.execution_count,
+      execution_bytes: execution_stats.execution_bytes,
+      log_count: log_stats.log_count,
+      log_bytes: log_stats.log_bytes
+    }
+  end
+
+  @spec list_log_history_for_run(
+          String.t(),
+          String.t(),
+          LogHistory.cursor() | nil,
+          pos_integer(),
+          pos_integer(),
+          pos_integer()
+        ) :: {[log_history_entry()], boolean()}
+  def list_log_history_for_run(user_id, task_run_id, cursor, limit, max_bytes, max_entry_bytes)
+      when is_binary(user_id) and is_binary(task_run_id) do
+    candidates = log_history_candidates(user_id, task_run_id, cursor, limit + 1)
+
+    paginate_candidates(candidates, limit, max_bytes, max_entry_bytes, fn selection ->
+      fetch_log_history_entries(
+        user_id,
+        task_run_id,
+        selection.ordered_ids,
+        selection.fetch_ids,
+        selection.oversized_ids
+      )
+    end)
+  end
+
+  defp paginate_candidates(candidates, limit, max_bytes, max_entry_bytes, fetch_fn) do
+    selection = LogHistory.select_page(candidates, limit, max_bytes, max_entry_bytes)
+
+    case selection.ordered_ids do
+      [] -> {[], false}
+      _ids -> {fetch_fn.(selection), selection.has_more}
+    end
+  end
+
+  defp log_history_candidates(user_id, task_run_id, cursor, fetch_limit) do
+    lateral_logs =
+      SessionLog
+      |> where(
+        [l],
+        l.step_execution_id == parent_as(:execution).id and
+          l.user_id == ^user_id and
+          l.project_id == parent_as(:execution).project_id
+      )
+      |> filter_lateral_logs_before(cursor)
+      |> order_by([l], desc: l.inserted_at, desc: l.id)
+      |> limit(^fetch_limit)
+      |> select([l], %{
+        log_id: l.id,
+        log_inserted_at: l.inserted_at,
+        content_bytes: fragment("COALESCE(octet_length(?), 0)", l.content)
+      })
+
+    StepExecution
+    |> from(as: :execution)
+    |> where([execution: e], e.user_id == ^user_id and e.task_run_id == ^task_run_id)
+    |> filter_executions_at_or_before(cursor)
+    |> join(:inner_lateral, [execution: e], l in subquery(lateral_logs), on: true, as: :log)
+    |> order_by(
+      [execution: e, log: l],
+      desc: e.inserted_at,
+      desc: e.id,
+      desc: l.log_inserted_at,
+      desc: l.log_id
+    )
+    |> limit(^fetch_limit)
+    |> select([execution: _e, log: l], %{
+      log_id: l.log_id,
+      content_bytes: l.content_bytes
+    })
+    |> Repo.all()
+  end
+
+  defp fetch_execution_log_history_entries(
+         user_id,
+         task_run_id,
+         step_execution_id,
+         log_ids,
+         fetch_ids,
+         oversized_ids
+       ) do
+    SessionLog
+    |> where(
+      [l],
+      l.user_id == ^user_id and l.step_execution_id == ^step_execution_id and l.id in ^log_ids
+    )
+    |> join(:inner, [l], e in StepExecution,
+      on:
+        e.id == l.step_execution_id and e.user_id == ^user_id and
+          e.task_run_id == ^task_run_id and e.project_id == l.project_id
+    )
+    |> order_by([l, _e], desc: l.inserted_at, desc: l.id)
+    |> select([l, _e], %{
+      id: l.id,
+      step_execution_id: l.step_execution_id,
+      project_id: l.project_id,
+      content:
+        fragment(
+          "CASE WHEN ? = ANY(?) THEN ? ELSE NULL END",
+          l.id,
+          type(^fetch_ids, {:array, :binary_id}),
+          l.content
+        ),
+      content_bytes: fragment("COALESCE(octet_length(?), 0)", l.content),
+      format: l.format,
+      logical_key: l.logical_key,
+      item_started_at: l.item_started_at,
+      inserted_at: l.inserted_at,
+      updated_at: l.updated_at
+    })
+    |> Repo.all()
+    |> Enum.map(&put_oversized_flag(&1, oversized_ids))
+  end
+
+  defp fetch_log_history_entries(user_id, task_run_id, log_ids, fetch_ids, oversized_ids) do
+    SessionLog
+    |> where([l], l.user_id == ^user_id and l.id in ^log_ids)
+    |> join(:inner, [l], e in StepExecution,
+      on:
+        e.id == l.step_execution_id and e.user_id == ^user_id and
+          e.task_run_id == ^task_run_id and e.project_id == l.project_id
+    )
+    |> order_by([l, e], desc: e.inserted_at, desc: e.id, desc: l.inserted_at, desc: l.id)
+    |> select([l, e], %{
+      session_log: %{
+        id: l.id,
+        step_execution_id: l.step_execution_id,
+        project_id: l.project_id,
+        content:
+          fragment(
+            "CASE WHEN ? = ANY(?) THEN ? ELSE NULL END",
+            l.id,
+            type(^fetch_ids, {:array, :binary_id}),
+            l.content
+          ),
+        content_bytes: fragment("COALESCE(octet_length(?), 0)", l.content),
+        format: l.format,
+        logical_key: l.logical_key,
+        item_started_at: l.item_started_at,
+        inserted_at: l.inserted_at,
+        updated_at: l.updated_at
+      },
+      step_execution: %{
+        id: e.id,
+        task_id: e.task_id,
+        task_run_id: e.task_run_id,
+        workflow_id: e.workflow_id,
+        step_id: e.step_id,
+        step_name: e.step_name,
+        step_type: e.step_type,
+        status: e.status,
+        model: e.model,
+        model_provider: e.model_provider,
+        harness: e.harness,
+        duration_ms: e.duration_ms,
+        conversation_root_execution_id: e.conversation_root_execution_id,
+        forked_from_execution_id: e.forked_from_execution_id,
+        has_logs: true,
+        inserted_at: e.inserted_at,
+        updated_at: e.updated_at
+      }
+    })
+    |> Repo.all()
+    |> Enum.map(fn entry ->
+      %{entry | session_log: put_oversized_flag(entry.session_log, oversized_ids)}
+    end)
+  end
+
+  defp select_execution_summary(query) do
+    select(query, [e], %{
+      id: e.id,
+      task_id: e.task_id,
+      task_run_id: e.task_run_id,
+      workflow_id: e.workflow_id,
+      step_id: e.step_id,
+      step_name: e.step_name,
+      step_type: e.step_type,
+      status: e.status,
+      model: e.model,
+      model_provider: e.model_provider,
+      harness: e.harness,
+      duration_ms: e.duration_ms,
+      conversation_root_execution_id: e.conversation_root_execution_id,
+      forked_from_execution_id: e.forked_from_execution_id,
+      has_logs:
+        fragment(
+          "EXISTS (SELECT 1 FROM session_logs sl WHERE sl.step_execution_id = ? AND sl.user_id = ? AND sl.project_id = ?)",
+          e.id,
+          e.user_id,
+          e.project_id
+        ),
+      inserted_at: e.inserted_at,
+      updated_at: e.updated_at
+    })
+  end
+
+  defp put_oversized_flag(log, oversized_ids) do
+    Map.put(log, :oversized, MapSet.member?(oversized_ids, log.id))
+  end
+
+  defp filter_item_before(query, nil), do: query
+
+  defp filter_item_before(query, %{inserted_at: inserted_at, id: id}) do
+    where(
+      query,
+      [row],
+      fragment("(?, ?) < (?, ?)", row.inserted_at, row.id, ^inserted_at, type(^id, :binary_id))
+    )
+  end
+
+  defp filter_executions_at_or_before(query, nil), do: query
+
+  defp filter_executions_at_or_before(query, %{
+         execution_inserted_at: execution_inserted_at,
+         execution_id: execution_id
+       }) do
+    where(
+      query,
+      [execution: e],
+      fragment(
+        "(?, ?) <= (?, ?)",
+        e.inserted_at,
+        e.id,
+        ^execution_inserted_at,
+        type(^execution_id, :binary_id)
+      )
+    )
+  end
+
+  defp filter_lateral_logs_before(query, nil), do: query
+
+  defp filter_lateral_logs_before(query, %{
+         execution_inserted_at: execution_inserted_at,
+         execution_id: execution_id,
+         log_inserted_at: log_inserted_at,
+         log_id: log_id
+       }) do
+    where(
+      query,
+      [l],
+      fragment(
+        "(?, ?) < (?, ?)",
+        parent_as(:execution).inserted_at,
+        parent_as(:execution).id,
+        ^execution_inserted_at,
+        type(^execution_id, :binary_id)
+      ) or
+        fragment(
+          "(?, ?) < (?, ?)",
+          l.inserted_at,
+          l.id,
+          ^log_inserted_at,
+          type(^log_id, :binary_id)
+        )
+    )
   end
 
   @doc """

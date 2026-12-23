@@ -114,7 +114,7 @@ See [Domain Model: StepExecution.status](domain-model.md#stepexecutionstatus) fo
 
 ### Run History
 
-Use `projectRunHistory(projectId)` for a project-wide, paginated run history (one request per page, independent of the project's task count), `taskRuns(taskId)` for a task-local run history, and `taskRunTrace(rootTaskRunId)` for one run's directly attached executions and logs. The `rootTaskRunId` argument name is legacy; clients should pass the specific `TaskRun` ID they want to inspect.
+Use `projectRunHistory(projectId)` for a project-wide, paginated run history (one request per page, independent of the project's task count), `resolveTaskRun(taskId, taskRunId)` to resolve a task's selected/active/latest run without loading full run history, `taskRunExecutions(taskRunId, beforeCursor, limit)` for a lightweight newest-first execution index (including logless steps), and `stepExecutionLogHistory(taskRunId, stepExecutionId, beforeCursor, limit)` (or run-wide `taskRunLogHistory`) for bounded newest-first log history. `taskRunTrace(rootTaskRunId)` and `sessionLogs(stepExecutionId)` are legacy full-history reads guarded by server size limits and should not be used to open arbitrary runs.
 
 Do not infer TaskRun parentage from task hierarchy. Parent/child run lineage is explicit:
 
@@ -373,9 +373,95 @@ task id prefix or a task title substring. History entries expose a scalar-only `
 Apply `task_run_changed` events to cached pages and reload loaded pages after a
 websocket reconnect rather than refetching per task.
 
-### Single Run Trace
+### Bounded Execution-First & Single-Run Log History
 
-Use this for trace/debug views that need one `TaskRun` and its directly attached attempts and logs. It does not include parent, child, sibling, grandchild, or legacy task-level executions.
+To open a task's run conversation without loading full history or skipping logless steps (such as a newly started retry, `finish`, `wait_children`, or failed execution):
+
+1. Call `resolveTaskRun(taskId, taskRunId)` — honors an explicit `taskRunId`, otherwise returns the task's active run or most recently started run (`startedAt` falling back to `insertedAt`, then `id`, descending; `null` if none exists).
+2. Call `taskRunExecutions(taskRunId, beforeCursor, limit)` — returns a newest-first scalar execution index (`id`, `stepName`, `stepType`, `status`, `hasLogs`, timing, and attempt identity; excludes `config`, `output`, `context`, `handoff`, and `sessionLogs`). Use `taskRunExecution(taskRunId, stepExecutionId)` for direct lookup of a single execution.
+3. Call `stepExecutionLogHistory(taskRunId, stepExecutionId, beforeCursor, limit)` — returns the execution's metadata (even when `entries` is empty) and its newest-first bounded log page. When exhausted, move to the preceding execution in `taskRunExecutions`.
+
+```graphql
+query OpenTaskRun($taskId: Uuid4!, $taskRunId: Uuid4) {
+  resolveTaskRun(taskId: $taskId, taskRunId: $taskRunId) {
+    id
+    taskId
+    status
+    latestStepExecutionId
+    startedAt
+    endedAt
+  }
+}
+
+query TaskRunExecutions($taskRunId: Uuid4!, $beforeCursor: String, $limit: Int) {
+  taskRunExecutions(taskRunId: $taskRunId, beforeCursor: $beforeCursor, limit: $limit) {
+    taskRun { id status }
+    hasMore
+    nextCursor
+    entries {
+      id
+      stepName
+      stepType
+      status
+      hasLogs
+      durationMs
+      conversationRootExecutionId
+      forkedFromExecutionId
+      insertedAt
+      updatedAt
+    }
+  }
+}
+
+query StepExecutionLogHistory(
+  $taskRunId: Uuid4!
+  $stepExecutionId: Uuid4!
+  $beforeCursor: String
+  $limit: Int
+) {
+  stepExecutionLogHistory(
+    taskRunId: $taskRunId
+    stepExecutionId: $stepExecutionId
+    beforeCursor: $beforeCursor
+    limit: $limit
+  ) {
+    taskRun { id status }
+    stepExecution { id stepName stepType status hasLogs insertedAt }
+    hasMore
+    nextCursor
+    entries {
+      id
+      stepExecutionId
+      projectId
+      content
+      contentBytes
+      oversized
+      format
+      logicalKey
+      itemStartedAt
+      insertedAt
+      updatedAt
+    }
+  }
+}
+```
+
+`taskRunLogHistory(taskRunId, beforeCursor, limit)` also remains available for run-wide newest-first log paging with scalar `stepExecution` context on each entry.
+
+- **Ordering:** Executions are ordered newest-first by `(insertedAt DESC, id DESC)`. Logs within an execution are ordered newest-first by `(insertedAt DESC, id DESC)`. Reverse each page locally for chronological display, and merge live `session_log_created` events by `id`.
+- **Cursors:** Pass `nextCursor` as `beforeCursor` to fetch strictly older entries. Cursors are type-tagged per query (`taskRunExecutions`, `stepExecutionLogHistory`, `taskRunLogHistory`). When `hasMore` is `false`, `nextCursor` is `null`.
+- **Server limits & oversized entries:** `limit` accepts `1` to `200` (default `50`). Each log page enforces both a page byte budget (default 2 MiB) and a hard per-entry byte ceiling (default 512 KiB) **before** loading `content` from PostgreSQL. An entry exceeding the per-entry ceiling is returned with `oversized: true`, `content: null`, and its exact `contentBytes`, while `nextCursor` continues past it so older history stays reachable.
+- **Scalar context:** `taskRun`, `stepExecution`, and `sessionLog` expose scalar fields only, keeping SQL query count fixed per page.
+
+| Error `code` | Meaning |
+|--------------|---------|
+| `invalid_limit` | `limit` is outside `1..200`. |
+| `invalid_cursor` | `beforeCursor` is malformed, oversized, wrong kind, or unsupported version. |
+| `history_read_limit_exceeded` | Legacy full-history read (`taskRunTrace`, `sessionLogs`, or `StepExecution.sessionLogs`) exceeded the server's safe execution/log/byte budget (including execution `output`/`context`/`config`/`handoff` bytes) before materialization; migrate callers to `resolveTaskRun`, `taskRunExecutions`, and `stepExecutionLogHistory` instead of retrying an unbounded read. |
+
+### Single Run Trace (Legacy)
+
+`taskRunTrace` returns one `TaskRun` and its directly attached attempts and logs. It enforces safe legacy execution-count, log-count, and total-byte budgets (accounting for both log bodies and execution `output`/`context`/`config`/`handoff` fields) before materializing rows; runs exceeding those limits fail with `history_read_limit_exceeded` instead of silently truncating. Migrate chat and trace viewers to `resolveTaskRun`, `taskRunExecutions`, and `stepExecutionLogHistory`. It does not include parent, child, sibling, grandchild, or legacy task-level executions.
 
 ```graphql
 query TaskRunTrace($rootTaskRunId: Uuid4!) {
