@@ -189,7 +189,22 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
     end
 
     field :session_logs, list_of(:session_log) do
-      resolve(dataloader(Accounts.SessionLogs))
+      resolve(fn execution, _args, %{context: %{current_user: user}} ->
+        if Ecto.assoc_loaded?(execution.session_logs) do
+          {:ok, execution.session_logs}
+        else
+          batch(
+            {Accounts.SessionLogs, :batch_for_step_executions, user.id},
+            execution.id,
+            fn batch_results ->
+              case Map.get(batch_results, execution.id, {:ok, []}) do
+                {:ok, logs} -> {:ok, logs}
+                {:error, :history_read_limit_exceeded} -> legacy_read_limit_error(:session_logs)
+              end
+            end
+          )
+        end
+      end)
     end
   end
 
@@ -221,6 +236,89 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
     field :task_runs, list_of(:task_run)
     field :step_executions, list_of(:step_execution)
     field :session_logs, list_of(:session_log)
+  end
+
+  object :task_run_log_history_execution do
+    description(
+      "Scalar step execution context for bounded run log history; never fetches associations."
+    )
+
+    field :id, non_null(:id)
+    field :task_id, non_null(:id)
+    field :task_run_id, non_null(:id)
+    field :workflow_id, :id
+    field :step_id, :id
+    field :step_name, non_null(:string)
+
+    field :step_type, non_null(:string) do
+      resolve(fn execution, _args, _resolution ->
+        {:ok, WorkflowStep.step_type_wire_value(execution.step_type)}
+      end)
+    end
+
+    field :status, :string
+    field :model, :string
+    field :model_provider, :string
+    field :harness, :string
+    field :duration_ms, :integer
+    field :conversation_root_execution_id, :id
+    field :forked_from_execution_id, :id
+    field :has_logs, non_null(:boolean)
+    field :inserted_at, non_null(:datetime)
+    field :updated_at, non_null(:datetime)
+  end
+
+  object :task_run_log_history_log do
+    description(
+      "Scalar session log entry for bounded run log history; never fetches associations."
+    )
+
+    field :id, non_null(:id)
+    field :step_execution_id, non_null(:id)
+    field :project_id, non_null(:id)
+    field :content, :string
+    field :content_bytes, non_null(:integer)
+    field :oversized, non_null(:boolean)
+    field :format, non_null(:string)
+    field :logical_key, :string
+    field :item_started_at, :datetime
+    field :inserted_at, non_null(:datetime)
+    field :updated_at, non_null(:datetime)
+  end
+
+  object :task_run_execution_index_page do
+    field :task_run, non_null(:task_run_history_run)
+    field :entries, non_null(list_of(non_null(:task_run_log_history_execution)))
+    field :has_more, non_null(:boolean)
+    field :next_cursor, :string
+  end
+
+  object :step_execution_log_history_page do
+    field :task_run, non_null(:task_run_history_run)
+    field :step_execution, non_null(:task_run_log_history_execution)
+    field :entries, non_null(list_of(non_null(:task_run_log_history_log)))
+    field :has_more, non_null(:boolean)
+    field :next_cursor, :string
+  end
+
+  object :task_run_log_history_entry do
+    field :session_log, non_null(:task_run_log_history_log)
+    field :step_execution, non_null(:task_run_log_history_execution)
+  end
+
+  object :task_run_log_history_page do
+    field :task_run, non_null(:task_run_history_run)
+    field :entries, non_null(list_of(non_null(:task_run_log_history_entry)))
+
+    field :has_more, non_null(:boolean) do
+      description("True when older logs exist before the last returned entry.")
+    end
+
+    field :next_cursor, :string do
+      description(
+        "Opaque cursor to pass as beforeCursor for the next older page; null when hasMore is false."
+      )
+    end
   end
 
   object :task_run_history_task do
@@ -368,20 +466,102 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
       end)
     end
 
+    @desc """
+    Resolve a task's selected TaskRun, or its active run, or its most recent
+    run without loading full run history. Returns null when the task has no runs.
+    """
+    field :resolve_task_run, :task_run_history_run do
+      arg(:task_id, non_null(:uuid4))
+      arg(:task_run_id, :uuid4)
+
+      resolve(fn %{task_id: task_id} = args, %{context: %{current_user: user}} ->
+        Accounts.TaskRuns.resolve_for_task(user.id, task_id, Map.get(args, :task_run_id))
+      end)
+    end
+
+    @desc """
+    Lightweight newest-first index of step executions for a single TaskRun,
+    independent of whether an execution has logs. Excludes full prompts,
+    contexts, outputs, and logs.
+    """
+    field :task_run_executions, :task_run_execution_index_page do
+      arg(:task_run_id, non_null(:uuid4))
+      arg(:before_cursor, :string)
+      arg(:limit, :integer)
+
+      resolve(fn %{task_run_id: task_run_id} = args, %{context: %{current_user: user}} ->
+        user.id
+        |> Accounts.TaskRuns.list_execution_index_for_run(task_run_id,
+          cursor: Map.get(args, :before_cursor),
+          limit: Map.get(args, :limit)
+        )
+        |> log_history_result()
+      end)
+    end
+
+    @desc "Direct scalar metadata lookup for one step execution within a TaskRun."
+    field :task_run_execution, :task_run_log_history_execution do
+      arg(:task_run_id, non_null(:uuid4))
+      arg(:step_execution_id, non_null(:uuid4))
+
+      resolve(fn %{task_run_id: task_run_id, step_execution_id: step_execution_id},
+                 %{context: %{current_user: user}} ->
+        Accounts.TaskRuns.get_execution_summary_for_run(user.id, task_run_id, step_execution_id)
+      end)
+    end
+
+    @desc """
+    Bounded newest-first session log history for a single step execution within
+    a TaskRun. Returns execution metadata even when the execution has no logs.
+    """
+    field :step_execution_log_history, :step_execution_log_history_page do
+      arg(:task_run_id, non_null(:uuid4))
+      arg(:step_execution_id, non_null(:uuid4))
+      arg(:before_cursor, :string)
+      arg(:limit, :integer)
+
+      resolve(fn %{task_run_id: task_run_id, step_execution_id: step_execution_id} = args,
+                 %{context: %{current_user: user}} ->
+        user.id
+        |> Accounts.TaskRuns.list_log_history_for_execution(task_run_id, step_execution_id,
+          cursor: Map.get(args, :before_cursor),
+          limit: Map.get(args, :limit)
+        )
+        |> log_history_result()
+      end)
+    end
+
+    @desc """
+    Bounded newest-first session log history for a single TaskRun across all
+    of its step executions. Pass nextCursor as beforeCursor to fetch older
+    entries. Enforces server row and byte budgets without silent truncation.
+    """
+    field :task_run_log_history, :task_run_log_history_page do
+      arg(:task_run_id, non_null(:uuid4))
+      arg(:before_cursor, :string)
+      arg(:limit, :integer)
+
+      resolve(fn %{task_run_id: task_run_id} = args, %{context: %{current_user: user}} ->
+        user.id
+        |> Accounts.TaskRuns.list_log_history_for_run(task_run_id,
+          cursor: Map.get(args, :before_cursor),
+          limit: Map.get(args, :limit)
+        )
+        |> log_history_result()
+      end)
+    end
+
     field :task_run_trace, :task_run_trace do
       arg(:root_task_run_id, non_null(:uuid4))
 
-      resolve(fn %{root_task_run_id: root_task_run_id}, %{context: %{current_user: user}} ->
-        with {:ok, task_run} <-
-               Accounts.TaskRuns.get_by(user.id, conditions: [id: root_task_run_id]) do
-          {:ok,
-           %{
-             root_task_run_id: task_run.id,
-             task_runs: [task_run],
-             step_executions:
-               Accounts.TaskRuns.list_step_executions_for_run(user.id, task_run.id),
-             session_logs: Accounts.TaskRuns.list_session_logs_for_run(user.id, task_run.id)
-           }}
+      resolve(fn %{root_task_run_id: root_task_run_id},
+                 %{context: %{current_user: user}} = resolution ->
+        opts = trace_projection_opts(resolution)
+
+        case Accounts.TaskRuns.get_trace(user.id, root_task_run_id, opts) do
+          {:ok, trace} -> {:ok, trace}
+          {:error, :history_read_limit_exceeded} -> legacy_read_limit_error(:task_run_trace)
+          {:error, reason} -> {:error, reason}
         end
       end)
     end
@@ -412,9 +592,10 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
       arg(:step_execution_id, non_null(:uuid4))
 
       resolve(fn %{step_execution_id: exec_id}, %{context: %{current_user: user}} ->
-        with {:ok, _exec} <- Accounts.StepExecutions.get_by(user.id, conditions: [id: exec_id]) do
-          logs = Accounts.SessionLogs.list_by(user.id, conditions: [step_execution_id: exec_id])
-          {:ok, logs}
+        case Accounts.SessionLogs.list_for_step_execution(user.id, exec_id) do
+          {:ok, logs} -> {:ok, logs}
+          {:error, :history_read_limit_exceeded} -> legacy_read_limit_error(:session_logs)
+          {:error, reason} -> {:error, reason}
         end
       end)
     end
@@ -690,4 +871,70 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
     do: {:error, "limit must be between 1 and #{Accounts.TaskRuns.max_history_page_size()}"}
 
   defp history_result(result), do: result
+
+  defp log_history_result({:error, :invalid_limit}) do
+    {:error,
+     %{
+       message: "limit must be between 1 and #{Accounts.TaskRuns.max_log_history_page_size()}",
+       code: "invalid_limit"
+     }}
+  end
+
+  defp log_history_result({:error, :invalid_cursor}) do
+    {:error,
+     %{
+       message: "beforeCursor is invalid",
+       code: "invalid_cursor"
+     }}
+  end
+
+  defp log_history_result(result), do: result
+
+  defp legacy_read_limit_error(:task_run_trace) do
+    {:error,
+     %{
+       message:
+         "TaskRun trace exceeds safe legacy read limit; use taskRunLogHistory for paginated reads",
+       code: "history_read_limit_exceeded"
+     }}
+  end
+
+  defp legacy_read_limit_error(:session_logs) do
+    {:error,
+     %{
+       message:
+         "Session logs exceed safe legacy read limit; use taskRunLogHistory for paginated reads",
+       code: "history_read_limit_exceeded"
+     }}
+  end
+
+  defp trace_projection_opts(resolution) do
+    projected = Absinthe.Resolution.project(resolution)
+
+    execution_fields =
+      Enum.filter(projected, &(&1.schema_node.identifier == :step_executions))
+
+    [
+      include_step_executions: execution_fields != [],
+      include_session_logs: Enum.any?(projected, &(&1.schema_node.identifier == :session_logs)),
+      preload_execution_logs:
+        Enum.any?(execution_fields, &selection_includes?(&1.selections, :session_logs))
+    ]
+  end
+
+  defp selection_includes?(selections, identifier) do
+    Enum.any?(selections, fn
+      %Absinthe.Blueprint.Document.Field{schema_node: %{identifier: ^identifier}} ->
+        true
+
+      %Absinthe.Blueprint.Document.Fragment.Inline{selections: nested} ->
+        selection_includes?(nested, identifier)
+
+      %Absinthe.Blueprint.Document.Fragment.Spread{} ->
+        true
+
+      _ ->
+        false
+    end)
+  end
 end

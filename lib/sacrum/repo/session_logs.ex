@@ -86,4 +86,36 @@ defmodule Sacrum.Repo.SessionLogs do
     |> order_by([log], asc: log.inserted_at, asc: log.id)
     |> Repo.all(opts)
   end
+
+  @spec execution_read_stats(String.t(), [String.t()]) :: %{
+          String.t() => %{log_count: non_neg_integer(), total_bytes: non_neg_integer()}
+        }
+  def execution_read_stats(_user_id, []), do: %{}
+
+  def execution_read_stats(user_id, step_execution_ids)
+      when is_binary(user_id) and is_list(step_execution_ids) do
+    SessionLog
+    |> where([log], log.user_id == ^user_id and log.step_execution_id in ^step_execution_ids)
+    |> group_by([log], log.step_execution_id)
+    |> select([log], {
+      log.step_execution_id,
+      %{
+        log_count: count(log.id),
+        total_bytes: fragment("COALESCE(SUM(octet_length(?)), 0)::bigint", log.content)
+      }
+    })
+    |> Repo.all()
+    |> Map.new()
+  end
+
+  @spec list_for_step_executions(String.t(), [String.t()]) :: [SessionLog.t()]
+  def list_for_step_executions(_user_id, []), do: []
+
+  def list_for_step_executions(user_id, step_execution_ids)
+      when is_binary(user_id) and is_list(step_execution_ids) do
+    SessionLog
+    |> where([log], log.user_id == ^user_id and log.step_execution_id in ^step_execution_ids)
+    |> order_by([log], asc: log.inserted_at, asc: log.id)
+    |> Repo.all()
+  end
 end

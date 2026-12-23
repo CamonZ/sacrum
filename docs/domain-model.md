@@ -176,10 +176,15 @@ Queries and mutations are grouped by resource in `lib/sacrum_web/graphql/types/`
 | `activeRun` | `task_id!` | Current active `TaskRun` for a task, or null |
 | `taskRuns` | `task_id!` | List durable runs for a task |
 | `taskRun` | `id!` | Single durable run by ID |
-| `taskRunTrace` | `root_task_run_id!` | Single requested `TaskRun` with directly attached step attempts and logs |
+| `resolveTaskRun` | `task_id!`, `task_run_id` | Resolve selected, active, or most recent `TaskRun` for a task without full history |
+| `taskRunExecutions` | `task_run_id!`, `before_cursor`, `limit` | Lightweight newest-first paged index of step executions for a run, including logless steps |
+| `taskRunExecution` | `task_run_id!`, `step_execution_id!` | Direct scalar metadata lookup for one step execution in a run |
+| `stepExecutionLogHistory` | `task_run_id!`, `step_execution_id!`, `before_cursor`, `limit` | Bounded newest-first cursor page of session logs for one execution with oversized markers |
+| `taskRunLogHistory` | `task_run_id!`, `before_cursor`, `limit` | Bounded newest-first cursor page of session logs across a single run's executions with scalar execution context |
+| `taskRunTrace` | `root_task_run_id!` | Legacy single requested `TaskRun` with directly attached step attempts and logs (guarded by server read limits) |
 | `stepExecutions` | `task_id!` | List executions for a task |
 | `stepExecution` | `id!` | Single execution by ID |
-| `sessionLogs` | `step_execution_id!` | List logs for an execution |
+| `sessionLogs` | `step_execution_id!` | Legacy list of logs for an execution (guarded by server read limits) |
 
 **`notification_types.ex`** — Notification queries
 | Query | Arguments | Description |
