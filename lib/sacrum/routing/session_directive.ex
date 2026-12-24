@@ -1,7 +1,7 @@
 defmodule Sacrum.Routing.SessionDirective do
   @moduledoc """
   How a path into an `llm_inference` step enters a provider conversation:
-  `session {mode: new | resume | fork, step_id?}`.
+  `session {mode: new | resume | resume_or_new | fork, step_id?}`.
 
   Route decisions and step transitions carry the same directive. `step_id`
   names the step whose conversation is resumed or forked and defaults to the
@@ -19,14 +19,16 @@ defmodule Sacrum.Routing.SessionDirective do
   defstruct [:mode, :step_id, :task_run_id]
 
   @type resolved :: %__MODULE__{
-          mode: :new | :resume | :fork,
+          mode: :new | :resume | :resume_or_new | :fork,
           step_id: Ecto.UUID.t() | nil,
           task_run_id: Ecto.UUID.t() | nil
         }
-  @type t :: %{mode: :new, step_id: nil} | %{mode: :resume | :fork, step_id: String.t() | nil}
+  @type t ::
+          %{mode: :new, step_id: nil}
+          | %{mode: :resume | :resume_or_new | :fork, step_id: String.t() | nil}
   @type error :: %{path: String.t(), message: String.t()}
 
-  @modes %{"new" => :new, "resume" => :resume, "fork" => :fork}
+  @modes %{"new" => :new, "resume" => :resume, "resume_or_new" => :resume_or_new, "fork" => :fork}
 
   @doc "Decodes a JSON directive, reporting errors under `path`."
   @spec decode(term(), String.t()) :: {:ok, t()} | {:error, error()}
@@ -59,7 +61,8 @@ defmodule Sacrum.Routing.SessionDirective do
   @spec parse(term()) :: {:ok, resolved() | nil} | {:error, invalid()}
   def parse(nil), do: {:ok, nil}
 
-  def parse(%__MODULE__{mode: mode} = directive) when mode in [:new, :resume, :fork] do
+  def parse(%__MODULE__{mode: mode} = directive)
+      when mode in [:new, :resume, :resume_or_new, :fork] do
     mode
     |> decode_step(optional(directive.step_id), "$.session.step_id")
     |> dispatch_directive(optional(directive.task_run_id))
@@ -93,7 +96,7 @@ defmodule Sacrum.Routing.SessionDirective do
     end
   end
 
-  defp require_source(%{mode: mode, step_id: nil}) when mode in [:resume, :fork],
+  defp require_source(%{mode: mode, step_id: nil}) when mode in [:resume, :resume_or_new, :fork],
     do: {:error, error("$.session.step_id", "is required")}
 
   defp require_source(_directive), do: :ok

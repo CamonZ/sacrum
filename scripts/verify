@@ -6,4 +6,16 @@ npm exec --yes --package=everystate@0.4.1 -- sh -ec '
   everystate -json -config formal/Admission.cfg formal/Admission.tla
   mix test formal/admission_test.exs
 '
-# Append mandatory Lean proof and resolver conformance commands here.
+
+# Use the repository toolchain through elan. Bootstrap only on the Linux CI runner.
+export PATH="$HOME/.elan/bin:$PATH"
+if ! command -v elan >/dev/null && [ "${GITHUB_ACTIONS:-}" = true ]; then
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  curl -fsSL --retry 3 https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz -o "$tmp/elan.tar.gz"
+  echo "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  $tmp/elan.tar.gz" | sha256sum -c -
+  tar -xzf "$tmp/elan.tar.gz" -C "$tmp"
+  "$tmp/elan-init" -y --no-modify-path --default-toolchain none
+fi
+elan run --install "$(cat lean-toolchain)" lean --version
+mix test formal/session_test.exs

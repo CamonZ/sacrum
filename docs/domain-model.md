@@ -452,7 +452,16 @@ new execution:
   (see "Run entry session directives"); its root and fork source then point
   into that run.
 
-`resume` and `fork` name a step. Its conversation is the one its latest
+Use `{"mode": "resume_or_new"}` on each incoming edge to Implement and Review
+to keep two independent conversations. On first entry, including after human
+input, the server sends `new` with a fresh root only if the authorized run has
+no completed execution of the source step. Failed attempts and unlinked prior
+runs do not count. Otherwise it sends `resume` using the same selection and
+compatibility checks as strict resume. A missing root, unusable native ID,
+invalid link, failed lookup or provider rejection cannot trigger a fresh start.
+The daemon never receives the authored mode.
+
+`resume`, `resume_or_new` and `fork` name a step. Its conversation is the one its latest
 completed execution in the TaskRun belongs to, and the source turn is that
 conversation's latest completed execution with a `native_session_id`, whichever
 step added it: if A starts a conversation and B resumes it, a later resume of
@@ -460,7 +469,7 @@ A's conversation continues from B's turn. A fork starts its own conversation,
 so later resumes of the source ignore it and resumes of the forked step follow
 it; two forks of one source can run in parallel. `run_step` carries
 `session: {mode: "new"}`, `{mode: "resume", resume_id}`, or
-`{mode: "fork", resume_id}` (the source id in both cases). A step with no
+`{mode: "fork", resume_id}` (the source id in both cases). For strict resume and fork, a step with no
 completed turn, or whose latest completed execution's conversation has no
 turn with a native id, fails the dispatch with `session_not_found` rather than
 falling back to an older conversation, and a source turn
@@ -828,7 +837,7 @@ or reinterpret existing workflow definitions.
 ### Route session directives
 
 Each deterministic rule and the default decision may also set
-`session: {"mode": "new" | "resume" | "fork", "step_id"?: "<uuid>"}` beside its
+`session: {"mode": "new" | "resume" | "resume_or_new" | "fork", "step_id"?: "<uuid>"}` beside its
 `transition` and `handoff`, choosing how the destination `llm_inference`
 execution enters a conversation (see "Conversations"). `step_id` names the
 step whose conversation is resumed or forked and defaults to the destination;
@@ -840,14 +849,14 @@ the same workflow on the destination's harness, with the
 
 An `inter_workflow` decision keeps the same TaskRun, so its destination
 workflow's entry step may resume or fork a conversation of the route's own
-workflow. The entry step is chosen at route time, so `resume` and `fork` must
+workflow. The entry step is chosen at route time, so `resume`, `resume_or_new` and `fork` must
 name `step_id` (an `llm_inference` step of the route's workflow); the harness
 is checked at dispatch (`session_harness_mismatch`), and an entry step that is
 not `llm_inference` fails with `session_requires_llm_inference`.
 
 The selected decision's directive is recorded on the route execution as
 `context.route.session` with `step_id` resolved (`{"mode": "new"}` or
-`{"mode": "resume" | "fork", "step_id": ...}`), restored from there after a
+`{"mode": "resume" | "resume_or_new" | "fork", "step_id": ...}`), restored from there after a
 restart, and applied together with the handoff to the same destination
 execution.
 
@@ -864,7 +873,7 @@ execution.
 ### Step transition session directives
 
 A `StepTransition` may carry the same
-`session: {"mode": "new" | "resume" | "fork", "step_id"?: "<uuid>"}` a route
+`session: {"mode": "new" | "resume" | "resume_or_new" | "fork", "step_id"?: "<uuid>"}` a route
 decision can, so consecutive `llm_inference` steps (A -> B with different
 prompts or output schemas) share one provider conversation without a route
 step in between. `createStepTransition` and `syncStepTransitions` accept it as
@@ -905,7 +914,7 @@ conversation may declare different `output_schema`s.
 A conversation crosses a TaskRun boundary only when a directive asks, and only
 from the directly linked run. The engine stores the directive the run's first
 dispatch enters with as `TaskRun.entry_session`:
-`{"mode": "resume" | "fork", "step_id", "task_run_id"}`, where `task_run_id`
+`{"mode": "resume" | "resume_or_new" | "fork", "step_id", "task_run_id"}`, where `task_run_id`
 names the linked run whose completed turns `step_id` is looked up in.
 `task_run_id` is never accepted from authoring input. The directive applies
 only while the run has no executions, including after a restart before the
@@ -915,9 +924,9 @@ execution keeps the linked run's conversation root.
 - **Stop step.** Bypassing a `stop` step whose outgoing edge carries a
   directive writes the new run's `entry_session` in the bypass transaction,
   naming the task's previous run when it ended at that stop step
-  (`outcome_kind: "run_boundary"`). If that run has no completed turn for
-  `step_id` (or there is no such run) the dispatch fails with
-  `session_not_found`, never a new conversation.
+  (`outcome_kind: "run_boundary"`). A missing boundary run fails with
+  `session_not_found`. With a valid link, only `resume_or_new` can start fresh
+  when that run has no completed execution of `step_id`.
 - **Children.** A `wait_children` step's `config.session`
   (`{"mode": "fork", "step_id"}`, `step_id` an `llm_inference` step of the
   parent's workflow) gives every child run it creates an `entry_session`
