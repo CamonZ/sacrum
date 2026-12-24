@@ -16,14 +16,42 @@ defmodule Sacrum.Orchestrator.TaskRuns.Root do
   def get_or_create(%Task{} = task, opts \\ []) when is_list(opts) do
     multi =
       Multi.new()
+      |> Multi.run(:dependencies, fn _, _ -> check_before_placement(task) end)
       |> Placement.append_queue_assignment(:placement, task)
       |> Multi.run(:task_run, fn _repo, %{{:placement, :task} => task} ->
-        acquire(task, opts)
+        with {:ok, run} <- acquire(task, opts), :ok <- validate_dependencies(run), do: {:ok, run}
       end)
 
     case Repo.transaction(multi) do
       {:ok, %{task_run: %TaskRun{} = task_run}} -> {:ok, task_run}
       {:error, _operation, reason, _changes} -> {:error, reason}
+    end
+  end
+
+  # Report blockers even when no daemon is available for placement.
+  defp check_before_placement(task) do
+    with {:error, :blocked} <- check_blockers(task.id),
+         {:ok, run} <-
+           TaskRunsRepo.fetch_active(conditions: [user_id: task.user_id, task_id: task.id]),
+         true <- is_binary(run.latest_step_execution_id) do
+      {:ok, :resume}
+    else
+      :ok -> {:ok, :ready}
+      _ -> {:error, :blocked}
+    end
+  end
+
+  # Resuming a visit (including wait_children) is not first admission.
+  @spec validate_dependencies(TaskRun.t()) :: :ok | {:error, :blocked}
+  def validate_dependencies(%TaskRun{latest_step_execution_id: nil, task_id: id}),
+    do: check_blockers(id)
+
+  def validate_dependencies(%TaskRun{}), do: :ok
+
+  defp check_blockers(id) do
+    case Repo.TaskDependencies.incomplete_direct_blocker_task_ids([id]) do
+      [] -> :ok
+      _ -> {:error, :blocked}
     end
   end
 

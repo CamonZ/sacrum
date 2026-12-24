@@ -48,14 +48,12 @@ defmodule Sacrum.Orchestrator.Scheduler do
         from r in TaskRun,
           left_join: e in assoc(r, :latest_step_execution),
           where: r.status in [:queued, :executing],
-          select: {map(r, [:id, :task_id, :parent_task_run_id, :status]), e.id, e.status}
+          select: {map(r, [:id, :task_id, :latest_step_execution_id, :status]), e.id, e.status}
 
       orphaned = active |> Repo.all() |> Enum.flat_map(&reconcile_owner/1)
 
-      # wait_children creates queued runs even for children that are still
-      # blocked. Recovery must apply the same dependency gate as initial entry.
-      child_ids = for r <- orphaned, r.parent_task_run_id && r.status == :queued, do: r.task_id
-      blocked = MapSet.new(TaskDependencies.incomplete_direct_blocker_task_ids(child_ids))
+      first_visits = for r <- orphaned, is_nil(r.latest_step_execution_id), do: r.task_id
+      blocked = MapSet.new(TaskDependencies.incomplete_direct_blocker_task_ids(first_visits))
 
       for run <- orphaned, not MapSet.member?(blocked, run.task_id) do
         schedule_task_run(run.task_id, run.id)
@@ -122,6 +120,7 @@ defmodule Sacrum.Orchestrator.Scheduler do
          :ok <- validate_no_active_fsm(task_id),
          {:ok, task_run} <- Lookup.fetch(task_run_id),
          :ok <- Lookup.validate_task(task_run, task_record),
+         :ok <- Root.validate_dependencies(task_run),
          :ok <- validate_existing_run_placement(task_record, task_run),
          {:ok, task_run} <- TaskRunStatus.validate_dispatchable(task_run) do
       Logger.info(

@@ -781,6 +781,9 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
       end
     end
 
+    defp schedule_task_error(_operation, _task_id, :blocked),
+      do: {:error, "Task has incomplete blockers"}
+
     defp schedule_task_error(operation, task_id, :not_found) do
       Logger.warning("[#{operation_name(operation)}] Task #{task_id} not found")
       {:error, "Task not found"}
