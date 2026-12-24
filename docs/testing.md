@@ -417,3 +417,58 @@ sanitized error codes, disconnect before restarting the owned app, reconnect wit
 the same daemon ID/credential, and delete the fixture owner afterward. This is a
 separate runtime check; the normal suite does not restart the application or call
 an installed external daemon CLI.
+
+## First-step admission verification
+
+Run `scripts/verify` from the checkout after `mix deps.get` with the same
+logical-replication PostgreSQL setup as `mix test`. The Test job runs this
+command on every PR to master. It uses npm exec to install everystate 0.4.1
+on PATH for both the exhaustive check and ExUnit trace comparison. Local
+verification used Node 26.2.0, npm 11.13.0, Elixir 1.20.4 and OTP 29.1.1.
+Append the session tickets' pinned Lean proof and comparison commands to
+this script so any failure stops the same job.
+
+| Admission.tla action | Sacrum observation or operation |
+| --- | --- |
+| Manual | GraphQL runWorkflow and orchestrateTask call Scheduler.schedule_task/1 and Root.get_or_create/2. Repeating Manual represents retries. |
+| Complete, Notify, Lose | A direct blocker's completed_at commits. Scheduler.notify_task_completed/2 may wake the dependent or the signal may be lost. |
+| Crash, Restart, Recover | Loss of volatile owners, Scheduler.init/1 and the periodic handle_info(:recover_runs, state) scan through schedule_task_run/2. |
+| Read, Dispatch | Eligibility is read before starting the FSM. ExecutionDispatcher.reserve/5 reconciles the locked run cursor and commit_visit/5 rechecks dependencies after locking the task. Competing attempts can adopt an existing execution. |
+
+The bound is one absent or queued root or queued child, two interchangeable
+direct blockers with monotonic completion, and one pending attempt per
+source (manual, scan, notification). Attempts from the same source coalesce.
+Restarts, scans and retries can repeat. The model counts durable first
+executions. It abstracts away later workflow steps, changes to the dependency
+graph, daemon delivery retries and resource allocation. Progress assumes
+eventual scheduler stability and weak fairness of recovery and dispatch,
+including available placement and capacity. A rejected manual request creates
+no queue entry and has no recovery guarantee.
+
+With Guard enabled the exhaustive check generated 192 states, 54 distinct,
+depth 7. To reproduce the negative control without changing tracked files, run
+
+```sh
+cfg=$(mktemp)
+sed 's/Guard = TRUE/Guard = FALSE/' formal/Admission.cfg > "$cfg"
+npx --yes everystate@0.4.1 -json -config "$cfg" formal/Admission.tla
+```
+
+Expect exit 12 and a Safe counterexample (23 generated, 17 distinct).
+Manual creates a root and Dispatch records execution 1 with both blockers
+still open. The public mutation test replays those starts and observes no
+run, execution or daemon command. The restart test drives the scan explicitly
+because test timers are disabled. The lost-notification test withholds the
+final wakeup. The race test launches completion, retry and recovery concurrently
+in the shared SQL sandbox. It allows up to four unobserved model actions
+between snapshots for the completion and three contenders, whose order is
+unknown. Other traces allow none. ExUnit compares database observations of
+run kind, incomplete count and execution count with `everystate conform`,
+and checks the actual run_step broadcast separately. These sampled traces
+do not exhaust PostgreSQL interleavings.
+
+For a CI failure drill in a disposable copy, disable Guard in Admission.cfg
+and run `scripts/verify`. The counterexample must reach the log and the command
+must exit 12. Disabling Recover instead breaks Progress (exit 13). Renaming
+Manual throughout the model alone leaves the state search intact and must
+fail ExUnit with the unmatched action.

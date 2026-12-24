@@ -18,7 +18,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
     SessionBinding
   }
 
-  alias Sacrum.Orchestrator.TaskRuns.{Failure, Lookup}
+  alias Sacrum.Orchestrator.TaskRuns.{Failure, Lookup, Root}
   alias Sacrum.Realtime.CommandBroadcaster
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, Task, TaskRun, WorkflowStep}
@@ -104,7 +104,8 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
 
   defp commit_visit(task, step, locked, prepared, opts) do
     with {:ok, changeset} <- prepared,
-         {:ok, current_task} <- validate_current_visit(task, step, opts) do
+         {:ok, current_task} <- validate_current_visit(task, step, opts),
+         :ok <- Root.validate_dependencies(locked) do
       commit_dispatch(
         current_task,
         locked,
@@ -112,6 +113,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
         Keyword.get_lazy(opts, :now, &DateTime.utc_now/0)
       )
     else
+      {:error, :blocked} -> Multi.error(Multi.new(), :execution, :stale_dispatch)
       {:error, reason} -> Multi.error(Multi.new(), :execution, reason)
     end
   end

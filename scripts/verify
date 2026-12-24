@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+npm exec --yes --package=everystate@0.4.1 -- sh -ec '
+  everystate --version | grep -Fx "everystate 0.4.1"
+  everystate -json -config formal/Admission.cfg formal/Admission.tla
+  mix test formal/admission_test.exs
+'
+# Append mandatory Lean proof and resolver conformance commands here.

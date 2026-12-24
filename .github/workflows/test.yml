@@ -75,3 +75,6 @@ jobs:
 
       - name: Run tests
         run: mix test
+
+      - name: Verify formal models and implementation traces
+        run: scripts/verify
