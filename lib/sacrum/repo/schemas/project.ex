@@ -61,6 +61,12 @@ defmodule Sacrum.Repo.Schemas.Project do
     )
   end
 
+  @doc "Whether the project has issued task identifiers, even if those tasks were deleted."
+  @spec key_prefix_locked?(t()) :: boolean()
+  def key_prefix_locked?(%__MODULE__{} = project) do
+    project.key_prefix != nil and (project.last_task_number || 0) > 0
+  end
+
   @doc "Composes the human-readable key of a task number within this project."
   @spec task_key(t() | String.t() | nil, integer() | nil) :: String.t() | nil
   def task_key(%__MODULE__{key_prefix: prefix}, number), do: task_key(prefix, number)
@@ -88,9 +94,7 @@ defmodule Sacrum.Repo.Schemas.Project do
   defp upcase_key_prefix(prefix), do: prefix
 
   defp validate_key_prefix_unissued(changeset) do
-    issued? = changeset.data.key_prefix != nil and (changeset.data.last_task_number || 0) > 0
-
-    if issued? and Map.has_key?(changeset.changes, :key_prefix) do
+    if key_prefix_locked?(changeset.data) and Map.has_key?(changeset.changes, :key_prefix) do
       add_error(changeset, :key_prefix, @key_prefix_immutable_message)
     else
       changeset

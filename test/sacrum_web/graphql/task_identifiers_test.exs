@@ -112,4 +112,102 @@ defmodule SacrumWeb.Graphql.TaskIdentifiersTest do
     assert result["data"]["taskByKey"] == nil
     assert [%{"message" => "task with key 'VTB-1' not found"}] = result["errors"]
   end
+
+  describe "keyPrefixLocked" do
+    test "exposes a non-null Boolean and keeps the counter private", %{conn: conn} do
+      result =
+        graphql(conn, """
+        {
+          __type(name: "Project") {
+            fields { name type { kind ofType { name } } }
+          }
+        }
+        """)
+
+      fields = Map.new(result["data"]["__type"]["fields"], &{&1["name"], &1["type"]})
+
+      assert fields["keyPrefixLocked"] == %{
+               "kind" => "NON_NULL",
+               "ofType" => %{"name" => "Boolean"}
+             }
+
+      refute Map.has_key?(fields, "lastTaskNumber")
+    end
+
+    test "an unused prefix can be edited and cleared", %{conn: conn} do
+      created =
+        graphql(conn, """
+        mutation {
+          createProject(name: "Unused", keyPrefix: "OLD", codexInstalled: true, claudeInstalled: false) {
+            id keyPrefixLocked
+          }
+        }
+        """)
+
+      assert %{"id" => id, "keyPrefixLocked" => false} = created["data"]["createProject"]
+      assert prefix_state(conn, id) == %{"keyPrefix" => "OLD", "keyPrefixLocked" => false}
+
+      for prefix <- ["NEW", nil] do
+        result = change_prefix(conn, id, prefix)
+
+        assert result["data"]["updateProject"] == %{
+                 "keyPrefix" => prefix,
+                 "keyPrefixLocked" => false
+               }
+      end
+    end
+
+    test "setting an unset prefix returns the lock immediately after backfill", %{
+      conn: conn,
+      user: user
+    } do
+      created =
+        graphql(conn, """
+        mutation {
+          createProject(name: "Unset", codexInstalled: true, claudeInstalled: false) {
+            id keyPrefixLocked
+          }
+        }
+        """)
+
+      assert %{"id" => id, "keyPrefixLocked" => false} = created["data"]["createProject"]
+      {:ok, _task} = Accounts.Tasks.insert(user.id, id, %{title: "Existing"})
+      assert prefix_state(conn, id) == %{"keyPrefix" => nil, "keyPrefixLocked" => false}
+
+      result = change_prefix(conn, id, "SET")
+      assert result["data"]["updateProject"] == %{"keyPrefix" => "SET", "keyPrefixLocked" => true}
+    end
+
+    test "first issuance locks the prefix even after deleting the only task", %{
+      conn: conn,
+      project: project,
+      user: user
+    } do
+      {:ok, task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Only"})
+      assert prefix_state(conn, project.id)["keyPrefixLocked"] == true
+
+      deleted = graphql(conn, ~s|mutation { deleteTask(id: "#{task.id}") { id } }|)
+      assert deleted["data"]["deleteTask"]["id"] == task.id
+      assert prefix_state(conn, project.id)["keyPrefixLocked"] == true
+
+      for prefix <- ["NEW", nil] do
+        result = change_prefix(conn, project.id, prefix)
+        assert [%{"message" => message}] = result["errors"]
+        assert message =~ "cannot be changed after task identifiers have been issued"
+      end
+    end
+  end
+
+  defp prefix_state(conn, id) do
+    result = graphql(conn, ~s|{ project(id: "#{id}") { keyPrefix keyPrefixLocked } }|)
+    result["data"]["project"]
+  end
+
+  defp change_prefix(conn, id, prefix) do
+    graphql(conn, """
+    mutation {
+      updateProject(id: "#{id}", keyPrefix: #{Jason.encode!(prefix)}) { keyPrefix keyPrefixLocked }
+    }
+    """)
+  end
 end
