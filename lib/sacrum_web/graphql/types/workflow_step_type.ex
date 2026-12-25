@@ -328,7 +328,7 @@ defmodule SacrumWeb.Graphql.Types.WorkflowStepType do
 
     field :session, :json do
       description(
-        "Session directive for an llm_inference destination: {mode: new|resume|fork, step_id?}."
+        "Session directive for an llm_inference destination: {mode: new|resume|resume_or_new|fork, step_id?}."
       )
     end
   end

@@ -187,7 +187,7 @@ defmodule Sacrum.Routing.RouteConfigTest do
     for {session, path} <- [
           {"resume", "$.rules[0].session"},
           {%{}, "$.rules[0].session.mode"},
-          {%{"mode" => "resume_or_new"}, "$.rules[0].session.mode"},
+          {%{"mode" => "unknown_mode"}, "$.rules[0].session.mode"},
           {%{"mode" => "resume", "name" => "impl"}, "$.rules[0].session.name"},
           {%{"mode" => "resume", "step_id" => "not-a-uuid"}, "$.rules[0].session.step_id"},
           {%{"mode" => "new", "step_id" => @intra_step_id}, "$.rules[0].session.step_id"}

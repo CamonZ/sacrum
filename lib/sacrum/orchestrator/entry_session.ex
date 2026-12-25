@@ -30,17 +30,21 @@ defmodule Sacrum.Orchestrator.EntrySession do
   the directive names no linked run and fails with `session_not_found`.
   """
   @spec stop_bypass(FSMData.t(), binary(), binary()) ::
-          {:ok, SessionDirective.resolved() | nil} | {:error, SessionDirective.invalid()}
+          {:ok, SessionDirective.resolved() | nil} | {:error, SessionBinding.error()}
   def stop_bypass(data, stop_step_id, next_step_id) do
     with {:ok, directive} <- WorkflowGraph.transition_session(data, stop_step_id, next_step_id) do
       if SessionBinding.continues?(directive) do
-        run_id = boundary_run_id(data, stop_step_id)
-        {:ok, %{directive | task_run_id: run_id}}
+        bind_boundary(directive, boundary_run_id(data, stop_step_id))
       else
         {:ok, directive}
       end
     end
   end
+
+  defp bind_boundary(%{mode: :resume_or_new, step_id: source}, nil),
+    do: {:error, {:session_not_found, source}}
+
+  defp bind_boundary(directive, run_id), do: {:ok, %{directive | task_run_id: run_id}}
 
   @doc """
   The entry directive for a child run of `parent_task_run` created by a

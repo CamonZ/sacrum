@@ -36,6 +36,7 @@ defmodule Sacrum.Orchestrator.SessionBinding do
         }
   @type error ::
           SessionDirective.invalid()
+          | {:session_lookup_failed, Ecto.UUID.t()}
           | {:session_not_found, Ecto.UUID.t()}
           | {:session_harness_unsupported, %{step_id: Ecto.UUID.t(), harness: String.t() | nil}}
           | {:session_harness_mismatch,
@@ -72,7 +73,7 @@ defmodule Sacrum.Orchestrator.SessionBinding do
       turn =
         if step.step_type == :llm_inference and continues?(directive) and
              WorkflowStep.supports_session_routing?(step.harness) do
-          fetch_latest_turn(task_run, directive.task_run_id || task_run.id, directive.step_id)
+          observe(task_run, directive)
         end
 
       resolve_turn(step, directive, turn, execution_id)
@@ -81,19 +82,21 @@ defmodule Sacrum.Orchestrator.SessionBinding do
 
   @doc "Whether a parsed dispatch directive continues an existing conversation."
   @spec continues?(SessionDirective.resolved() | nil) :: boolean()
-  def continues?(%SessionDirective{mode: mode}) when mode in [:resume, :fork], do: true
+  def continues?(%SessionDirective{mode: mode}) when mode in [:resume, :resume_or_new, :fork],
+    do: true
+
   def continues?(_directive), do: false
 
   @doc "Resolves a parsed directive against the source turn, without database access."
   @spec resolve_turn(
           WorkflowStep.t(),
           SessionDirective.resolved() | nil,
-          map() | nil,
+          map() | nil | {:absent, map()} | :unauthorized | :lookup_failed,
           Ecto.UUID.t()
         ) ::
           {:ok, resolution()} | {:error, error()}
   def resolve_turn(step, %SessionDirective{mode: mode, step_id: source}, turn, execution_id)
-      when mode in [:resume, :fork] do
+      when mode in [:resume, :resume_or_new, :fork] do
     cond do
       step.step_type != :llm_inference ->
         {:error, {:session_requires_llm_inference, step.id}}
@@ -101,7 +104,14 @@ defmodule Sacrum.Orchestrator.SessionBinding do
       not WorkflowStep.supports_session_routing?(step.harness) ->
         {:error, {:session_harness_unsupported, %{step_id: step.id, harness: step.harness}}}
 
-      is_nil(turn) ->
+      match?({:absent, _}, turn) and mode == :resume_or_new ->
+        {:absent, configured} = turn
+        resolve_compatible_turn(step, :new, source, configured, execution_id)
+
+      turn == :lookup_failed ->
+        {:error, {:session_lookup_failed, source}}
+
+      not usable?(turn) ->
         {:error, {:session_not_found, source}}
 
       true ->
@@ -113,6 +123,11 @@ defmodule Sacrum.Orchestrator.SessionBinding do
     do: {:ok, %{@none | conversation_root_execution_id: execution_id}}
 
   def resolve_turn(_step, _directive, _turn, _execution_id), do: {:ok, @none}
+
+  defp usable?(%{native_session_id: id, root: root}) when is_binary(id) and not is_nil(root),
+    do: String.trim(id) != ""
+
+  defp usable?(_observation), do: false
 
   defp resolve_compatible_turn(step, mode, source, turn, execution_id) do
     source_pair = {turn.harness, turn_provider(turn)}
@@ -142,7 +157,10 @@ defmodule Sacrum.Orchestrator.SessionBinding do
       WorkflowStep.configured_provider(Map.get(turn, :config))
   end
 
-  defp continuation(:resume, turn, _execution_id) do
+  defp continuation(:new, _source, execution_id),
+    do: %{@none | conversation_root_execution_id: execution_id}
+
+  defp continuation(mode, turn, _execution_id) when mode in [:resume, :resume_or_new] do
     %{
       @none
       | resume_session_id: turn.native_session_id,
@@ -193,13 +211,76 @@ defmodule Sacrum.Orchestrator.SessionBinding do
     }
   end
 
+  # Only an authorized run and source can witness absence. Keep the left
+  # join so a completed execution with a missing root is still observed.
+  defp observe(run, %SessionDirective{mode: :resume_or_new} = directive) do
+    run_id = directive.task_run_id || run.id
+    source = directive.step_id
+
+    latest =
+      run
+      |> completed(run_id)
+      |> where([e], e.step_id == ^source)
+      |> limit(1)
+
+    query =
+      from r in TaskRun,
+        join: s in WorkflowStep,
+        on: s.id == ^source and s.project_id == r.project_id and s.user_id == r.user_id,
+        left_join: e in subquery(latest),
+        on: e.task_run_id == r.id,
+        where:
+          r.id == ^run_id and r.user_id == ^run.user_id and r.project_id == ^run.project_id and
+            r.task_id == ^run.task_id,
+        where: s.step_type == :llm_inference,
+        select: {map(s, [:harness, :config]), e.id, e.conversation_root_execution_id}
+
+    query
+    |> authorize_link(run, directive)
+    |> Repo.one()
+    |> observation(run, run_id)
+  rescue
+    _error in [DBConnection.ConnectionError, Postgrex.Error] -> :lookup_failed
+  end
+
+  defp observe(run, directive),
+    do: fetch_latest_turn(run, directive.task_run_id || run.id, directive.step_id)
+
+  defp authorize_link(query, _run, %{task_run_id: nil}), do: query
+
+  defp authorize_link(query, run, directive) do
+    from r in query,
+      join: current in TaskRun,
+      on:
+        current.id == ^run.id and current.user_id == r.user_id and
+          current.project_id == r.project_id and current.task_id == r.task_id,
+      where:
+        current.entry_session == ^SessionDirective.encode(directive) and
+          is_nil(current.latest_step_execution_id),
+      where:
+        r.id != current.id and r.outcome_kind == "run_boundary" and
+          r.outcome_context["reason"] == "stop_step"
+  end
+
+  defp observation(nil, _run, _run_id), do: :unauthorized
+  defp observation({source, nil, nil}, _run, _run_id), do: {:absent, source}
+  defp observation({_source, _id, nil}, _run, _run_id), do: nil
+
+  defp observation({_source, _id, root}, run, run_id) do
+    run
+    |> completed(run_id)
+    |> where([e], e.conversation_root_execution_id == ^root)
+    |> latest_native_turn()
+  end
+
   @doc """
   Finds the latest provider turn in the source step's conversation, scoped to the run's tenant.
   Its latest completed execution picks the conversation even when that execution has no native ID.
   """
   @spec fetch_latest_turn(TaskRun.t(), Ecto.UUID.t(), Ecto.UUID.t()) :: map() | nil
   def fetch_latest_turn(scope, task_run_id, step_id) do
-    completed = completed(scope, task_run_id)
+    completed =
+      where(completed(scope, task_run_id), [e], not is_nil(e.conversation_root_execution_id))
 
     root =
       completed
@@ -208,8 +289,13 @@ defmodule Sacrum.Orchestrator.SessionBinding do
       |> select([e], e.conversation_root_execution_id)
 
     completed
-    |> where([e], not is_nil(e.native_session_id))
     |> where([e], e.conversation_root_execution_id in subquery(root))
+    |> latest_native_turn()
+  end
+
+  defp latest_native_turn(query) do
+    query
+    |> where([e], not is_nil(e.native_session_id))
     |> limit(1)
     |> select([e], %{
       id: e.id,
@@ -244,8 +330,7 @@ defmodule Sacrum.Orchestrator.SessionBinding do
     |> where(
       [e],
       e.user_id == ^scope.user_id and e.project_id == ^scope.project_id and
-        e.task_run_id == ^task_run_id and e.status == "completed" and
-        not is_nil(e.conversation_root_execution_id)
+        e.task_run_id == ^task_run_id and e.status == "completed"
     )
     |> order_by([e], desc: e.inserted_at, desc: e.id)
   end

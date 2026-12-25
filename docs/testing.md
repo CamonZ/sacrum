@@ -472,3 +472,21 @@ and run `scripts/verify`. The counterexample must reach the log and the command
 must exit 12. Disabling Recover instead breaks Progress (exit 13). Renaming
 Manual throughout the model alone leaves the state search intact and must
 fail ExUnit with the unmatched action.
+
+## Session decisions
+
+Install elan and run `scripts/verify` after the setup above. The command
+installs the Lean 4 version pinned in `lean-toolchain` and runs both the
+admission checks and `mix test formal/session_test.exs`. For the proofs and
+reference output alone, run
+`elan run --install "$(cat lean-toolchain)" lean -DwarningAsError=true --run formal/Session.lean`.
+Warnings (including incomplete proofs), checker failures and differences in
+the generated decisions fail verification.
+
+The Lean proofs cover the decision given an observation. They assume the
+database adapter supplies the correct tenant, link, completion and compatibility
+facts. ExUnit compares all five modes over seven observations, then exercises
+both destination and source roles over every subset of completed roles with
+failed and unlinked history in PostgreSQL. Run
+`mix test test/sacrum/orchestrator/resume_or_new_test.exs` for actual dispatch,
+human input, wire commands, conversation roots and pinned retries.

@@ -47,7 +47,7 @@ defmodule SacrumWeb.Graphql.Types.TransitionTypes do
     field :session, :json do
       description("""
       How the llm_inference destination enters a conversation when a run
-      advances along this edge: {mode: new|resume|fork, step_id?}. Null starts
+      advances along this edge: {mode: new|resume|resume_or_new|fork, step_id?}. Null starts
       a new conversation.
       """)
     end
@@ -109,7 +109,7 @@ defmodule SacrumWeb.Graphql.Types.TransitionTypes do
 
       arg(:session, :json,
         description:
-          "Session directive for an llm_inference destination: {mode: new|resume|fork, step_id?}."
+          "Session directive for an llm_inference destination: {mode: new|resume|resume_or_new|fork, step_id?}."
       )
 
       resolve(fn args, %{context: %{current_user: user}} ->
