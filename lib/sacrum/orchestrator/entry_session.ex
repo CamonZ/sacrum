@@ -34,17 +34,20 @@ defmodule Sacrum.Orchestrator.EntrySession do
   def stop_bypass(data, stop_step_id, next_step_id) do
     with {:ok, directive} <- WorkflowGraph.transition_session(data, stop_step_id, next_step_id) do
       if SessionBinding.continues?(directive) do
-        bind_boundary(directive, boundary_run_id(data, stop_step_id))
+        bind_boundary(directive, boundary_run_id(data, stop_step_id), data.task_run_id)
       else
         {:ok, directive}
       end
     end
   end
 
-  defp bind_boundary(%{mode: :resume_or_new, step_id: source}, nil),
-    do: {:error, {:session_not_found, source}}
+  # A missing stop link must never turn into an ordinary ticket-wide resume.
+  defp bind_boundary(%{mode: mode, step_id: source}, nil, current_run_id)
+       when mode == :resume_or_new or (mode == :resume and not is_nil(current_run_id)),
+       do: {:error, {:session_not_found, source}}
 
-  defp bind_boundary(directive, run_id), do: {:ok, %{directive | task_run_id: run_id}}
+  defp bind_boundary(directive, run_id, _current_run_id),
+    do: {:ok, %{directive | task_run_id: run_id}}
 
   @doc """
   The entry directive for a child run of `parent_task_run` created by a
