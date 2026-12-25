@@ -5,7 +5,7 @@ defmodule Sacrum.Orchestrator.SessionBinding do
   The route decision that led to the step carries the directive (see
   `RouteAudit.session/1`); entering without one starts a new conversation.
 
-  A conversation is the set of a TaskRun's executions sharing a
+  A conversation is the set of executions sharing a
   `conversation_root_execution_id`: a new or forked execution is its own
   root, and a resumed execution copies its source's root. Resume and fork
   name a step: its conversation is the one its latest completed execution
@@ -16,7 +16,8 @@ defmodule Sacrum.Orchestrator.SessionBinding do
   The conversation is searched in the current TaskRun unless the directive
   carries a `task_run_id`, which only the engine sets: on a run's entry
   directive (`TaskRun.entry_session`) it names the run that stopped at a stop
-  step or a child run's parent. No other run is ever searched.
+  step or a child run's parent. Unlinked strict resume can also search
+  earlier terminal runs of the same ticket.
 
   A retry continues exactly as its failed attempt did, from the same source
   turn (see `retry/3`).
@@ -28,6 +29,7 @@ defmodule Sacrum.Orchestrator.SessionBinding do
   alias Sacrum.Repo.Schemas.{StepExecution, TaskRun, WorkflowStep}
 
   alias Sacrum.Routing.SessionDirective
+  alias Sacrum.TaskRuns.Status
 
   @type resolution :: %{
           resume_session_id: String.t() | nil,
@@ -70,13 +72,12 @@ defmodule Sacrum.Orchestrator.SessionBinding do
           {:ok, resolution()} | {:error, error()}
   def resolve(task_run, step, session, execution_id) do
     with {:ok, directive} <- SessionDirective.parse(session) do
-      turn =
-        if step.step_type == :llm_inference and continues?(directive) and
-             WorkflowStep.supports_session_routing?(step.harness) do
-          observe(task_run, directive)
-        end
-
-      resolve_turn(step, directive, turn, execution_id)
+      if step.step_type == :llm_inference and continues?(directive) and
+           WorkflowStep.supports_session_routing?(step.harness) do
+        resolve_source(task_run, step, directive, execution_id)
+      else
+        resolve_turn(step, directive, nil, execution_id)
+      end
     end
   end
 
@@ -209,6 +210,116 @@ defmodule Sacrum.Orchestrator.SessionBinding do
       | resume_session_id: failed.resume_session_id,
         conversation_root_execution_id: failed.conversation_root_execution_id
     }
+  end
+
+  defp resolve_source(
+         run,
+         step,
+         %SessionDirective{mode: :resume, task_run_id: nil} = directive,
+         id
+       ) do
+    history = strict_history(run, directive.step_id)
+    resolve_history(step, directive, history, id)
+  rescue
+    _error in [DBConnection.ConnectionError, Postgrex.Error] ->
+      resolve_turn(step, directive, :lookup_failed, id)
+  end
+
+  defp resolve_source(run, step, directive, id),
+    do: resolve_turn(step, directive, observe(run, directive), id)
+
+  @doc """
+  Resolves scoped completed sources in descending execution timestamp and UUID order.
+  The newest current source is binding even if its conversation is unusable.
+  If no prior turn qualifies, retain the newest failure for diagnostics.
+  """
+  @spec resolve_history(
+          WorkflowStep.t(),
+          SessionDirective.resolved(),
+          [%{current: boolean(), turn: map() | nil}],
+          Ecto.UUID.t()
+        ) :: {:ok, resolution()} | {:error, error()}
+  def resolve_history(
+        step,
+        %SessionDirective{mode: :resume, task_run_id: nil} = directive,
+        history,
+        id
+      ) do
+    case Enum.find(history, & &1.current) do
+      nil ->
+        resolve_prior(history, step, directive, id)
+
+      current ->
+        resolve_turn(step, directive, current.turn, id)
+    end
+  end
+
+  defp resolve_prior(history, step, directive, id) do
+    result =
+      Enum.reduce_while(history, nil, fn candidate, failure ->
+        case resolve_turn(step, directive, candidate.turn, id) do
+          {:ok, _} = success -> {:halt, success}
+          error -> {:cont, failure || error}
+        end
+      end)
+
+    result || resolve_turn(step, directive, nil, id)
+  end
+
+  defp ticket_completions(run) do
+    from e in StepExecution,
+      where:
+        e.user_id == ^run.user_id and e.project_id == ^run.project_id and
+          e.task_id == ^run.task_id and e.status == "completed",
+      order_by: [desc: e.inserted_at, desc: e.id]
+  end
+
+  # A left lateral join keeps missing roots/turns visible. A native turn may
+  # come from another step, but must belong to the selected run and ticket.
+  defp strict_history(run, source) do
+    turn =
+      from t in ticket_completions(run),
+        where:
+          t.task_run_id == parent_as(:source).task_run_id and
+            t.conversation_root_execution_id == parent_as(:source).conversation_root_execution_id,
+        where: not is_nil(t.native_session_id),
+        limit: 1,
+        select: %{
+          id: t.id,
+          root: t.conversation_root_execution_id,
+          native_session_id: t.native_session_id,
+          harness: t.harness,
+          model_provider: t.model_provider,
+          config: t.config
+        }
+
+    query =
+      from(e in ticket_completions(run),
+        as: :source,
+        join: r in TaskRun,
+        on:
+          r.id == e.task_run_id and r.task_id == e.task_id and
+            r.project_id == e.project_id and r.user_id == e.user_id,
+        left_lateral_join: t in subquery(turn),
+        on: true,
+        where: e.step_id == ^source,
+        select: %{current: r.id == ^run.id, turn: t}
+      )
+
+    Repo.all(eligible_runs(query, run))
+  end
+
+  defp eligible_runs(query, run) do
+    from [_, r] in query,
+      join: current in TaskRun,
+      on:
+        current.id == ^run.id and current.user_id == r.user_id and
+          current.project_id == r.project_id and current.task_id == r.task_id,
+      where:
+        r.id == current.id or
+          (r.status in ^Status.terminal_statuses() and
+             (r.inserted_at < current.inserted_at or
+                (r.inserted_at == current.inserted_at and r.id < current.id)))
   end
 
   # Only an authorized run and source can witness absence. Keep the left

@@ -18,7 +18,7 @@ defmodule Sacrum.SessionConformanceTest do
 
     assert status == 0, output
     lines = String.split(output, "\n", trim: true)
-    expected = decisions() ++ histories()
+    expected = decisions() ++ histories() ++ strict_histories()
     assert lines == expected
   end
 
@@ -136,5 +136,74 @@ defmodule Sacrum.SessionConformanceTest do
     })
 
     id
+  end
+
+  defp strict_histories do
+    user = create_user()
+    project = create_project(user)
+    workflow = create_workflow(user, project)
+
+    step =
+      create_step(user, workflow, %{
+        harness: "acp",
+        config: %{"agent_config" => %{"provider" => "a"}}
+      })
+
+    directive = %SessionDirective{mode: :resume, step_id: step.id}
+    stranger = create_user()
+    other = create_project(stranger)
+    foreign_workflow = create_workflow(stranger, other)
+    create_step(stranger, foreign_workflow, %{})
+
+    foreign =
+      create_task_run(stranger, create_task(stranger, other, foreign_workflow), %{
+        status: :completed
+      })
+
+    for now <- 0..4, recent <- 1..4 do
+      task = create_task(user, project, workflow)
+      failed = create_task_run(user, task, %{status: :failed})
+      ended = create_task_run(user, task, %{status: :completed})
+      run = create_task_run(user, task, %{status: :queued})
+      time = DateTime.utc_now()
+      ids = Enum.sort(for _ <- 1..4, do: Ecto.UUID.generate())
+
+      for {{scope, kind}, id} <-
+            Enum.zip([{run, now}, {failed, 4}, {ended, recent}, {foreign, 4}], ids),
+          kind != 0 do
+        strict_visit(scope, step, id, time, kind)
+      end
+
+      selected =
+        case SessionBinding.resolve(run, step, directive, Ecto.UUID.generate()) do
+          {:error, _} ->
+            0
+
+          {:ok, result} ->
+            assert result.resume_session_id == result.conversation_root_execution_id
+            Enum.find_index(ids, &(&1 == result.resume_session_id)) + 1
+        end
+
+      "strict #{now} #{recent} #{selected}"
+    end
+  end
+
+  # 1 missing, 2 incompatible harness, 3 incompatible provider, 4 usable.
+  defp strict_visit(run, step, id, time, kind) do
+    Repo.insert!(%StepExecution{
+      id: id,
+      inserted_at: time,
+      user_id: run.user_id,
+      project_id: run.project_id,
+      task_id: run.task_id,
+      task_run_id: run.id,
+      step_id: step.id,
+      step_name: step.name,
+      harness: if(kind == 2, do: "codex", else: "acp"),
+      model_provider: if(kind == 3, do: "b", else: "a"),
+      status: "completed",
+      native_session_id: if(kind != 1, do: id),
+      conversation_root_execution_id: id
+    })
   end
 end

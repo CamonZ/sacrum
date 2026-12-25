@@ -444,8 +444,8 @@ There is no separate session registry. At dispatch the server records on the
 new execution:
 
 - `conversation_root_execution_id`: the execution itself for `new` and `fork`,
-  the source turn's root for `resume`. A TaskRun's executions sharing a root
-  form one conversation.
+  the source turn's root for `resume`. Executions sharing a root form one
+  conversation, even across a restart.
 - `forked_from_execution_id`: the source turn of a `fork`.
 - `resume_session_id`: the source turn's native id for `resume` and `fork`.
   A run's first execution may take its source turn from a directly linked run
@@ -462,19 +462,19 @@ invalid link, failed lookup or provider rejection cannot trigger a fresh start.
 The daemon never receives the authored mode.
 
 `resume`, `resume_or_new` and `fork` name a step. Its conversation is the one its latest
-completed execution in the TaskRun belongs to, and the source turn is that
+completed execution in the selected run belongs to, and the source turn is that
 conversation's latest completed execution with a `native_session_id`, whichever
 step added it: if A starts a conversation and B resumes it, a later resume of
 A's conversation continues from B's turn. A fork starts its own conversation,
 so later resumes of the source ignore it and resumes of the forked step follow
 it; two forks of one source can run in parallel. `run_step` carries
 `session: {mode: "new"}`, `{mode: "resume", resume_id}`, or
-`{mode: "fork", resume_id}` (the source id in both cases). For strict resume and fork, a step with no
-completed turn, or whose latest completed execution's conversation has no
-turn with a native id, fails the dispatch with `session_not_found` rather than
-falling back to an older conversation, and a source turn
-recorded under another harness fails with `session_harness_mismatch`; neither
-silently starts a new conversation. A `resume` or `fork` that reaches a step
+`{mode: "fork", resume_id}` (the source id in both cases). If the source has no
+completed execution in the current run, unlinked strict resume can search
+earlier runs (see "Run entry session directives"). Fork stays run-scoped.
+A missing source or missing native turn fails with `session_not_found`.
+A binding turn from a different harness fails with `session_harness_mismatch`.
+Neither directive silently starts a new conversation. A `resume` or `fork` that reaches a step
 other than `llm_inference` fails the dispatch, or the run when the step is not
 dispatched (for example a `human_input` entry step), with
 `session_requires_llm_inference` instead of being dropped. The daemon reports
@@ -911,14 +911,27 @@ conversation may declare different `output_schema`s.
 
 ### Run entry session directives
 
-A conversation crosses a TaskRun boundary only when a directive asks, and only
-from the directly linked run. The engine stores the directive the run's first
-dispatch enters with as `TaskRun.entry_session`:
+An unlinked strict `resume` first uses the named step's latest completed
+execution in this run. Even a missing root, unusable native ID or incompatible
+turn there blocks fallback. Only when that step has no completed execution
+does lookup consider earlier terminal runs (completed, stopped or failed)
+of the same owner, project and ticket. Runs and executions are each ordered
+by insertion time with UUID as the tie-breaker. Search completed source
+executions newest first across those runs. For each root use the latest
+completed native turn within that source run, requiring a nonblank ID,
+matching harness and, for ACP, matching normalized provider. The first
+compatible conversation supplies the native ID and root to the current
+run's new execution. If none qualify, return the newest candidate's error
+or `session_not_found` with the source step ID for empty history.
+
+`resume_or_new` and `fork` stay within their authorized run. Explicit
+links also bind strict resume to just the named run. The engine stores the
+first dispatch's directive as `TaskRun.entry_session`:
 `{"mode": "resume" | "resume_or_new" | "fork", "step_id", "task_run_id"}`, where `task_run_id`
 names the linked run whose completed turns `step_id` is looked up in.
 `task_run_id` is never accepted from authoring input. The directive applies
 only while the run has no executions, including after a restart before the
-first dispatch; later turns resolve in the run itself, where a resumed
+first dispatch. Later turns follow the ordinary lookup rules. A resumed
 execution keeps the linked run's conversation root.
 
 - **Stop step.** Bypassing a `stop` step whose outgoing edge carries a

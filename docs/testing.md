@@ -483,9 +483,12 @@ reference output alone, run
 Warnings (including incomplete proofs), checker failures and differences in
 the generated decisions fail verification.
 
-The Lean proofs cover the decision given an observation. They assume the
-database adapter supplies the correct tenant, link, completion and compatibility
-facts. ExUnit compares all five modes over seven observations, then exercises
+The Lean proofs cover mode decisions and strict selection over ordered
+source histories. They assume the adapter supplies execution order, prior
+run classification, root-to-turn joins and normalized compatibility facts.
+Twenty strict histories compare selected IDs against PostgreSQL with tied
+timestamps, a foreign tenant, a failed run, missing IDs and harness/provider
+mismatches. ExUnit compares all five modes over seven observations, then exercises
 both destination and source roles over every subset of completed roles with
 failed and unlinked history in PostgreSQL. Run
 `mix test test/sacrum/orchestrator/resume_or_new_test.exs` for actual dispatch,
