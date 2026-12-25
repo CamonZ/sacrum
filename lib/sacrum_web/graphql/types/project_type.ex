@@ -7,6 +7,7 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
   import Absinthe.Resolution.Helpers
 
   alias Sacrum.Accounts
+  alias Sacrum.Repo.Schemas.Project
 
   object :project do
     field :id, :id
@@ -18,6 +19,11 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
     project's existing tasks and enables numbering. Immutable once tasks are numbered.
     """
     field :key_prefix, :string
+
+    @desc "True once a task number has been issued, even if all numbered tasks were deleted."
+    field :key_prefix_locked, non_null(:boolean) do
+      resolve(fn project, _args, _resolution -> {:ok, Project.key_prefix_locked?(project)} end)
+    end
 
     field :description, :string
     field :inserted_at, :datetime
