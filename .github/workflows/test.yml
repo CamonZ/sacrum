@@ -6,7 +6,12 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Same-repo PRs use the home-lab runners; fork PRs stay on GitHub-hosted ones.
+    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && 'lab-sacrum' || 'ubuntu-latest' }}
+
+    env:
+      # setup-beam needs this on self-hosted runners.
+      ImageOS: ubuntu24
 
     services:
       postgres:
@@ -39,6 +44,14 @@ jobs:
 
           docker exec "${{ job.services.postgres.id }}" psql -U postgres -tAc "SHOW wal_level;" | grep -qx logical
 
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd build-essential git curl ca-certificates unzip libncurses6
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Set up Elixir
         uses: erlef/setup-beam@v1
         with:
@@ -49,17 +62,17 @@ jobs:
         uses: actions/cache@v4
         with:
           path: deps
-          key: ${{ runner.os }}-mix-deps-${{ hashFiles('**/mix.lock') }}
+          key: ${{ runner.os }}-${{ runner.environment }}-mix-deps-${{ hashFiles('**/mix.lock') }}
           restore-keys: |
-            ${{ runner.os }}-mix-deps-
+            ${{ runner.os }}-${{ runner.environment }}-mix-deps-
 
       - name: Cache _build
         uses: actions/cache@v4
         with:
           path: _build
-          key: ${{ runner.os }}-mix-build-${{ hashFiles('**/mix.lock') }}
+          key: ${{ runner.os }}-${{ runner.environment }}-mix-build-${{ hashFiles('**/mix.lock') }}
           restore-keys: |
-            ${{ runner.os }}-mix-build-
+            ${{ runner.os }}-${{ runner.environment }}-mix-build-
 
       - name: Install dependencies
         run: mix deps.get
