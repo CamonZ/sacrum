@@ -148,7 +148,7 @@ defmodule Sacrum.Orchestrator.Scheduler do
     # This preflight only needs to report an invalid root to the caller.
     with daemon_id when is_binary(daemon_id) <- Task.workspace_daemon(task),
          {:ok, _daemon} <-
-           Placement.validate_workspace_owner(task.user_id, %{daemon_id: daemon_id}) do
+           Placement.execution_daemon(task, daemon_id) do
       :ok
     else
       nil -> {:error, :workspace_required}

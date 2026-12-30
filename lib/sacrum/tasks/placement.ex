@@ -10,6 +10,7 @@ defmodule Sacrum.Tasks.Placement do
 
   alias Ecto.Multi
   alias Sacrum.Repo
+  alias Sacrum.Repo.ProjectLocations
   alias Sacrum.Repo.Schemas.{Daemon, Task, TaskRun, TaskWorkspace}
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
 
@@ -33,7 +34,7 @@ defmodule Sacrum.Tasks.Placement do
         Repo.rollback(:workspace_required)
 
       daemon_id ->
-        case authorized_daemon(locked_task.user_id, daemon_id) do
+        case execution_daemon(locked_task, daemon_id) do
           {:ok, _daemon} ->
             task
             |> Map.merge(%{
@@ -134,7 +135,7 @@ defmodule Sacrum.Tasks.Placement do
 
     case Task.workspace_daemon(locked_task) do
       nil ->
-        with {:ok, daemon} <- select_connected_daemon(locked_task.user_id) do
+        with {:ok, daemon} <- select_connected_daemon(locked_task) do
           workspace =
             TaskWorkspace.normalize(%{
               daemon_id: daemon.id,
@@ -145,7 +146,7 @@ defmodule Sacrum.Tasks.Placement do
         end
 
       daemon_id ->
-        case authorized_daemon(locked_task.user_id, daemon_id) do
+        case execution_daemon(locked_task, daemon_id) do
           {:ok, _daemon} ->
             {:ok, locked_task, TaskWorkspace.normalize(locked_task.workspace)}
 
@@ -270,7 +271,21 @@ defmodule Sacrum.Tasks.Placement do
     end
   end
 
-  defp select_connected_daemon(user_id) do
+  @doc "Rechecks the project policy for assigned workspaces, including legacy assignments."
+  @spec execution_daemon(Task.t(), binary()) :: {:ok, Daemon.t()} | {:error, atom()}
+  def execution_daemon(_, nil), do: {:error, :workspace_required}
+
+  def execution_daemon(task, daemon_id) do
+    query = from d in Daemon, where: d.id == ^daemon_id and d.user_id == ^task.user_id
+
+    case Repo.one(ProjectLocations.eligible(query, task.project_id)) do
+      %Daemon{status: "active"} = daemon -> {:ok, daemon}
+      %Daemon{} -> {:error, :daemon_not_enrolled}
+      nil -> {:error, :daemon_not_found}
+    end
+  end
+
+  defp select_connected_daemon(%Task{user_id: user_id, project_id: project_id}) do
     connected_daemon_ids = Sacrum.DaemonConnectionRegistry.connected_daemon_ids()
 
     if connected_daemon_ids == [] do
@@ -285,7 +300,7 @@ defmodule Sacrum.Tasks.Placement do
           order_by: [asc: d.id],
           limit: 1
 
-      case Repo.one(query) do
+      case Repo.one(ProjectLocations.eligible(query, project_id)) do
         %Daemon{} = daemon -> {:ok, daemon}
         nil -> {:error, :daemon_unavailable}
       end

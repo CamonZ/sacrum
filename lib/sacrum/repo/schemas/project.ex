@@ -14,6 +14,7 @@ defmodule Sacrum.Repo.Schemas.Project do
     field :name, :string
     field :slug, :string
     field :description, :string
+    field :require_locations, :boolean, default: false
     # Prefix of human-readable task keys (`VTB-1`). Unset until the user chooses
     # one; setting it enables task numbering, after which it is immutable.
     field :key_prefix, :string
@@ -51,7 +52,8 @@ defmodule Sacrum.Repo.Schemas.Project do
   @spec update_changeset(t(), map()) :: Ecto.Changeset.t()
   def update_changeset(project, attrs) do
     project
-    |> cast(attrs, [:name, :slug, :description, :key_prefix])
+    |> cast(attrs, [:name, :slug, :description, :key_prefix, :require_locations])
+    |> validate_required([:require_locations])
     |> validate_slug_if_changed()
     |> validate_key_prefix()
     |> validate_key_prefix_unissued()

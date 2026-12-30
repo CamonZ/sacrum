@@ -18,11 +18,13 @@ defmodule SacrumWeb.DaemonChannel do
 
   use Phoenix.Channel
 
+  alias Sacrum.Accounts.ProjectLocations
   alias Sacrum.DaemonHealth
   alias Sacrum.Realtime.CommandBroadcaster
   alias Sacrum.Repo.Daemons, as: DaemonsRepo
   alias Sacrum.Repo.Schemas.DaemonReport
   alias Sacrum.Repo.StepExecutions
+  alias Sacrum.Tasks.Placement
   alias SacrumWeb.AccountChannel
 
   @revalidate_interval :daemon_session_revalidate_interval_ms
@@ -86,6 +88,13 @@ defmodule SacrumWeb.DaemonChannel do
   end
 
   @impl true
+  def handle_in(event, payload, socket) when event in ["project_locations", "checkout_report"] do
+    case DaemonsRepo.revalidate_access(socket.assigns.daemon_id, socket.assigns.credential_id) do
+      {:ok, daemon, _} -> {:reply, reconcile(event, payload, daemon), socket}
+      {:error, _} -> {:stop, :shutdown, socket}
+    end
+  end
+
   def handle_in(_event, _payload, socket) do
     case revalidate(socket) do
       :ok -> {:reply, {:error, %{reason: "unsupported_operation"}}, socket}
@@ -101,7 +110,8 @@ defmodule SacrumWeb.DaemonChannel do
               StepExecutions.pending_run_steps(
                 socket.assigns.user_id,
                 socket.assigns.daemon_id
-              ) do
+              ),
+            {:ok, _} <- [Placement.execution_daemon(command.task, socket.assigns.daemon_id)] do
           CommandBroadcaster.broadcast_run_step(command, socket.assigns.daemon_id)
         end
 
@@ -165,6 +175,19 @@ defmodule SacrumWeb.DaemonChannel do
         {:error, %{reason: "already_connected"}}
     end
   end
+
+  defp reconcile("project_locations", payload, daemon) when payload == %{},
+    do: {:ok, %{locations: ProjectLocations.desired(daemon)}}
+
+  defp reconcile("checkout_report", payload, daemon) do
+    case ProjectLocations.report(daemon, payload) do
+      {:ok, row} -> {:ok, %{sequence: row.sequence}}
+      {:error, :stale} -> {:error, %{reason: "stale_report"}}
+      _ -> {:error, %{reason: "invalid_report"}}
+    end
+  end
+
+  defp reconcile(_, _, _), do: {:error, %{reason: "invalid_report"}}
 
   defp revalidate(%{assigns: %{daemon_id: daemon_id, credential_id: credential_id}}) do
     case DaemonsRepo.revalidate_access(daemon_id, credential_id) do
