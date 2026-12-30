@@ -120,3 +120,5 @@ if config_env() == :prod do
   #
   # See https://hexdocs.pm/swoosh/Swoosh.html#module-installation for details.
 end
+
+config :sacrum, :workspace_reads, System.get_env("SACRUM_WORKSPACE_READS") == "true"
