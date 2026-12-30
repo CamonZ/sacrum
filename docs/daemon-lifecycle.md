@@ -247,3 +247,38 @@ forward migration instead.
 
 The `renewDaemonCredential` mutation and the `reconnect_token` socket parameter
 no longer exist; sockets connect with `access_token`.
+
+## Location adoption (exchange v2)
+
+1. Deploy the additive migration and Sacrum before upgrading Vertebrae.
+   Existing rows have NULL `location_id`. No backfill, credential change or
+   scheduling change occurs. V1 exchange and refresh keep their two-field
+   requests and original responses. Chat registration alone never binds a daemon.
+2. On the intended endpoint and account, use the core's persistent SQLite UUID
+   (import the existing chat installation UUID on upgrade). Keep the original
+   daemon ID even when it differs. For a new daemon use its bootstrap token.
+   To adopt an enrolled daemon, have its owner rotate **that daemon** and use
+   the replacement bootstrap token. Normal rotation revokes previous credentials
+   and disconnects the old session, so coordinate this step with the core.
+3. Opt into v2 by sending exactly `daemon_id`, `bootstrap_token` and
+   `location_id` (hyphenated UUID) in the POST /api/daemon/exchange body.
+   The response adds the canonical `location_id`. Refresh stays v1.
+   Missing proof, a host report or knowledge of a UUID cannot authorize a bind.
+   Malformed bodies return 400. Invalid proof, replay and conflicting bindings
+   return 401. A conflict rolls back without consuming the token. If a successful
+   response is lost, rotate again and exchange for the same location.
+
+The server derives the owner from the locked daemon. Join on
+`(user_id, location_id)` within one server. The same UUID can be enrolled
+independently under another account. Each binding links one daemon to the
+matching chat installation, creating the installation if absent. Registration
+has no separate installation secret. The owner must confirm the local UUID
+before adoption. Stop on ambiguous local identity. Never infer it from a name
+or hostname. Chats retain their installation keys and workspaces and historical
+runs retain their daemon references. Deleting a daemon removes its binding
+but leaves the chat installation intact.
+
+To roll back, stop sending the extra field before reverting the server.
+Keep both columns and indexes. Legacy clients can register, exchange and
+refresh without clearing a binding. Resume v2 with the same UUID. Dropping
+the migration would lose mappings and is outside this rollback procedure.
