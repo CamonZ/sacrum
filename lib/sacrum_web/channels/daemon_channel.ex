@@ -18,7 +18,7 @@ defmodule SacrumWeb.DaemonChannel do
 
   use Phoenix.Channel
 
-  alias Sacrum.Accounts.ProjectLocations
+  alias Sacrum.Accounts.{ProjectLocations, WorkspaceReads}
   alias Sacrum.DaemonHealth
   alias Sacrum.Realtime.CommandBroadcaster
   alias Sacrum.Repo.Daemons, as: DaemonsRepo
@@ -34,13 +34,13 @@ defmodule SacrumWeb.DaemonChannel do
   @impl true
   def join(
         "daemon:" <> daemon_id,
-        _params,
+        params,
         %{assigns: %{principal: %{type: :daemon} = principal}} = socket
       ) do
     with true <- daemon_id == principal.daemon_id,
          {:ok, daemon, credential} <-
            DaemonsRepo.revalidate_access(daemon_id, principal.credential_id) do
-      register(socket, daemon, credential.id)
+      register(socket, daemon, credential.id, params)
     else
       false -> {:error, %{reason: "identity_mismatch"}}
       {:error, _} -> {:error, %{reason: "invalid_credentials"}}
@@ -49,13 +49,13 @@ defmodule SacrumWeb.DaemonChannel do
 
   def join(
         "daemon:" <> daemon_id,
-        %{"access_token" => token},
+        %{"access_token" => token} = params,
         %{assigns: %{current_user: user}} = socket
       ) do
     with {:ok, %{daemon: daemon, credential: credential}} <-
            DaemonsRepo.authenticate_access(daemon_id, token),
          true <- daemon.user_id == user.id do
-      register(socket, daemon, credential.id)
+      register(socket, daemon, credential.id, params)
     else
       false -> {:error, %{reason: "identity_mismatch"}}
       {:error, _} -> {:error, %{reason: "invalid_credentials"}}
@@ -105,6 +105,23 @@ defmodule SacrumWeb.DaemonChannel do
     end
   end
 
+  def handle_in(
+        "workspace_read_result",
+        %{"version" => 1, "request_id" => id, "data" => data},
+        socket
+      )
+      when is_map(data) do
+    case Map.pop(socket.assigns.reads, id) do
+      {nil, _} ->
+        {:reply, {:error, %{reason: "unknown_request"}}, socket}
+
+      {{reader, monitor}, remaining} ->
+        Process.demonitor(monitor, [:flush])
+        send(reader, {:workspace_result, id, {:ok, data}})
+        {:reply, {:ok, %{}}, assign(socket, :reads, remaining)}
+    end
+  end
+
   def handle_in(_event, _payload, socket) do
     case revalidate(socket) do
       :ok -> {:reply, {:error, %{reason: "unsupported_operation"}}, socket}
@@ -137,6 +154,31 @@ defmodule SacrumWeb.DaemonChannel do
     end
   end
 
+  def handle_info({:workspace_read, reader, read}, socket) do
+    id = read.scope.request_id
+
+    if socket.assigns.reads_v1 and read.pid == self() and Process.alive?(reader) and
+         WorkspaceReads.status(read) == :ok do
+      monitor = Process.monitor(reader, tag: {:read_down, id})
+      push(socket, "workspace_read", read.scope)
+      {:noreply, assign(socket, :reads, Map.put(socket.assigns.reads, id, {reader, monitor}))}
+    else
+      send(reader, {:workspace_result, id, :unavailable})
+      {:noreply, socket}
+    end
+  end
+
+  def handle_info({{:read_down, id}, monitor, :process, reader, _}, socket) do
+    case Map.pop(socket.assigns.reads, id) do
+      {{^reader, ^monitor}, remaining} ->
+        push(socket, "workspace_read_cancel", %{version: 1, request_id: id})
+        {:noreply, assign(socket, :reads, remaining)}
+
+      _ ->
+        {:noreply, socket}
+    end
+  end
+
   @spec terminate(term(), Phoenix.Socket.t()) :: :ok
   @impl true
   def terminate(_reason, socket) do
@@ -146,7 +188,7 @@ defmodule SacrumWeb.DaemonChannel do
     :ok
   end
 
-  defp register(socket, daemon, credential_id) do
+  defp register(socket, daemon, credential_id, params) do
     case Sacrum.DaemonConnectionRegistry.register(daemon.id, %{
            user_id: daemon.user_id,
            credential_id: credential_id,
@@ -159,7 +201,9 @@ defmodule SacrumWeb.DaemonChannel do
             daemon_id: daemon.id,
             user_id: daemon.user_id,
             credential_id: credential_id,
-            daemon_registered: true
+            daemon_registered: true,
+            reads: %{},
+            reads_v1: match?(%{"workspace_read_version" => 1}, params)
           )
 
         case revalidate(socket) do

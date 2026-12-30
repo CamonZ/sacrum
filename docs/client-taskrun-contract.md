@@ -1103,3 +1103,50 @@ the worker configuration. For `:distributed_runs_active`, keep compatible
 workers until all distributed runs, including queued, waiting and stopping
 descendants, have drained. Repeat the check before reverting the application.
 Leave the column installed so older workers create root-affinity trees.
+
+## Remote workspace reads v1
+
+Deploy Sacrum first. Reads default to off. Enable with
+`SACRUM_WORKSPACE_READS=true` at startup. Each daemon must also advertise
+`workspace_read_version: 1` in its authenticated `daemon:<id>` join payload
+on every connection. Missing or unknown versions leave ordinary dispatch
+unchanged. This is independent of scheduler activation. Reads require an
+enabled project membership and the resolved task workspace owner, even
+when legacy scheduling is allowed. A preference or historical run is
+insufficient.
+
+On a user socket join `workspace_read:<fresh UUID>` for each concurrent read.
+Push `read` with a reply reference and exactly these fields:
+
+```json
+{"version":1,"project_id":"<uuid>","task_id":"<uuid>","location_id":"<uuid>","operation":"changes"}
+```
+
+The other operation is `conversation`. Both are task-scoped. Leave the channel
+to cancel. Use a client reply timeout longer than the server's 10 seconds.
+The server closes the channel after completing a pending read. Retry only
+with a new read. No request survives disconnect or transfers to another peer.
+
+The registered daemon receives a private `workspace_read` push containing
+those fields plus `request_id`, `user_id`, `daemon_id` and the project
+membership `generation` (all UUIDs). The core must check its local binding
+and generation, resolve the task locally, enforce change_scope and reject
+missing or ambiguous bindings. Never use a default checkout. No path,
+command or credential is supplied. Reply on the same daemon channel with
+`workspace_read_result`:
+
+```json
+{"version":1,"request_id":"<request UUID>","data":{}}
+```
+
+The data object belongs to the companion client protocol. Sacrum forwards
+it only to the requesting user as an OK reply with a single `data` field
+after rechecking access. A daemon acknowledgement means receipt only.
+Unknown or completed IDs receive `unknown_request`. User errors include
+`unavailable` and `timeout`. Treat channel loss as a failed read.
+Stop work on `workspace_read_cancel` (version and request_id) or disconnect.
+
+For rollback disable the flag and restart Sacrum. No migration or durable
+read queue is involved. Live runtime deactivation is checked before delivery
+and at 500 ms intervals while pending. Connected peers receive cancellation
+for outstanding reads. Discard late responses and never substitute local data.

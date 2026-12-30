@@ -7,6 +7,7 @@ defmodule SacrumWeb.UserSocket do
   channel "accounts:me", SacrumWeb.AccountChannel
   channel "project:*", SacrumWeb.ProjectChannel
   channel "daemon:*", SacrumWeb.DaemonChannel
+  channel "workspace_read:*", SacrumWeb.WorkspaceReadChannel
 
   @impl true
   def connect(
@@ -33,9 +34,9 @@ defmodule SacrumWeb.UserSocket do
 
   def connect(%{"token" => token} = params, socket, _connect_info)
       when not is_map_key(params, "daemon_id") and not is_map_key(params, "access_token") do
-    case Auth.verify_token(token) do
-      {:ok, user} ->
-        {:ok, assign(socket, :current_user, user)}
+    case Auth.verify_api_token(token) do
+      {:ok, api_token} ->
+        {:ok, assign(socket, current_user: api_token.user, api_token_id: api_token.id)}
 
       {:error, _reason} ->
         :error
