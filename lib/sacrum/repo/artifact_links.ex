@@ -50,6 +50,26 @@ defmodule Sacrum.Repo.ArtifactLinks do
     end
   end
 
+  @spec run_links(binary(), binary(), binary()) :: [map()]
+  def run_links(user_id, project_id, run_id) do
+    steps =
+      from e in StepExecution,
+        where: e.user_id == ^user_id and e.project_id == ^project_id and e.task_run_id == ^run_id,
+        select: e.id
+
+    Repo.all(
+      from l in ArtifactLink,
+        join: a in Artifact,
+        on: a.id == l.artifact_id and a.user_id == l.user_id and a.project_id == l.project_id,
+        where: l.user_id == ^user_id and l.project_id == ^project_id,
+        where:
+          (l.subject_type == "task_run" and l.subject_id == ^run_id) or
+            (l.subject_type == "step_execution" and l.subject_id in subquery(steps)),
+        order_by: [desc: l.inserted_at, desc: l.id],
+        select: map(l, [:id, :artifact_id, :subject_id, :subject_type, :logical_name])
+    )
+  end
+
   @spec list_by_subject(String.t(), String.t(), String.t(), String.t()) :: [ArtifactLink.t()]
   def list_by_subject(user_id, project_id, subject_type, subject_id)
       when is_user_project_scope(user_id, project_id) and is_binary(subject_type) and

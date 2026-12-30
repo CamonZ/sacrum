@@ -13,6 +13,8 @@ defmodule Sacrum.Accounts.TaskRuns do
   alias Sacrum.Repo.TaskRuns, as: TaskRunsRepo
   alias Sacrum.TaskRuns.LogHistory
 
+  defdelegate observation(user_id, project_id, run_id), to: TaskRunsRepo
+
   @default_history_page_size 50
   @max_history_page_size 200
 

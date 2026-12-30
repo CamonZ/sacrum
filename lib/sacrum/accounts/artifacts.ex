@@ -14,6 +14,8 @@ defmodule Sacrum.Accounts.Artifacts do
   alias Sacrum.Repo.Artifacts, as: ArtifactsRepo
   alias Sacrum.Repo.Schemas.{Artifact, ArtifactLink, ArtifactLinkMetadata}
 
+  defdelegate run_links(user_id, project_id, run_id), to: ArtifactLinks
+
   @dialyzer {:no_opaque, create_and_link: 4, append_artifact_completion: 5}
 
   @doc """

@@ -56,6 +56,12 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
     field :actual_location_id, :uuid4
     field :actual_daemon_id, :uuid4
 
+    field :artifact_links, non_null(list_of(non_null(:run_artifact_link))) do
+      resolve(fn run, _, %{context: %{current_user: user}} ->
+        {:ok, Accounts.Artifacts.run_links(user.id, run.project_id, run.id)}
+      end)
+    end
+
     field :workspace, :task_workspace do
       resolve(fn task_run, _args, %{context: %{current_user: user}} ->
         case Accounts.Tasks.find(user.id, task_run.task_id) do
@@ -324,6 +330,19 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
     end
   end
 
+  object :run_artifact_link do
+    field :id, non_null(:id)
+    field :artifact_id, non_null(:id)
+    field :subject_id, non_null(:id)
+    field :subject_type, non_null(:string)
+    field :logical_name, :string
+  end
+
+  object :run_placement_request do
+    field :pinned_location_id, :uuid4
+    field :placement_requirements, list_of(non_null(:string))
+  end
+
   object :task_run_history_task do
     description("The task fields the run-history sidebar needs to label and group a run.")
 
@@ -338,6 +357,8 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
 
   object :task_run_history_run do
     description("Scalar run snapshot for project history; fields never fetch associations.")
+    field :actual_location_id, :uuid4
+    field :actual_daemon_id, :uuid4
     field :id, :id
     field :task_id, :id
     field :project_id, :id
@@ -360,6 +381,8 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
   end
 
   object :task_run_history_entry do
+    field :request, :run_placement_request
+    field :checkout, :project_location
     field :task_run, :task_run_history_run
     field :task, :task_run_history_task
   end
