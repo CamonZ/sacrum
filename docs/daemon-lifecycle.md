@@ -282,3 +282,52 @@ To roll back, stop sending the extra field before reverting the server.
 Keep both columns and indexes. Legacy clients can register, exchange and
 refresh without clearing a binding. Resume v2 with the same UUID. Dropping
 the migration would lose mappings and is outside this rollback procedure.
+
+## Project checkout membership
+
+Deploy the additive migration and Sacrum first. Existing projects default to
+`requireLocations: false`. In this mode membership is informational and
+legacy daemons can continue to execute without reporting.
+
+1. Read `locationId` on the owner's GraphQL daemons. Only an active daemon
+   with a bound location can participate. Use
+   `setProjectLocation(projectId:, locationId:, enabled:)` to grant or
+   disable membership. Repeating the same setting preserves the generation.
+   Disabling retains a disabled row and clears its observation. Each change
+   of state issues a new generation. Deleting a daemon deletes its memberships.
+2. On the authenticated `daemon:<daemon_id>` channel, send
+   `project_locations` with `{}` to fetch the complete enabled list under
+   `locations`. Each entry contains `project_id`, `generation` and the last
+   accepted `sequence` (initially null). Reconcile on connect and periodically.
+   A missing entry grants no permission. Never delete local files on omission.
+3. Send one `checkout_report` per observation with exactly these fields.
+
+   ```json
+   {
+     "project_id": "417cc959-76bc-4918-b9e3-892530a4ecc5",
+     "generation": "256ce807-993e-4eab-a8af-6491226901f3",
+     "sequence": 1,
+     "ready": true,
+     "revision": "0123456789abcdef0123456789abcdef01234567"
+   }
+   ```
+
+   Use a full lowercase Git object ID (40 or 64 hex digits), or null when
+   unready. Keep paths, remotes, credentials and diagnostics local. Start at
+   sequence 1 and increment per generation for each new observation, up to
+   2147483647. Exact retries acknowledge the same sequence without refreshing
+   the server receipt time. On `stale_report`, refetch membership and observe
+   again. Never relabel a cached report with a new generation or sequence.
+4. Inspect GraphQL `project.locations` for `locationId`, `enabled`, `generation`,
+   `sequence`, `ready`, `revision` and `reportedAt`. Null readiness means no
+   observation and false means explicitly unready. Refresh more frequently
+   than every five minutes. Once the fleet is ready, explicitly call
+   `updateProject(id:, requireLocations: true)`. Queue selection, admission,
+   dispatch and reconnect delivery require enabled membership and a positive
+   observation received less than five minutes ago. Existing assignments are
+   never moved. Disabling does not cancel commands already delivered.
+
+For rollback, explicitly set `requireLocations` to false before reverting
+clients or Sacrum. This restores legacy eligibility, including for disabled
+locations. Retain the migration and membership data. An older server cannot
+enforce the policy. Verify fresh reports before reactivation.

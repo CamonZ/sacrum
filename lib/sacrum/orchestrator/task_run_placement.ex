@@ -38,7 +38,7 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
          {:ok, root_task, task} <- lock_placement_tasks(task, root_run.task_id),
          daemon_id when is_binary(daemon_id) <- Task.workspace_daemon(root_task),
          {:ok, %Daemon{} = daemon} <-
-           Placement.validate_workspace_owner(user_id, %{daemon_id: daemon_id}),
+           Placement.execution_daemon(task, daemon_id),
          {:ok, placed_task} <- place_on_root_daemon(task, daemon_id) do
       options = [daemon_id: daemon.id, daemon_max_concurrency: daemon.max_concurrency]
       {:ok, {placed_task, options ++ concurrency_scope(root_run)}}

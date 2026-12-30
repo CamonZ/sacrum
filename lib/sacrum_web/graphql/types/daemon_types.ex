@@ -6,6 +6,7 @@ defmodule SacrumWeb.Graphql.Types.DaemonTypes do
   alias Sacrum.Repo.Schemas.Daemon
 
   object :daemon do
+    field :location_id, :uuid4
     field :id, non_null(:uuid4)
     field :status, non_null(:string)
     field :name, :string

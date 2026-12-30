@@ -25,7 +25,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
   alias Sacrum.Repo.Schemas.WorkflowStep.Config
   alias Sacrum.Routing.RouteMode
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
-  alias Sacrum.Tasks.Status
+  alias Sacrum.Tasks.{Placement, Status}
 
   @typep handoff :: map() | nil
   @doc """
@@ -348,7 +348,8 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
         "task=#{task.id} task_run=#{task_run.id} step_type=#{step.step_type}"
     )
 
-    with :ok <-
+    with {:ok, _} <- Placement.execution_daemon(task, Task.workspace_daemon(task)),
+         :ok <-
            CommandBroadcaster.broadcast_run_step(
              %{execution: execution, step: step, task: task},
              Task.workspace_daemon(task)

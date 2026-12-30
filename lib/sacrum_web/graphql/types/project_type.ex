@@ -9,7 +9,25 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
   alias Sacrum.Accounts
   alias Sacrum.Repo.Schemas.Project
 
+  object :project_location do
+    field :location_id, non_null(:uuid4)
+    field :enabled, non_null(:boolean)
+    field :generation, non_null(:uuid4)
+    field :ready, :boolean
+    field :revision, :string
+    field :sequence, :integer
+    field :reported_at, :datetime
+  end
+
   object :project do
+    field :require_locations, non_null(:boolean)
+
+    field :locations, non_null(list_of(non_null(:project_location))) do
+      resolve(fn project, _, %{context: %{current_user: user}} ->
+        {:ok, Accounts.ProjectLocations.list(user.id, project.id)}
+      end)
+    end
+
     field :id, :id
     field :name, :string
     field :slug, :string
@@ -65,6 +83,16 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
   end
 
   object :project_mutations do
+    field :set_project_location, :project_location do
+      arg(:project_id, non_null(:uuid4))
+      arg(:location_id, non_null(:uuid4))
+      arg(:enabled, non_null(:boolean))
+
+      resolve(fn args, %{context: %{current_user: user}} ->
+        Accounts.ProjectLocations.set(user.id, args.project_id, args.location_id, args.enabled)
+      end)
+    end
+
     field :create_project, :project do
       arg(:name, non_null(:string))
       arg(:description, :string)
@@ -85,6 +113,7 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
     end
 
     field :update_project, :project do
+      arg(:require_locations, :boolean)
       arg(:id, non_null(:uuid4))
       arg(:name, :string)
       arg(:description, :string)
