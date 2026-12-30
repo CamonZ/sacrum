@@ -1074,3 +1074,32 @@ from fetched pages separate from the live cache.
 To roll back, rejoin without the option and omit the new GraphQL fields
 before reverting Sacrum. An older server may return version 1 even when
 the option was sent. No data migration or local checkout is required.
+
+### Distributed tickets
+
+Deploy the additive migration and compatible Sacrum workers everywhere before
+upgrading Vertebrae. Leave `SACRUM_DISTRIBUTED_TICKETS` unset for root affinity.
+Set it to `true` and restart workers to opt new execution trees in. Each root
+records the setting at creation. Recovered trees and later children of those
+trees keep that policy across configuration changes.
+
+In an opted-in tree, a ticket directly under an epic uses its assigned workspace
+or the existing pin and automatic selection rules. Other children inherit their
+parent run's daemon. A conflicting assignment fails admission. No path is
+copied from another task. The root limit spans locations and each daemon's
+budget applies only to its own work. Command and cancellation payloads are
+unchanged.
+
+Before downgrade, unset the flag and restart all workers on compatible code.
+Allow in-flight admissions to finish. Run the following on each running release
+against the shared database.
+
+```sh
+bin/sacrum rpc ':ok = Sacrum.Repo.TaskRuns.check_placement_downgrade()'
+```
+
+A failed match blocks rollback. For `:distributed_admissions_enabled`, check
+the worker configuration. For `:distributed_runs_active`, keep compatible
+workers until all distributed runs, including queued, waiting and stopping
+descendants, have drained. Repeat the check before reverting the application.
+Leave the column installed so older workers create root-affinity trees.

@@ -2,9 +2,9 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
   @moduledoc """
   Resolves the daemon placement for a task-run tree.
 
-  A child task keeps its own durable workspace, but admission and authenticated
-  execution commands use the root task's daemon. A pre-existing child
-  assignment to a different daemon is an explicit conflict.
+  Legacy trees share the root daemon. In distributed trees a ticket under an
+  epic owns its workspace. Other children inherit the admitted parent's owner.
+  Both policies share one concurrency group across the entire tree.
   """
 
   import Ecto.Query
@@ -31,25 +31,53 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
   end
 
   defp place(
-         %Task{user_id: user_id, project_id: project_id} = task,
-         %TaskRun{user_id: user_id, project_id: project_id} = task_run
+         %Task{id: task_id, user_id: user_id, project_id: project_id} = task,
+         %TaskRun{task_id: task_id, user_id: user_id, project_id: project_id} = task_run
        ) do
     with {:ok, root_run} <- root_run(task_run),
          {:ok, root_task, task} <- lock_placement_tasks(task, root_run.task_id),
-         daemon_id when is_binary(daemon_id) <- Task.workspace_daemon(root_task),
-         {:ok, %Daemon{} = daemon} <-
-           Placement.execution_daemon(task, daemon_id),
-         {:ok, placed_task} <- place_on_root_daemon(task, daemon_id),
+         {:ok, daemon} <- owner(root_run, root_task, task_run, task),
+         {:ok, placed_task} <- place_on_daemon(task, daemon.id),
          :ok <- record_location(task_run, daemon) do
       options = [daemon_id: daemon.id, daemon_max_concurrency: daemon.max_concurrency]
       {:ok, {placed_task, options ++ concurrency_scope(root_run)}}
-    else
-      nil -> {:error, :workspace_required}
-      {:error, reason} -> {:error, reason}
     end
   end
 
   defp place(_task, _task_run), do: {:error, :root_task_run_not_found}
+
+  # Once admitted, recovery must not reselect based on mutable task levels or fleet load.
+  defp owner(%{distributed_tickets: true}, _, %{actual_daemon_id: id}, task) when is_binary(id),
+    do: Placement.execution_daemon(task, id)
+
+  defp owner(%{distributed_tickets: true} = root, _, %{parent_task_run_id: parent_id}, task)
+       when is_binary(parent_id) do
+    parent =
+      from r in TaskRun,
+        join: t in Task,
+        on: t.id == r.task_id,
+        where:
+          r.id == ^parent_id and coalesce(r.root_task_run_id, r.id) == type(^root.id, :binary_id),
+        where: r.user_id == ^task.user_id and r.project_id == ^task.project_id,
+        where: t.user_id == r.user_id and t.project_id == r.project_id,
+        select: {t.level, r.actual_daemon_id}
+
+    case Repo.one(parent) do
+      {"epic", _} when task.level == "ticket" -> ticket_owner(task)
+      {_, daemon_id} -> Placement.execution_daemon(task, daemon_id)
+      nil -> {:error, :root_task_run_not_found}
+    end
+  end
+
+  defp owner(_, root_task, _, task),
+    do: Placement.execution_daemon(task, Task.workspace_daemon(root_task))
+
+  defp ticket_owner(task) do
+    case Task.workspace_daemon(task) do
+      nil -> Placement.select_connected_daemon(task)
+      id -> Placement.execution_daemon(task, id)
+    end
+  end
 
   defp record_location(%TaskRun{actual_daemon_id: id}, %Daemon{id: id}), do: :ok
 
@@ -97,13 +125,17 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
     end
   end
 
+  # Explicit nil disables the pool's first-daemon binding without losing the root limit.
+  defp concurrency_scope(%TaskRun{distributed_tickets: true, id: id, max_concurrency: limit}),
+    do: [task_group_id: nil, root_task_run_id: id, max_concurrency: limit]
+
   defp concurrency_scope(%TaskRun{id: id, max_concurrency: limit})
        when is_integer(limit) and limit > 0,
        do: [task_group_id: id, root_task_run_id: id, max_concurrency: limit]
 
   defp concurrency_scope(%TaskRun{id: id}), do: [task_group_id: id]
 
-  @doc "Looks up the root daemon, or the task daemon for a legacy execution, in one scoped query."
+  @doc "Uses recorded ownership, falling back to root affinity only for legacy trees."
   @spec daemon_id_for_execution(StepExecution.t()) ::
           {:ok, binary()} | {:error, atom()}
   def daemon_id_for_execution(%StepExecution{task_run_id: nil} = execution) do
@@ -135,11 +167,14 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
             root_run.project_id == ^execution.project_id and
             root_task.user_id == ^execution.user_id and
             root_task.project_id == ^execution.project_id,
-        select: coalesce(run.actual_daemon_id, root_task.workspace_daemon_id)
+        select:
+          {run.actual_daemon_id, root_run.distributed_tickets, root_task.workspace_daemon_id}
 
     daemon_result(Repo.one(query))
   end
 
+  defp daemon_result({nil, false, root}), do: daemon_result(root)
+  defp daemon_result({actual, _, _}), do: daemon_result(actual)
   defp daemon_result(nil), do: {:error, :workspace_required}
   defp daemon_result(daemon_id), do: {:ok, daemon_id}
 
@@ -156,11 +191,11 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
     end
   end
 
-  defp place_on_root_daemon(task, root_daemon) do
+  defp place_on_daemon(task, owner_id) do
     case Task.workspace_daemon(task) do
-      ^root_daemon -> {:ok, task}
-      nil -> assign_daemon(task, root_daemon)
-      child_daemon -> {:error, {:child_daemon_conflict, child_daemon, root_daemon}}
+      ^owner_id -> {:ok, task}
+      nil -> assign_daemon(task, owner_id)
+      child_daemon -> {:error, {:child_daemon_conflict, child_daemon, owner_id}}
     end
   end
 

@@ -38,7 +38,13 @@ defmodule Sacrum.Orchestrator.FSMData do
           task: Task.t(),
           task_run: TaskRun.t() | nil,
           task_run_id: binary() | nil,
-          concurrency_scope: %{id: binary(), max_concurrency: pos_integer() | nil} | nil,
+          concurrency_scope:
+            %{
+              optional(:task_group_id) => binary() | nil,
+              id: binary(),
+              max_concurrency: pos_integer() | nil
+            }
+            | nil,
           daemon_id: binary() | nil,
           daemon_max_concurrency: pos_integer() | nil,
           project_id: binary(),

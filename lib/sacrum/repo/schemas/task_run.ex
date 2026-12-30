@@ -25,6 +25,8 @@ defmodule Sacrum.Repo.Schemas.TaskRun do
   )a
 
   schema "task_runs" do
+    # Only the root chooses the policy. Descendants read it through root_task_run_id.
+    field :distributed_tickets, :boolean, default: false
     field :actual_location_id, :binary_id
     field :actual_daemon_id, :binary_id
     field :status, Ecto.Enum, values: @statuses, default: :executing

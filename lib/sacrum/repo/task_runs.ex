@@ -141,21 +141,52 @@ defmodule Sacrum.Repo.TaskRuns do
   end
 
   defp insert_locked_result(user_id, project_id, task_id, attrs) do
-    daemon =
-      if attrs[:parent_task_run_id],
-        do: nil,
-        else: workspace_identity(user_id, project_id, task_id)
+    placement =
+      if attrs[:parent_task_run_id] || attrs["parent_task_run_id"] do
+        %{}
+      else
+        identity = workspace_identity(user_id, project_id, task_id) || %{}
+
+        Map.put(
+          identity,
+          :distributed_tickets,
+          Application.get_env(:sacrum, :distributed_tickets, false)
+        )
+      end
 
     changeset =
       TaskRun.create_changeset(
         struct(
           %TaskRun{user_id: user_id, project_id: project_id, task_id: task_id},
-          daemon || %{}
+          placement
         ),
         attrs
       )
 
     Repo.insert(changeset)
+  end
+
+  @doc "Check after disabling admissions on all nodes, before deploying a root-only worker."
+  @spec check_placement_downgrade() :: :ok | {:error, atom()}
+  def check_placement_downgrade do
+    active = TaskRunStatus.active_statuses()
+
+    distributed =
+      from r in TaskRun,
+        join: root in TaskRun,
+        on: root.id == coalesce(r.root_task_run_id, r.id),
+        where: root.distributed_tickets and r.status in ^active
+
+    cond do
+      Application.get_env(:sacrum, :distributed_tickets, false) ->
+        {:error, :distributed_admissions_enabled}
+
+      Repo.exists?(distributed) ->
+        {:error, :distributed_runs_active}
+
+      true ->
+        :ok
+    end
   end
 
   defp workspace_identity(user_id, project_id, task_id) do

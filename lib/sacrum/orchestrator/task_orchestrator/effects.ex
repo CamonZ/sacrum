@@ -224,6 +224,11 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Effects do
 
   defp attempt_id(_), do: Ecto.UUID.generate()
 
+  defp execution_slot_options(%{
+         concurrency_scope: %{task_group_id: nil, id: id, max_concurrency: limit}
+       }),
+       do: [task_group_id: nil, root_task_run_id: id, max_concurrency: limit]
+
   defp execution_slot_options(%{concurrency_scope: %{id: id, max_concurrency: limit}})
        when is_integer(limit) and limit > 0,
        do: [task_group_id: id, root_task_run_id: id, max_concurrency: limit]
