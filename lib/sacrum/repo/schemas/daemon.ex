@@ -49,6 +49,7 @@ defmodule Sacrum.Repo.Schemas.Daemon do
     field :connection_status, :string, virtual: true
     field :health, :string, virtual: true
     field :health_reason, :string, virtual: true
+    field :location_id, :binary_id
     belongs_to :user, Sacrum.Repo.Schemas.User
     has_many :credentials, Sacrum.Repo.Schemas.DaemonCredential
     timestamps(type: :utc_datetime_usec)

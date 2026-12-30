@@ -5,6 +5,7 @@ defmodule Sacrum.Repo.Daemons do
 
   import Ecto.Query
   alias Sacrum.Repo
+  alias Sacrum.Repo.ChatCatalog
   alias Sacrum.Repo.Schemas.{Daemon, DaemonCredential, User}
 
   @token_bytes 32
@@ -262,6 +263,7 @@ defmodule Sacrum.Repo.Daemons do
   def exchange_bootstrap(daemon_id, token, opts) when is_binary(daemon_id) and is_binary(token) do
     transact_credential(daemon_id, "bootstrap", token, opts, fn daemon, bootstrap, now ->
       if DaemonCredential.consumable?(bootstrap, now) do
+        daemon = bind_location!(daemon, opts[:location_id])
         Repo.update!(DaemonCredential.consume_changeset(bootstrap, now))
         {pair, _refresh} = issue_pair!(daemon.id, now, nil)
         {record_enrollment!(daemon, now), pair}
@@ -493,6 +495,29 @@ defmodule Sacrum.Repo.Daemons do
   defp revoke_credentials!(query, now) do
     Repo.update_all(query, set: [status: "revoked", revoked_at: now, updated_at: now])
   end
+
+  # Only called under the daemon lock after verifying the one-time token.
+  defp bind_location!(daemon, nil), do: daemon
+  defp bind_location!(%Daemon{location_id: id} = daemon, id), do: daemon
+
+  defp bind_location!(%Daemon{location_id: nil} = daemon, id) do
+    {:ok, installation} = ChatCatalog.register(daemon.user_id, id)
+
+    if is_nil(installation.location_id) do
+      installation |> Ecto.Changeset.change(location_id: id) |> Repo.update!()
+    end
+
+    daemon
+    |> Ecto.Changeset.change(location_id: id)
+    |> Ecto.Changeset.unique_constraint([:user_id, :location_id])
+    |> Repo.update()
+    |> case do
+      {:ok, bound} -> bound
+      {:error, _} -> Repo.rollback(:invalid_credentials)
+    end
+  end
+
+  defp bind_location!(_, _), do: Repo.rollback(:invalid_credentials)
 
   defp record_enrollment!(%Daemon{enrolled_at: %DateTime{}} = daemon, _now), do: daemon
 
