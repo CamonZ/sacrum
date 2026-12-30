@@ -176,6 +176,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Effects do
          {:ok, action, execution} <-
            ExecutionDispatcher.reserve(task, step, data.task_run, data.pending_handoff,
              reuse_active: true,
+             slot_id: data.slot_id,
              session: data.pending_session
            ),
          {:ok, current} <- ExecutionEvents.subscribe_current(execution.id) do

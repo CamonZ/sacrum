@@ -967,9 +967,43 @@ On `createTask` and `updateTask`, `pinnedLocationId` requests an enrolled
 location owned by the caller. A null pin selects automatic placement.
 Omitting the field on update preserves the request. The optional
 `placementRequirements` list replaces the requested capability names when
-provided. Use an empty list to clear it. Capability matching belongs to
-SAC-667. Until that scheduler is deployed, clients should leave requirements
-empty if execution depends on them.
+provided. Use an empty list to clear it. Matching is opt-in per project.
+
+### Capability-aware admission
+
+Deploy the additive migration and Sacrum first. Existing projects default to
+`requireCapabilities: false`, preserving connected UUID order and the existing
+`requireLocations` policy. After upgrading peers and reconciling checkouts,
+set `requireCapabilities: true` with `updateProject`. This requires enabled,
+fresh, ready membership even when `requireLocations` is false.
+
+Send the OS and a capability snapshot on the authenticated daemon channel.
+For example,
+
+```json
+{"version":1,"os":"macos","capabilities":{"tools":{"xcode":true},"providers":{"openai":true},"draining":false}}
+```
+
+Use lowercase names in the bounded boolean maps for tools, providers and
+harnesses. A supplied capability object replaces the previous snapshot.
+An omitted object on heartbeat retains it. Set `draining` to true in the
+snapshot to stop new dispatches. A location needs a live connection, an
+online heartbeat and healthy capabilities. Missing or false readiness fails
+closed. Use requirements such as `os:macos`, `tool:xcode`, `provider:openai`
+or `harness:codex`. Plain names also match. Xcode requires macOS or Darwin
+and a ready tool. A configured current-step provider is required automatically.
+
+Automatic selection prefers fewer occupied slots, breaking ties by daemon ID.
+The execution pool serializes concurrent grants. A queue assignment does
+not reserve capacity. Admission rechecks eligibility and delivery checks
+readiness again without charging the granted slot twice.
+
+To roll back, disable `requireCapabilities` and retain `requireLocations`
+if membership must remain mandatory. Neither toggle moves workspaces or
+releases held slots. Drain capability-dependent work before reverting to a
+server that cannot enforce the policy. Keep the additive column installed.
+
+### Workspace ownership
 
 The request does not assign a workspace. Queueing preserves an existing
 owner and applies the project readiness policy. A pin cannot fall back to
