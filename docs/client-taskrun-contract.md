@@ -370,7 +370,7 @@ matching finished runs of open tasks that the filter hid (zero with
 task id prefix or a task title substring. History entries expose a scalar-only `taskRun` snapshot; association fields,
 `workspace`, and `maxConcurrency` are unavailable, keeping query count fixed.
 
-Apply `task_run_changed` events to cached pages and reload loaded pages after a
+Apply `task_run_created` and `task_run_updated` events to cached pages and reload loaded pages after a
 websocket reconnect rather than refetching per task.
 
 ### Bounded Execution-First & Single-Run Log History
@@ -1022,3 +1022,55 @@ For application rollback, pause new placement requests and drain opted-in
 runs before reverting the server. Leave the columns installed. An older
 server preserves stored fields but cannot enforce pins or record new
 snapshots. Reverting the migration discards requests and execution identities.
+
+### Observing runs from another location
+
+Deploy Sacrum first. Join the authorized `project:<project_id>` channel
+with `{"run_projection":2}` to opt in. Only `task_created`, `task_updated`,
+`task_run_created` and `task_run_updated` change to `schema_version: 2`.
+They carry one additional `placement` object, null if the row disappeared.
+Task events include `pinned_location_id` and `placement_requirements`.
+Run events also include `actual_location_id`, `actual_daemon_id` and
+`checkout`. Placement is read at delivery. The request belongs to the
+current task, while actual IDs belong to the attempt. All other events,
+including logs and artifact links, retain their existing formats.
+
+After joining, buffer events and reload the visible pages from the start.
+
+```graphql
+query Observe($project: Uuid4!, $run: Uuid4!) {
+  projectRunHistory(projectId: $project, includeCompleted: true) {
+    entries {
+      task { id }
+      request { pinnedLocationId placementRequirements }
+      taskRun { id updatedAt status actualLocationId actualDaemonId }
+      checkout { locationId enabled generation ready revision sequence reportedAt }
+    }
+    hasMore
+  }
+  taskRun(id: $run) {
+    id status updatedAt
+    artifactLinks { id artifactId subjectType subjectId logicalName }
+  }
+}
+```
+
+Checkout describes the current report for the actual location, falling
+back to the current pin only when the actual location is unknown. A missing
+membership returns null. Never infer historical placement from the pin.
+The channel uses the same checkout fields in snake case. Check enabled
+state and report age (five-minute freshness window). Refresh
+`Project.locations` for independent report changes between run events.
+Compare sequence numbers only within a generation.
+
+Reload execution and log pages as described above. Replace the run's
+attachment set, including step links, and fetch artifact bodies by ID on
+demand. Merge buffered updates by row ID, ignoring older versions. For
+ambiguous ordering or a concurrent delete, refetch the affected snapshot.
+Use the session-log item rules above for transient deltas. There is no
+replay offset or exactly-once transport guarantee. Keep pagination cursors
+from fetched pages separate from the live cache.
+
+To roll back, rejoin without the option and omit the new GraphQL fields
+before reverting Sacrum. An older server may return version 1 even when
+the option was sent. No data migration or local checkout is required.

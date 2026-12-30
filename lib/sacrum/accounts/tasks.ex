@@ -24,6 +24,8 @@ defmodule Sacrum.Accounts.Tasks do
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
   alias Sacrum.Tasks.Placement
 
+  defdelegate placement_request(user_id, project_id, task_id), to: TasksRepo
+
   @dependency_scope_constraints [
     "task_dependencies_task_scope_fkey",
     "task_dependencies_depends_on_scope_fkey"

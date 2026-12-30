@@ -7,7 +7,17 @@ defmodule Sacrum.Repo.TaskRuns do
 
   import Ecto.Query
   alias Sacrum.Repo
-  alias Sacrum.Repo.Schemas.{Daemon, SessionLog, StepExecution, Task, TaskRun, Workflow}
+
+  alias Sacrum.Repo.Schemas.{
+    Daemon,
+    ProjectLocation,
+    SessionLog,
+    StepExecution,
+    Task,
+    TaskRun,
+    Workflow
+  }
+
   alias Sacrum.Repo.TaskHierarchy
   alias Sacrum.TaskRuns.LogHistory
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
@@ -28,7 +38,12 @@ defmodule Sacrum.Repo.TaskRuns do
           completed_at: DateTime.t() | nil
         }
 
-  @type history_entry :: %{task_run: TaskRun.t(), task: history_task()}
+  @type history_entry :: %{
+          task_run: TaskRun.t(),
+          task: history_task(),
+          request: %{pinned_location_id: String.t() | nil, placement_requirements: [String.t()]},
+          checkout: ProjectLocation.t() | nil
+        }
 
   @type log_history_execution :: %{
           id: String.t(),
@@ -781,8 +796,11 @@ defmodule Sacrum.Repo.TaskRuns do
     |> history_after(cursor)
     |> order_by([tr], desc: tr.updated_at, desc: tr.id)
     |> limit(^limit)
-    |> select([tr, t, w], %{
+    |> with_checkout()
+    |> select([tr, t, w, m], %{
+      checkout: m,
       task_run: tr,
+      request: map(t, [:pinned_location_id, :placement_requirements]),
       task: %{
         id: t.id,
         title: t.title,
@@ -811,6 +829,52 @@ defmodule Sacrum.Repo.TaskRuns do
     |> select([tr], count(tr.id))
     |> Repo.one()
   end
+
+  # One membership per project/location, so this cannot multiply cursor rows.
+  defp with_checkout(query) do
+    from [tr, t] in query,
+      left_join: m in ProjectLocation,
+      on:
+        m.user_id == tr.user_id and m.project_id == tr.project_id and
+          m.location_id == coalesce(tr.actual_location_id, t.pinned_location_id)
+  end
+
+  @spec observation(binary(), binary(), binary()) :: map() | nil
+  def observation(user_id, project_id, run_id) do
+    TaskRun
+    |> join(:inner, [tr], t in Task,
+      on: t.id == tr.task_id and t.user_id == tr.user_id and t.project_id == tr.project_id
+    )
+    |> where([tr], tr.user_id == ^user_id and tr.project_id == ^project_id and tr.id == ^run_id)
+    |> with_checkout()
+    |> select([tr, t, m], %{
+      pinned_location_id: t.pinned_location_id,
+      placement_requirements: t.placement_requirements,
+      actual_location_id: tr.actual_location_id,
+      actual_daemon_id: tr.actual_daemon_id,
+      checkout: m
+    })
+    |> Repo.one()
+    |> project_checkout()
+  end
+
+  defp project_checkout(%{checkout: %ProjectLocation{} = membership} = observation) do
+    %{
+      observation
+      | checkout:
+          Map.take(membership, [
+            :location_id,
+            :enabled,
+            :generation,
+            :sequence,
+            :reported_at,
+            :ready,
+            :revision
+          ])
+    }
+  end
+
+  defp project_checkout(observation), do: observation
 
   defp history_query(user_id, project_id, search) do
     query =

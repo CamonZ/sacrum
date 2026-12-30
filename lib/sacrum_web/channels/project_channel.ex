@@ -3,7 +3,7 @@ defmodule SacrumWeb.ProjectChannel do
 
   import Ecto.Query, only: [from: 2]
 
-  alias Sacrum.Accounts.Projects
+  alias Sacrum.Accounts.{Projects, TaskRuns, Tasks}
   alias Sacrum.Realtime.ProjectChannelCdcContract
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{ArtifactLinkMetadata, ChatCatalogEntry, Project, Task, WorkflowStep}
@@ -42,7 +42,11 @@ defmodule SacrumWeb.ProjectChannel do
           Sacrum.DaemonRegistry.register_daemon(project_id)
         end
 
-        {:ok, socket |> assign(:project, project) |> assign(:client_type, client_type)}
+        {:ok,
+         socket
+         |> assign(:project, project)
+         |> assign(:client_type, client_type)
+         |> assign(:observe_runs, params["run_projection"] == 2)}
 
       {:error, :not_found} ->
         {:error, %{reason: "not found"}}
@@ -68,11 +72,33 @@ defmodule SacrumWeb.ProjectChannel do
   @impl true
   def handle_out(event, payload, socket) do
     if should_push?(socket.assigns.client_type, event) do
-      push(socket, event, payload)
+      push(socket, event, observer_payload(socket.assigns, event, payload))
     end
 
     {:noreply, socket}
   end
+
+  defp observer_payload(
+         %{observe_runs: true, current_user: user, project: project},
+         event,
+         payload
+       )
+       when event in ["task_run_created", "task_run_updated"] do
+    observation = TaskRuns.observation(user.id, project.id, payload.id)
+    Map.merge(payload, %{schema_version: 2, placement: observation})
+  end
+
+  defp observer_payload(
+         %{observe_runs: true, current_user: user, project: project},
+         event,
+         payload
+       )
+       when event in ["task_created", "task_updated"] do
+    request = Tasks.placement_request(user.id, project.id, payload.id)
+    Map.merge(payload, %{schema_version: 2, placement: request})
+  end
+
+  defp observer_payload(_, _, payload), do: payload
 
   defp should_push?(client_type, event) do
     case client_type do

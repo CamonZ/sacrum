@@ -23,6 +23,15 @@ defmodule Sacrum.Repo.Tasks do
   alias Sacrum.Repo.UuidPrefixResolver
   alias Sacrum.Tasks.Placement
 
+  @spec placement_request(binary(), binary(), binary()) :: map() | nil
+  def placement_request(user_id, project_id, task_id) do
+    Repo.one(
+      from t in Task,
+        where: t.user_id == ^user_id and t.project_id == ^project_id and t.id == ^task_id,
+        select: map(t, [:pinned_location_id, :placement_requirements])
+    )
+  end
+
   @doc "Loads the task associations used to build a prompt context."
   @spec preload_for_rendering(Task.t()) :: Task.t()
   def preload_for_rendering(task) do
