@@ -13,6 +13,7 @@ defmodule Sacrum.Tasks.Placement do
   alias Sacrum.Repo.ProjectLocations
   alias Sacrum.Repo.Schemas.{Daemon, Task, TaskRun, TaskWorkspace}
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
+  alias Sacrum.Tasks.LocationAdmission
 
   @type workspace_attrs :: map() | nil
   @type placement_update :: %{task: Task.t(), workspace: TaskWorkspace.t() | nil | :not_set}
@@ -348,21 +349,28 @@ defmodule Sacrum.Tasks.Placement do
   end
 
   @doc "Rechecks the project policy for assigned workspaces, including legacy assignments."
-  @spec execution_daemon(Task.t(), binary()) :: {:ok, Daemon.t()} | {:error, atom()}
-  def execution_daemon(_, nil), do: {:error, :workspace_required}
+  @spec execution_daemon(Task.t(), binary() | nil, :admission | :reserved) ::
+          {:ok, Daemon.t()} | {:error, atom()}
+  def execution_daemon(task, daemon_id, phase \\ :admission)
+  def execution_daemon(_, nil, _), do: {:error, :workspace_required}
 
-  def execution_daemon(task, daemon_id) do
+  def execution_daemon(task, daemon_id, phase) do
     query = from d in Daemon, where: d.id == ^daemon_id and d.user_id == ^task.user_id
 
     case Repo.one(eligible(query, task)) do
-      %Daemon{status: "active"} = daemon -> {:ok, daemon}
-      %Daemon{} -> {:error, :daemon_not_enrolled}
-      nil -> {:error, :daemon_not_found}
+      {%Daemon{status: "active"}, _, _} = candidate ->
+        LocationAdmission.choose([candidate], task, phase)
+
+      {%Daemon{}, _, _} ->
+        {:error, :daemon_not_enrolled}
+
+      nil ->
+        {:error, :daemon_not_found}
     end
   end
 
   defp eligible(query, task) do
-    query = ProjectLocations.eligible(query, task.project_id)
+    query = ProjectLocations.candidates(query, task.project_id)
 
     case task.pinned_location_id do
       nil -> query
@@ -382,13 +390,9 @@ defmodule Sacrum.Tasks.Placement do
             d.user_id == ^user_id and
               d.status == "active" and
               d.id in ^connected_daemon_ids,
-          order_by: [asc: d.id],
-          limit: 1
+          order_by: [asc: d.id]
 
-      case Repo.one(eligible(query, task)) do
-        %Daemon{} = daemon -> {:ok, daemon}
-        nil -> {:error, :daemon_unavailable}
-      end
+      query |> eligible(task) |> Repo.all() |> LocationAdmission.choose(task, :admission)
     end
   end
 

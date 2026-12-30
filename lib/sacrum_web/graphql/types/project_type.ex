@@ -20,6 +20,7 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
   end
 
   object :project do
+    field :require_capabilities, non_null(:boolean)
     field :require_locations, non_null(:boolean)
 
     field :locations, non_null(list_of(non_null(:project_location))) do
@@ -113,6 +114,7 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
     end
 
     field :update_project, :project do
+      arg(:require_capabilities, :boolean)
       arg(:require_locations, :boolean)
       arg(:id, non_null(:uuid4))
       arg(:name, :string)

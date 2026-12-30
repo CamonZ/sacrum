@@ -105,7 +105,13 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
   defp commit_visit(task, step, locked, prepared, opts) do
     with {:ok, changeset} <- prepared,
          {:ok, current_task} <- validate_current_visit(task, step, opts),
-         :ok <- Root.validate_dependencies(locked) do
+         :ok <- Root.validate_dependencies(locked),
+         {:ok, _} <-
+           Placement.execution_daemon(
+             current_task,
+             Task.workspace_daemon(current_task),
+             if(opts[:slot_id], do: :reserved, else: :admission)
+           ) do
       commit_dispatch(
         current_task,
         locked,
@@ -348,7 +354,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
         "task=#{task.id} task_run=#{task_run.id} step_type=#{step.step_type}"
     )
 
-    with {:ok, _} <- Placement.execution_daemon(task, Task.workspace_daemon(task)),
+    with {:ok, _} <- Placement.execution_daemon(task, Task.workspace_daemon(task), :reserved),
          :ok <-
            CommandBroadcaster.broadcast_run_step(
              %{execution: execution, step: step, task: task},

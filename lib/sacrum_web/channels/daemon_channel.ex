@@ -77,7 +77,7 @@ defmodule SacrumWeb.DaemonChannel do
           %{
             accepted: true,
             report_version: telemetry.report_version
-          }}, socket}
+          }}, retry_deferred(socket)}
 
       {:error, :invalid_report} ->
         {:reply, {:error, %{reason: "invalid_report"}}, socket}
@@ -90,8 +90,18 @@ defmodule SacrumWeb.DaemonChannel do
   @impl true
   def handle_in(event, payload, socket) when event in ["project_locations", "checkout_report"] do
     case DaemonsRepo.revalidate_access(socket.assigns.daemon_id, socket.assigns.credential_id) do
-      {:ok, daemon, _} -> {:reply, reconcile(event, payload, daemon), socket}
-      {:error, _} -> {:stop, :shutdown, socket}
+      {:ok, daemon, _} ->
+        result = reconcile(event, payload, daemon)
+
+        socket =
+          if match?({:ok, _}, result) and event == "checkout_report",
+            do: retry_deferred(socket),
+            else: socket
+
+        {:reply, result, socket}
+
+      {:error, _} ->
+        {:stop, :shutdown, socket}
     end
   end
 
@@ -106,16 +116,7 @@ defmodule SacrumWeb.DaemonChannel do
   def handle_info(:recover_dispatch, socket) do
     case revalidate(socket) do
       :ok ->
-        for command <-
-              StepExecutions.pending_run_steps(
-                socket.assigns.user_id,
-                socket.assigns.daemon_id
-              ),
-            {:ok, _} <- [Placement.execution_daemon(command.task, socket.assigns.daemon_id)] do
-          CommandBroadcaster.broadcast_run_step(command, socket.assigns.daemon_id)
-        end
-
-        {:noreply, socket}
+        {:noreply, recover(socket, :all)}
 
       :invalid ->
         {:stop, :shutdown, socket}
@@ -173,6 +174,28 @@ defmodule SacrumWeb.DaemonChannel do
 
       {:error, :already_connected} ->
         {:error, %{reason: "already_connected"}}
+    end
+  end
+
+  defp retry_deferred(%{assigns: %{deferred: [_ | _] = ids}} = socket), do: recover(socket, ids)
+  defp retry_deferred(socket), do: socket
+
+  defp recover(socket, ids) do
+    daemon_id = socket.assigns.daemon_id
+    pending = StepExecutions.pending_run_steps(socket.assigns.user_id, daemon_id)
+
+    deferred =
+      for command <- pending,
+          ids == :all or command.execution.id in ids,
+          {:error, _} <- [recover_command(command, daemon_id)],
+          do: command.execution.id
+
+    assign(socket, :deferred, deferred)
+  end
+
+  defp recover_command(command, daemon_id) do
+    with {:ok, _} <- Placement.execution_daemon(command.task, daemon_id, :reserved) do
+      CommandBroadcaster.broadcast_run_step(command, daemon_id)
     end
   end
 

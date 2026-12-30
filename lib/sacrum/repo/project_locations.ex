@@ -116,8 +116,8 @@ defmodule Sacrum.Repo.ProjectLocations do
     end
   end
 
-  @spec eligible(Ecto.Query.t(), binary()) :: Ecto.Query.t()
-  def eligible(query, project_id) do
+  @spec candidates(Ecto.Query.t(), binary()) :: Ecto.Query.t()
+  def candidates(query, project_id) do
     cutoff = DateTime.add(DateTime.utc_now(), -@fresh_seconds)
 
     from d in query,
@@ -125,6 +125,9 @@ defmodule Sacrum.Repo.ProjectLocations do
       on: p.user_id == d.user_id and p.id == ^project_id,
       left_join: m in ProjectLocation,
       on: m.project_id == p.id and m.location_id == d.location_id,
-      where: not p.require_locations or (m.enabled and m.ready and m.reported_at > ^cutoff)
+      where:
+        p.require_capabilities or not p.require_locations or
+          (m.enabled and m.ready and m.reported_at > ^cutoff),
+      select: {d, p.require_capabilities, m.enabled and m.ready and m.reported_at > ^cutoff}
   end
 end

@@ -139,12 +139,17 @@ defmodule Sacrum.Repo.Schemas.DaemonReport do
   defp normalize_capabilities(nil), do: {:ok, nil}
 
   defp normalize_capabilities(capabilities) when is_map(capabilities) do
-    with {:ok, providers} <- parse_group(Map.get(capabilities, "providers")),
+    with drain when is_boolean(drain) <- Map.get(capabilities, "draining", false),
+         {:ok, tools} <- parse_group(Map.get(capabilities, "tools")),
+         {:ok, providers} <- parse_group(Map.get(capabilities, "providers")),
          {:ok, harnesses} <- parse_group(Map.get(capabilities, "harnesses")) do
-      result = %{}
+      result = Map.take(capabilities, ["draining"])
+      result = if tools, do: Map.put(result, "tools", tools), else: result
       result = if providers, do: Map.put(result, "providers", providers), else: result
       result = if harnesses, do: Map.put(result, "harnesses", harnesses), else: result
-      if result == %{}, do: {:ok, nil}, else: {:ok, result}
+      {:ok, result}
+    else
+      _ -> {:error, :invalid_report}
     end
   end
 

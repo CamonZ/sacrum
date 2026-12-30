@@ -784,6 +784,19 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
       end
     end
 
+    @location_errors %{
+      checkout_not_ready: "Enable the project location and report a fresh, ready checkout",
+      location_offline: "Reconnect the daemon and send a fresh report",
+      location_draining: "Stop draining the location before scheduling new work",
+      location_saturated: "Wait for a free execution slot or increase the daemon limit",
+      location_degraded: "Report healthy capabilities before scheduling work",
+      missing_capability:
+        "Check the location OS, tools, harnesses and inference providers against the task requirements"
+    }
+
+    defp schedule_task_error(_, _, reason) when is_map_key(@location_errors, reason),
+      do: {:error, Map.fetch!(@location_errors, reason)}
+
     defp schedule_task_error(_operation, _task_id, :blocked),
       do: {:error, "Task has incomplete blockers"}
 
