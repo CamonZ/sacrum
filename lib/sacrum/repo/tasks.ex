@@ -330,7 +330,8 @@ defmodule Sacrum.Repo.Tasks do
   end
 
   defp do_insert(%Task{} = task, project_id, user_id, attrs) do
-    with :ok <- validate_workspace_owner(user_id, attrs),
+    with :ok <- Placement.validate_request(task, attrs),
+         :ok <- validate_workspace_owner(user_id, attrs),
          {:ok, prepared_attrs} <- prepare_workflow_attrs(attrs, project_id, user_id) do
       case task |> Task.create_changeset(prepared_attrs) |> insert() do
         {:ok, task} ->

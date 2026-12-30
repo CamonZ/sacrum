@@ -53,6 +53,9 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
     field :inserted_at, :datetime
     field :updated_at, :datetime
 
+    field :actual_location_id, :uuid4
+    field :actual_daemon_id, :uuid4
+
     field :workspace, :task_workspace do
       resolve(fn task_run, _args, %{context: %{current_user: user}} ->
         case Accounts.Tasks.find(user.id, task_run.task_id) do

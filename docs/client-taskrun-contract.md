@@ -959,3 +959,32 @@ Clients should pass these behavioral checks:
   history while Run stays enabled when the task is otherwise runnable.
 - A waiting `human_input` run renders as a blocking gate resolved by attaching its configured artifact.
 - WebSocket `task_run_updated` updates the row without requiring a full task refetch.
+
+## Ticket placement and execution identity
+
+Deploy the additive Sacrum migration and server before upgrading clients.
+On `createTask` and `updateTask`, `pinnedLocationId` requests an enrolled
+location owned by the caller. A null pin selects automatic placement.
+Omitting the field on update preserves the request. The optional
+`placementRequirements` list replaces the requested capability names when
+provided. Use an empty list to clear it. Capability matching belongs to
+SAC-667. Until that scheduler is deployed, clients should leave requirements
+empty if execution depends on them.
+
+The request does not assign a workspace. Queueing preserves an existing
+owner and applies the project readiness policy. A pin cannot fall back to
+another location. To move, send `clearWorkspace: true` on `updateTask` with
+the new pin (or null for automatic selection). This releases the assignment
+and clears the stored path without deleting files. Supply any new path
+separately. Active runs block owner and policy changes. Same-owner path
+updates remain available.
+
+Read `TaskRun.actualLocationId` and `actualDaemonId` for the attempt's
+resolved identity. Root runs record it at assignment and children at
+admission. Unknown historical identities and unbound locations are null.
+The legacy `workspace` field still describes the current task workspace.
+
+For application rollback, pause new placement requests and drain opted-in
+runs before reverting the server. Leave the columns installed. An older
+server preserves stored fields but cannot enforce pins or record new
+snapshots. Reverting the migration discards requests and execution identities.

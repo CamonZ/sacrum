@@ -25,6 +25,8 @@ defmodule Sacrum.Repo.Schemas.TaskRun do
   )a
 
   schema "task_runs" do
+    field :actual_location_id, :binary_id
+    field :actual_daemon_id, :binary_id
     field :status, Ecto.Enum, values: @statuses, default: :executing
     field :max_concurrency, :integer
     field :started_at, :utc_datetime_usec

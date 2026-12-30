@@ -22,6 +22,8 @@ defmodule Sacrum.Repo.Schemas.Task do
     :level,
     :priority,
     :tags,
+    :pinned_location_id,
+    :placement_requirements,
     :parent_id,
     :workflow_id,
     :current_step_id
@@ -32,6 +34,8 @@ defmodule Sacrum.Repo.Schemas.Task do
     :level,
     :priority,
     :tags,
+    :pinned_location_id,
+    :placement_requirements,
     :parent_id,
     :started_at,
     :completed_at,
@@ -54,6 +58,8 @@ defmodule Sacrum.Repo.Schemas.Task do
     # `workspace.worktree_path` after reads and is translated back into the
     # embed by the changesets; it is never persisted independently.
     field :worktree, :string, virtual: true
+    field :pinned_location_id, :binary_id
+    field :placement_requirements, {:array, :string}, default: []
     field :workspace_daemon_id, :binary_id, read_after_writes: true
     embeds_one :workspace, TaskWorkspace, on_replace: :delete
     field :archived, :boolean, default: false
@@ -100,6 +106,7 @@ defmodule Sacrum.Repo.Schemas.Task do
     |> validate_required([:title])
     |> validate_inclusion(:level, @valid_levels)
     |> validate_inclusion(:priority, @valid_priorities)
+    |> validate_requirements()
     |> cast_embed(:workspace, with: &TaskWorkspace.changeset/2)
     |> cast_assoc(:sections,
       with: fn section, section_attrs ->
@@ -130,6 +137,7 @@ defmodule Sacrum.Repo.Schemas.Task do
     |> validate_required([:title])
     |> validate_inclusion(:level, @valid_levels)
     |> validate_inclusion(:priority, @valid_priorities)
+    |> validate_requirements()
     |> cast_embed(:workspace, with: &TaskWorkspace.changeset/2)
     |> cast_assoc(:sections,
       with: fn section, section_attrs ->
@@ -223,6 +231,16 @@ defmodule Sacrum.Repo.Schemas.Task do
   def workspace_daemon(%TaskWorkspace{daemon_id: daemon_id}), do: daemon_id
   def workspace_daemon(%{daemon_id: daemon_id}), do: daemon_id
   def workspace_daemon(_), do: nil
+
+  defp validate_requirements(changeset) do
+    changeset
+    |> validate_required(:placement_requirements)
+    |> validate_change(:placement_requirements, fn field, values ->
+      if Enum.all?(values, &(is_binary(&1) and String.trim(&1) != "")),
+        do: [],
+        else: [{field, "must contain nonblank requirements"}]
+    end)
+  end
 
   defp normalize_legacy_worktree(attrs, current_workspace) when is_map(attrs) do
     case legacy_worktree_attr(attrs) do

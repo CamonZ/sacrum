@@ -78,12 +78,14 @@ defmodule Sacrum.Tasks.Placement do
   @spec append_update(Multi.t(), atom(), Task.t(), map()) :: Multi.t()
   def append_update(multi, name, %Task{} = task, attrs) do
     case workspace_update_attrs(attrs) do
-      :not_set ->
+      :not_set
+      when not is_map_key(attrs, :pinned_location_id) and
+             not is_map_key(attrs, :placement_requirements) ->
         Multi.put(multi, name, %{task: task, workspace: :not_set})
 
       workspace_attrs ->
         Multi.run(multi, name, fn _repo, _changes ->
-          prepare_workspace_update_result(task, workspace_attrs)
+          prepare_workspace_update_result(task, workspace_attrs, attrs)
         end)
     end
   end
@@ -109,8 +111,8 @@ defmodule Sacrum.Tasks.Placement do
     end)
   end
 
-  defp prepare_workspace_update_result(task, workspace_attrs) do
-    case prepare_workspace_update(task, workspace_attrs) do
+  defp prepare_workspace_update_result(task, workspace_attrs, attrs) do
+    case prepare_workspace_update(task, workspace_attrs, attrs) do
       {:ok, locked_task, workspace} ->
         {:ok, %{task: locked_task, workspace: workspace}}
 
@@ -119,11 +121,16 @@ defmodule Sacrum.Tasks.Placement do
     end
   end
 
-  defp prepare_workspace_update(%Task{} = task, attrs) do
+  defp prepare_workspace_update(%Task{} = task, workspace_attrs, attrs) do
     task = lock_task!(task)
-    workspace = desired_workspace(task, attrs)
+
+    workspace =
+      if workspace_attrs == :not_set,
+        do: task.workspace,
+        else: desired_workspace(task, workspace_attrs)
 
     with :ok <- validate_mutation_state(task, workspace),
+         :ok <- validate_request(task, attrs),
          :ok <- validate_workspace_transition(task, workspace),
          {:ok, _daemon} <- validate_workspace_owner(task.user_id, workspace) do
       {:ok, task, workspace}
@@ -156,6 +163,74 @@ defmodule Sacrum.Tasks.Placement do
     end
   end
 
+  @doc "Validate a requested location independently of queue-time availability."
+  @spec validate_request(Task.t(), map()) :: :ok | {:error, atom()}
+  def validate_request(_, %{clear_workspace: true} = attrs)
+      when is_map_key(attrs, :workspace) or is_map_key(attrs, :worktree),
+      do: {:error, :invalid_workspace}
+
+  def validate_request(task, attrs) do
+    pin = Map.get(attrs, :pinned_location_id, task.pinned_location_id)
+
+    cond do
+      request_changed?(task, attrs, pin) and active_run?(task) ->
+        {:error, :workspace_locked}
+
+      is_nil(pin) and unowned_pinned_path?(task, attrs) ->
+        {:error, :worktree_decision_required}
+
+      is_nil(pin) ->
+        :ok
+
+      true ->
+        validate_pin(task, attrs, pin)
+    end
+  end
+
+  defp request_changed?(%Task{id: nil}, _, _), do: false
+
+  defp request_changed?(task, attrs, pin) do
+    pin != task.pinned_location_id or
+      Map.get(attrs, :placement_requirements, task.placement_requirements) !=
+        task.placement_requirements
+  end
+
+  defp unowned_pinned_path?(task, attrs) do
+    task.pinned_location_id != nil and Task.workspace_daemon(task) == nil and
+      Task.workspace_worktree(task) != nil and attrs[:clear_workspace] != true
+  end
+
+  defp validate_pin(task, attrs, pin) do
+    workspace =
+      case workspace_update_attrs(attrs) do
+        :not_set -> task.workspace
+        value -> desired_workspace(task, value)
+      end
+
+    with {:ok, id} <- cast_uuid(pin),
+         %Daemon{id: daemon_id} <-
+           Repo.get_by(Daemon, user_id: task.user_id, location_id: id, status: "active") do
+      cond do
+        is_nil(workspace) ->
+          :ok
+
+        Task.workspace_daemon(workspace) == daemon_id ->
+          :ok
+
+        is_nil(Task.workspace_daemon(workspace)) and
+            (is_nil(task.workspace) or task.pinned_location_id == id) ->
+          :ok
+
+        true ->
+          {:error, :worktree_decision_required}
+      end
+    else
+      _ -> {:error, :daemon_not_found}
+    end
+  end
+
+  defp workspace_update_attrs(%{clear_workspace: true}), do: nil
+
   defp workspace_update_attrs(attrs) do
     cond do
       Map.has_key?(attrs, :workspace) -> Map.get(attrs, :workspace)
@@ -164,14 +239,15 @@ defmodule Sacrum.Tasks.Placement do
     end
   end
 
-  defp validate_mutation_state(%Task{} = task, %TaskWorkspace{} = workspace) do
-    active_run? =
-      Repo.exists?(
-        from tr in TaskRun,
-          where: tr.task_id == ^task.id and tr.status in ^@active_statuses
-      )
+  defp active_run?(task) do
+    Repo.exists?(
+      from tr in TaskRun,
+        where: tr.task_id == ^task.id and tr.status in ^@active_statuses
+    )
+  end
 
-    if active_run? and Task.workspace_daemon(task) != Task.workspace_daemon(workspace) do
+  defp validate_mutation_state(%Task{} = task, %TaskWorkspace{} = workspace) do
+    if active_run?(task) and Task.workspace_daemon(task) != Task.workspace_daemon(workspace) do
       {:error, :workspace_locked}
     else
       :ok
@@ -278,14 +354,23 @@ defmodule Sacrum.Tasks.Placement do
   def execution_daemon(task, daemon_id) do
     query = from d in Daemon, where: d.id == ^daemon_id and d.user_id == ^task.user_id
 
-    case Repo.one(ProjectLocations.eligible(query, task.project_id)) do
+    case Repo.one(eligible(query, task)) do
       %Daemon{status: "active"} = daemon -> {:ok, daemon}
       %Daemon{} -> {:error, :daemon_not_enrolled}
       nil -> {:error, :daemon_not_found}
     end
   end
 
-  defp select_connected_daemon(%Task{user_id: user_id, project_id: project_id}) do
+  defp eligible(query, task) do
+    query = ProjectLocations.eligible(query, task.project_id)
+
+    case task.pinned_location_id do
+      nil -> query
+      pin -> where(query, [d], d.location_id == ^pin)
+    end
+  end
+
+  defp select_connected_daemon(%Task{user_id: user_id} = task) do
     connected_daemon_ids = Sacrum.DaemonConnectionRegistry.connected_daemon_ids()
 
     if connected_daemon_ids == [] do
@@ -300,7 +385,7 @@ defmodule Sacrum.Tasks.Placement do
           order_by: [asc: d.id],
           limit: 1
 
-      case Repo.one(ProjectLocations.eligible(query, project_id)) do
+      case Repo.one(eligible(query, task)) do
         %Daemon{} = daemon -> {:ok, daemon}
         nil -> {:error, :daemon_unavailable}
       end

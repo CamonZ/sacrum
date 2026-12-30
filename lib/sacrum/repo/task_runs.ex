@@ -7,7 +7,7 @@ defmodule Sacrum.Repo.TaskRuns do
 
   import Ecto.Query
   alias Sacrum.Repo
-  alias Sacrum.Repo.Schemas.{SessionLog, StepExecution, Task, TaskRun, Workflow}
+  alias Sacrum.Repo.Schemas.{Daemon, SessionLog, StepExecution, Task, TaskRun, Workflow}
   alias Sacrum.Repo.TaskHierarchy
   alias Sacrum.TaskRuns.LogHistory
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
@@ -126,13 +126,31 @@ defmodule Sacrum.Repo.TaskRuns do
   end
 
   defp insert_locked_result(user_id, project_id, task_id, attrs) do
+    daemon =
+      if attrs[:parent_task_run_id],
+        do: nil,
+        else: workspace_identity(user_id, project_id, task_id)
+
     changeset =
       TaskRun.create_changeset(
-        %TaskRun{user_id: user_id, project_id: project_id, task_id: task_id},
+        struct(
+          %TaskRun{user_id: user_id, project_id: project_id, task_id: task_id},
+          daemon || %{}
+        ),
         attrs
       )
 
     Repo.insert(changeset)
+  end
+
+  defp workspace_identity(user_id, project_id, task_id) do
+    Repo.one(
+      from t in Task,
+        join: d in Daemon,
+        on: d.id == t.workspace_daemon_id and d.user_id == t.user_id,
+        where: t.id == ^task_id and t.project_id == ^project_id and t.user_id == ^user_id,
+        select: %{actual_daemon_id: d.id, actual_location_id: d.location_id}
+    )
   end
 
   @spec fetch_locked(binary()) :: {:ok, TaskRun.t()} | {:error, :task_run_not_found}
