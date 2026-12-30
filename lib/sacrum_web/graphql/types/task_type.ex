@@ -60,6 +60,9 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
     field :started_at, :datetime
     field :completed_at, :datetime
 
+    field :pinned_location_id, :uuid4
+    field :placement_requirements, list_of(non_null(:string))
+
     field :workspace, :task_workspace do
       resolve(fn task, _args, _resolution ->
         {:ok, Task.workspace_payload(task)}
@@ -261,6 +264,8 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
       arg(:level, :string)
       arg(:priority, :string)
       arg(:tags, list_of(:string))
+      arg(:pinned_location_id, :uuid4)
+      arg(:placement_requirements, list_of(non_null(:string)))
       arg(:worktree, :string)
       arg(:parent_id, :uuid4)
       arg(:workflow_id, :uuid4)
@@ -284,7 +289,10 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
       arg(:rejection_reason, :string)
       arg(:started_at, :datetime)
       arg(:completed_at, :datetime)
+      arg(:pinned_location_id, :uuid4)
+      arg(:placement_requirements, list_of(non_null(:string)))
       arg(:worktree, :string)
+      arg(:clear_workspace, :boolean)
       arg(:archived, :boolean)
       arg(:parent_id, :uuid4)
       arg(:depends_on_ids, list_of(:uuid4))

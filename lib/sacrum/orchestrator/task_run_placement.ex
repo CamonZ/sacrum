@@ -39,7 +39,8 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
          daemon_id when is_binary(daemon_id) <- Task.workspace_daemon(root_task),
          {:ok, %Daemon{} = daemon} <-
            Placement.execution_daemon(task, daemon_id),
-         {:ok, placed_task} <- place_on_root_daemon(task, daemon_id) do
+         {:ok, placed_task} <- place_on_root_daemon(task, daemon_id),
+         :ok <- record_location(task_run, daemon) do
       options = [daemon_id: daemon.id, daemon_max_concurrency: daemon.max_concurrency]
       {:ok, {placed_task, options ++ concurrency_scope(root_run)}}
     else
@@ -49,6 +50,26 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
   end
 
   defp place(_task, _task_run), do: {:error, :root_task_run_not_found}
+
+  defp record_location(%TaskRun{actual_daemon_id: id}, %Daemon{id: id}), do: :ok
+
+  defp record_location(run, daemon) do
+    query =
+      from r in TaskRun,
+        where: r.id == ^run.id and r.task_id == ^run.task_id and r.user_id == ^daemon.user_id
+
+    case Repo.update_all(where(query, [r], is_nil(r.actual_daemon_id)),
+           set: [actual_daemon_id: daemon.id, actual_location_id: daemon.location_id]
+         ) do
+      {1, _} ->
+        :ok
+
+      {0, _} ->
+        if Repo.exists?(where(query, [r], r.actual_daemon_id == ^daemon.id)),
+          do: :ok,
+          else: {:error, :workspace_locked}
+    end
+  end
 
   defp root_run(%TaskRun{root_task_run_id: nil} = run), do: {:ok, run}
 
@@ -114,7 +135,7 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
             root_run.project_id == ^execution.project_id and
             root_task.user_id == ^execution.user_id and
             root_task.project_id == ^execution.project_id,
-        select: root_task.workspace_daemon_id
+        select: coalesce(run.actual_daemon_id, root_task.workspace_daemon_id)
 
     daemon_result(Repo.one(query))
   end
