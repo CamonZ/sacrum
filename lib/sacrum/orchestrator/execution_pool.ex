@@ -2,8 +2,8 @@ defmodule Sacrum.Orchestrator.ExecutionPool do
   @moduledoc """
   Coordinates in-memory step admission and task-run placement.
 
-  Every task-run tree is pinned to one assigned daemon for the lifetime of the
-  coordinator. Active steps consume temporary slots from that daemon. The
+  Legacy groups bind to their first daemon. Distributed trees omit that binding
+  and share a root limit across independently charged daemon slots. The
   coordinator has no fleet-wide capacity limit.
   """
 

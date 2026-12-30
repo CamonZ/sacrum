@@ -80,9 +80,10 @@ registration token authorizes neither.
 
 `maxConcurrency` is an optional positive integer controlling the daemon's
 in-memory step-admission budget. A `null` value leaves the daemon unlimited
-from its own configuration perspective. The orchestration coordinator pins a
-task-run tree to its assigned daemon, and each active step temporarily consumes
-one slot from that daemon. Waiting human-input and child steps release their
+from its own configuration perspective. By default each tree uses one daemon.
+With [distributed tickets](client-taskrun-contract.md#distributed-tickets),
+each active step consumes one slot on its ticket's daemon. The root concurrency
+limit still applies across all daemons. Waiting human-input and child steps release their
 active slot while retaining the task-tree placement. Accepted work on one
 daemon does not consume capacity on another daemon. Owners can set or clear the value with
 `setDaemonMaxConcurrency(id:, maxConcurrency:)` and

@@ -105,6 +105,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
   defp commit_visit(task, step, locked, prepared, opts) do
     with {:ok, changeset} <- prepared,
          {:ok, current_task} <- validate_current_visit(task, step, opts),
+         :ok <- validate_owner(current_task, locked),
          :ok <- Root.validate_dependencies(locked),
          {:ok, _} <-
            Placement.execution_daemon(
@@ -143,6 +144,16 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
     if current && (!opts[:reuse_active] || current.current_step_id == step.id),
       do: {:ok, current},
       else: {:error, :stale_dispatch}
+  end
+
+  defp validate_owner(_, %TaskRun{actual_daemon_id: nil}), do: :ok
+
+  defp validate_owner(task, run) do
+    case Task.workspace_daemon(task) do
+      nil -> {:error, :workspace_required}
+      id when id == run.actual_daemon_id -> :ok
+      _ -> {:error, :workspace_locked}
+    end
   end
 
   defp dispatch_action(cursor, step_id, snapshot, opts) do
@@ -354,7 +365,8 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
         "task=#{task.id} task_run=#{task_run.id} step_type=#{step.step_type}"
     )
 
-    with {:ok, _} <- Placement.execution_daemon(task, Task.workspace_daemon(task), :reserved),
+    with :ok <- validate_owner(task, task_run),
+         {:ok, _} <- Placement.execution_daemon(task, Task.workspace_daemon(task), :reserved),
          :ok <-
            CommandBroadcaster.broadcast_run_step(
              %{execution: execution, step: step, task: task},

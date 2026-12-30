@@ -27,7 +27,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Bootstrap do
           data = %FSMData{
             user_id: user_id,
             task: placed_task,
-            task_run: task_run,
+            task_run: %{task_run | actual_daemon_id: daemon_id},
             task_run_id: task_run_id,
             concurrency_scope: concurrency_scope,
             daemon_id: daemon_id,
@@ -63,13 +63,13 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Bootstrap do
   end
 
   defp concurrency_scope(options) do
-    case Keyword.get(options, :task_group_id) do
-      id when is_binary(id) ->
-        %{id: id, max_concurrency: Keyword.get(options, :max_concurrency)}
+    group = Keyword.fetch!(options, :task_group_id)
 
-      _ ->
-        nil
-    end
+    %{
+      id: options[:root_task_run_id] || group,
+      task_group_id: group,
+      max_concurrency: options[:max_concurrency]
+    }
   end
 
   defp current_execution(%TaskRun{id: run_id, latest_step_execution_id: execution_id}, step_id)

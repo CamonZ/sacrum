@@ -68,6 +68,7 @@ defmodule Sacrum.Repo.StepExecutions do
         on: r.latest_step_execution_id == e.id and r.id == e.task_run_id,
         join: t in assoc(e, :task),
         join: s in assoc(e, :step),
+        where: is_nil(r.actual_daemon_id) or r.actual_daemon_id == ^daemon_id,
         where: r.status == :executing and r.user_id == ^user_id and r.task_id == t.id,
         where:
           e.user_id == ^user_id and t.user_id == ^user_id and t.workspace_daemon_id == ^daemon_id,

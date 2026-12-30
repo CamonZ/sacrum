@@ -378,7 +378,9 @@ defmodule Sacrum.Tasks.Placement do
     end
   end
 
-  defp select_connected_daemon(%Task{user_id: user_id} = task) do
+  @doc "Selects an eligible owner for an unassigned task under its placement lock."
+  @spec select_connected_daemon(Task.t()) :: {:ok, Daemon.t()} | {:error, atom()}
+  def select_connected_daemon(%Task{user_id: user_id} = task) do
     connected_daemon_ids = Sacrum.DaemonConnectionRegistry.connected_daemon_ids()
 
     if connected_daemon_ids == [] do
