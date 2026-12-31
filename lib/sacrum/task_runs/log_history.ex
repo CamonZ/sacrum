@@ -105,23 +105,20 @@ defmodule Sacrum.TaskRuns.LogHistory do
     })
   end
 
+  @spec encode_run_cursor(item_cursor()) :: String.t()
+  def encode_run_cursor(item), do: encode_item_cursor(item, "run")
+
   @spec encode_execution_cursor(item_cursor()) :: String.t()
-  def encode_execution_cursor(%{inserted_at: %DateTime{} = inserted_at, id: id})
-      when is_binary(id) do
-    encode_token(%{
-      "v" => @cursor_version,
-      "k" => "exec",
-      "t" => DateTime.to_iso8601(inserted_at),
-      "i" => id
-    })
-  end
+  def encode_execution_cursor(item), do: encode_item_cursor(item, "exec")
 
   @spec encode_log_cursor(item_cursor()) :: String.t()
-  def encode_log_cursor(%{inserted_at: %DateTime{} = inserted_at, id: id})
-      when is_binary(id) do
+  def encode_log_cursor(item), do: encode_item_cursor(item, "log")
+
+  defp encode_item_cursor(%{inserted_at: %DateTime{} = inserted_at, id: id}, kind)
+       when is_binary(id) do
     encode_token(%{
       "v" => @cursor_version,
-      "k" => "log",
+      "k" => kind,
       "t" => DateTime.to_iso8601(inserted_at),
       "i" => id
     })
@@ -146,21 +143,20 @@ defmodule Sacrum.TaskRuns.LogHistory do
     end
   end
 
-  @spec decode_execution_cursor(term()) :: {:ok, item_cursor() | nil} | {:error, :invalid_cursor}
-  def decode_execution_cursor(nil), do: {:ok, nil}
+  @spec decode_run_cursor(term()) :: {:ok, item_cursor() | nil} | {:error, :invalid_cursor}
+  def decode_run_cursor(token), do: decode_item_cursor(token, "run")
 
-  def decode_execution_cursor(token) do
-    with {:ok, payload} <- decode_token(token) do
-      parse_item_cursor_payload(payload, "exec")
-    end
-  end
+  @spec decode_execution_cursor(term()) :: {:ok, item_cursor() | nil} | {:error, :invalid_cursor}
+  def decode_execution_cursor(token), do: decode_item_cursor(token, "exec")
 
   @spec decode_log_cursor(term()) :: {:ok, item_cursor() | nil} | {:error, :invalid_cursor}
-  def decode_log_cursor(nil), do: {:ok, nil}
+  def decode_log_cursor(token), do: decode_item_cursor(token, "log")
 
-  def decode_log_cursor(token) do
+  defp decode_item_cursor(nil, _kind), do: {:ok, nil}
+
+  defp decode_item_cursor(token, kind) do
     with {:ok, payload} <- decode_token(token) do
-      parse_item_cursor_payload(payload, "log")
+      parse_item_cursor_payload(payload, kind)
     end
   end
 

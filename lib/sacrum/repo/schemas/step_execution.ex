@@ -28,6 +28,10 @@ defmodule Sacrum.Repo.Schemas.StepExecution do
       on_replace: :update
     )
 
+    # Commit the location's fresh, ready checkout reported when the execution
+    # was dispatched. Set only by the dispatcher, nil when none was reported.
+    field :source_revision, :string
+
     field :rejected_output_digest, :binary
     field :output, :string
     field :transition_result, :string

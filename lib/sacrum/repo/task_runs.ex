@@ -18,7 +18,7 @@ defmodule Sacrum.Repo.TaskRuns do
     Workflow
   }
 
-  alias Sacrum.Repo.TaskHierarchy
+  alias Sacrum.Repo.{StepAttempts, TaskHierarchy}
   alias Sacrum.TaskRuns.LogHistory
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
 
@@ -60,6 +60,8 @@ defmodule Sacrum.Repo.TaskRuns do
           duration_ms: integer() | nil,
           conversation_root_execution_id: String.t() | nil,
           forked_from_execution_id: String.t() | nil,
+          attempt: pos_integer(),
+          retry_of_execution_id: String.t() | nil,
           has_logs: boolean(),
           inserted_at: DateTime.t(),
           updated_at: DateTime.t()
@@ -423,6 +425,37 @@ defmodule Sacrum.Repo.TaskRuns do
     end
   end
 
+  @doc """
+  Lists a project's runs in every status, newest first by insertion, which no
+  later write changes. `filters` narrows them to one `:task_id` or to the tree
+  of one `:root_task_run_id`, including the root.
+  """
+  @spec list_timeline(
+          String.t(),
+          String.t(),
+          keyword(),
+          LogHistory.item_cursor() | nil,
+          pos_integer()
+        ) :: [TaskRun.t()]
+  def list_timeline(user_id, project_id, filters, cursor, limit)
+      when is_binary(user_id) and is_binary(project_id) and is_integer(limit) and limit > 0 do
+    TaskRun
+    |> where([tr], tr.user_id == ^user_id and tr.project_id == ^project_id)
+    |> where(^Enum.reduce(filters, dynamic(true), &timeline_filter/2))
+    |> filter_item_before(cursor)
+    |> order_by([tr], desc: tr.inserted_at, desc: tr.id)
+    |> limit(^limit)
+    |> Repo.all()
+  end
+
+  defp timeline_filter({_filter, nil}, matching), do: matching
+
+  defp timeline_filter({:task_id, id}, matching),
+    do: dynamic([tr], ^matching and tr.task_id == ^id)
+
+  defp timeline_filter({:root_task_run_id, id}, matching),
+    do: dynamic([tr], ^matching and (tr.id == ^id or tr.root_task_run_id == ^id))
+
   @spec list_execution_index_for_run(
           String.t(),
           String.t(),
@@ -432,10 +465,12 @@ defmodule Sacrum.Repo.TaskRuns do
   def list_execution_index_for_run(user_id, task_run_id, cursor, limit)
       when is_binary(user_id) and is_binary(task_run_id) and is_integer(limit) and limit > 0 do
     StepExecution
+    |> from(as: :execution)
     |> where([e], e.user_id == ^user_id and e.task_run_id == ^task_run_id)
     |> filter_item_before(cursor)
     |> order_by([e], desc: e.inserted_at, desc: e.id)
     |> limit(^limit)
+    |> StepAttempts.join_run(task_run_id)
     |> select_execution_summary()
     |> Repo.all()
   end
@@ -446,16 +481,31 @@ defmodule Sacrum.Repo.TaskRuns do
       when is_binary(user_id) and is_binary(task_run_id) and is_binary(step_execution_id) do
     query =
       StepExecution
+      |> from(as: :execution)
       |> where(
         [e],
         e.user_id == ^user_id and e.task_run_id == ^task_run_id and e.id == ^step_execution_id
       )
       |> limit(1)
+      |> StepAttempts.join_run(task_run_id)
       |> select_execution_summary()
 
     case Repo.one(query) do
       nil -> {:error, :not_found}
       summary -> {:ok, summary}
+    end
+  end
+
+  @spec fetch_execution_for_run(String.t(), String.t(), String.t()) ::
+          {:ok, StepExecution.t()} | {:error, :not_found}
+  def fetch_execution_for_run(user_id, task_run_id, step_execution_id) do
+    case Repo.get_by(StepExecution,
+           id: step_execution_id,
+           task_run_id: task_run_id,
+           user_id: user_id
+         ) do
+      nil -> {:error, :not_found}
+      execution -> {:ok, execution}
     end
   end
 
@@ -662,12 +712,14 @@ defmodule Sacrum.Repo.TaskRuns do
     SessionLog
     |> where([l], l.user_id == ^user_id and l.id in ^log_ids)
     |> join(:inner, [l], e in StepExecution,
+      as: :execution,
       on:
         e.id == l.step_execution_id and e.user_id == ^user_id and
           e.task_run_id == ^task_run_id and e.project_id == l.project_id
     )
+    |> StepAttempts.join_run(task_run_id)
     |> order_by([l, e], desc: e.inserted_at, desc: e.id, desc: l.inserted_at, desc: l.id)
-    |> select([l, e], %{
+    |> select([l, e, attempt: a], %{
       session_log: %{
         id: l.id,
         step_execution_id: l.step_execution_id,
@@ -701,6 +753,8 @@ defmodule Sacrum.Repo.TaskRuns do
         duration_ms: e.duration_ms,
         conversation_root_execution_id: e.conversation_root_execution_id,
         forked_from_execution_id: e.forked_from_execution_id,
+        attempt: a.attempt,
+        retry_of_execution_id: a.retry_of_execution_id,
         has_logs: true,
         inserted_at: e.inserted_at,
         updated_at: e.updated_at
@@ -713,7 +767,7 @@ defmodule Sacrum.Repo.TaskRuns do
   end
 
   defp select_execution_summary(query) do
-    select(query, [e], %{
+    select(query, [e, attempt: a], %{
       id: e.id,
       task_id: e.task_id,
       task_run_id: e.task_run_id,
@@ -728,6 +782,8 @@ defmodule Sacrum.Repo.TaskRuns do
       duration_ms: e.duration_ms,
       conversation_root_execution_id: e.conversation_root_execution_id,
       forked_from_execution_id: e.forked_from_execution_id,
+      attempt: a.attempt,
+      retry_of_execution_id: a.retry_of_execution_id,
       has_logs:
         fragment(
           "EXISTS (SELECT 1 FROM session_logs sl WHERE sl.step_execution_id = ? AND sl.user_id = ? AND sl.project_id = ?)",
