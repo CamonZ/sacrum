@@ -4,6 +4,44 @@ defmodule Sacrum.CdcAssertions do
   """
 
   import ExUnit.Assertions
+  import ExUnit.Callbacks, only: [start_supervised!: 1]
+
+  alias Sacrum.Realtime.Cdc.Config
+  alias Sacrum.Repo
+
+  @doc "Starts a real WAL consumer on a temporary slot and waits until later commits are captured."
+  @spec start_consumer!((keyword() -> keyword())) :: {pid(), String.t()}
+  def start_consumer!(configure \\ & &1) do
+    slot = "sacrum_cdc_test_#{System.pid()}_#{System.unique_integer([:positive])}"
+
+    config =
+      Config.walex_config()
+      |> Keyword.merge(slot_name: slot, durable_slot: false)
+      |> configure.()
+
+    walex = start_supervised!({WalEx.Supervisor, config})
+    await_slot(slot, System.monotonic_time(:millisecond) + 10_000)
+    {walex, slot}
+  end
+
+  # Supervisor startup precedes logical slot creation. Earlier commits would
+  # fall outside the temporary slot's WAL history.
+  defp await_slot(slot, deadline) do
+    %{rows: [[ready?]]} =
+      Repo.query!(
+        "SELECT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = $1 AND active AND confirmed_flush_lsn IS NOT NULL)",
+        [slot]
+      )
+
+    if ready? do
+      :ok
+    else
+      assert System.monotonic_time(:millisecond) < deadline,
+             "replication slot #{slot} never became ready"
+
+      await_slot(slot, deadline)
+    end
+  end
 
   @spec subscribe_project(binary()) :: :ok | {:error, term()}
   def subscribe_project(project_id) do

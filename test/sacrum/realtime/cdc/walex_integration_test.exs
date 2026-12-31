@@ -49,49 +49,19 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
     committed_db(&cleanup_committed_cdc_rows/0)
 
     owner = Sandbox.start_owner!(Repo, shared: true)
-
-    slot = "sacrum_cdc_test_#{System.unique_integer([:positive])}"
-
-    config =
-      Config.walex_config()
-      |> Keyword.put(:slot_name, slot)
-      |> Keyword.put(:durable_slot, false)
-      |> put_transaction_budget(context[:transaction_budget])
-
-    {:ok, walex} = start_supervised({WalEx.Supervisor, config})
+    on_exit(fn -> Sandbox.stop_owner(owner) end)
+    {walex, slot} = start_consumer!(&put_transaction_budget(&1, context[:transaction_budget]))
 
     on_exit(fn ->
       shut_down_walex(walex)
       drop_replication_slot(slot)
-      Sandbox.stop_owner(owner)
     end)
-
-    await_slot(slot, System.monotonic_time(:millisecond) + 10_000)
   end
 
   defp put_transaction_budget(config, nil), do: config
 
   defp put_transaction_budget(config, limits) do
     Keyword.put(config, :message_middleware, ReplicationGate.middleware(limits))
-  end
-
-  # Supervisor startup precedes logical slot creation. Earlier commits would
-  # fall outside the temporary slot's WAL history.
-  defp await_slot(slot, deadline) do
-    %{rows: [[ready?]]} =
-      Repo.query!(
-        "SELECT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = $1 AND active AND confirmed_flush_lsn IS NOT NULL)",
-        [slot]
-      )
-
-    if ready? do
-      :ok
-    else
-      assert System.monotonic_time(:millisecond) < deadline,
-             "replication slot #{slot} never became ready"
-
-      await_slot(slot, deadline)
-    end
   end
 
   defp shut_down_walex(walex) do
