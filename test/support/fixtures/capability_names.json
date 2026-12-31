@@ -1,0 +1,94 @@
+[
+  {
+    "name": "documented lowercase names are unchanged",
+    "reported": {
+      "tools": {"git": true, "xcode": true},
+      "providers": {"openai": true},
+      "harnesses": {"claude_code": true}
+    },
+    "normalized": {
+      "tools": {"git": true, "xcode": true},
+      "providers": {"openai": true},
+      "harnesses": {"claude_code": true}
+    },
+    "requirements": {
+      "tool:xcode": true,
+      "xcode": true,
+      "provider:openai": true,
+      "harness:claude_code": true,
+      "tool:docker": false
+    }
+  },
+  {
+    "name": "case and surrounding whitespace variants",
+    "reported": {
+      "tools": {"Xcode": true, " GIT\t": true},
+      "providers": {"OpenAI": true},
+      "harnesses": {"Claude_Code\n": true}
+    },
+    "normalized": {
+      "tools": {"git": true, "xcode": true},
+      "providers": {"openai": true},
+      "harnesses": {"claude_code": true}
+    },
+    "requirements": {
+      "tool:xcode": true,
+      " Tool:XCODE ": true,
+      "git": true,
+      "provider:OpenAI": true,
+      "harness:claude_code": true,
+      "provider:xcode": false,
+      "harness:openai": false,
+      "tool:claude_code": false
+    }
+  },
+  {
+    "name": "unknown tools are kept without granting others",
+    "reported": {"tools": {"Frobnicator": true, "X-Code": true, "É-Tool": true}},
+    "normalized": {"tools": {"frobnicator": true, "x-code": true, "é-tool": true}},
+    "requirements": {
+      "tool:frobnicator": true,
+      "tool:É-tool": true,
+      "tool:xcode": false,
+      "xcode": false,
+      "tool:frob": false,
+      "provider:frobnicator": false
+    }
+  },
+  {
+    "name": "an unready tool stays unready",
+    "reported": {"tools": {"Xcode": false, "git": true}},
+    "normalized": {"tools": {"git": true, "xcode": false}},
+    "requirements": {"tool:xcode": false, "xcode": false, "tool:git": true}
+  },
+  {
+    "name": "conflicting readiness for one tool",
+    "reported": {"tools": {"Xcode": true, "xcode": false}},
+    "normalized": null,
+    "requirements": {}
+  },
+  {
+    "name": "agreeing readiness for one provider",
+    "reported": {"providers": {"OpenAI": true, " openai ": true}},
+    "normalized": null,
+    "requirements": {}
+  },
+  {
+    "name": "whitespace collision between harnesses",
+    "reported": {"harnesses": {"codex": false, "codex\t": true}},
+    "normalized": null,
+    "requirements": {}
+  },
+  {
+    "name": "empty name",
+    "reported": {"tools": {"": true}},
+    "normalized": null,
+    "requirements": {}
+  },
+  {
+    "name": "whitespace name",
+    "reported": {"providers": {" \t\n": true}},
+    "normalized": null,
+    "requirements": {}
+  }
+]

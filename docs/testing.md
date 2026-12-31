@@ -543,3 +543,30 @@ compares generated histories, including rotation and repeated, foreign and
 non-canonical IDs, with an independent model after every command.
 `location_exchange_concurrency_test.exs` holds the daemon locks until all
 contenders wait on them. Replay a property failure with the seed ExUnit prints.
+
+## Capability name verification
+
+A parsed capability group holds one entry per distinct trimmed, lowercase name,
+with the readiness reported for it. Blank, overlong and colliding names reject
+the whole report, so no merge can choose a readiness the daemon did not report
+unambiguously.
+
+`scripts/verify` proves this in `formal/CapabilityKeys.lean` for reports of any
+size: `parseIff` characterizes acceptance, `noInventedCapability` traces each
+stored value to a reported one and `orderIndependent` covers map order.
+`lastWinsViolates` is the negative control: merging `Xcode: true` with
+`xcode: false` yields either value depending on order. The proof treats the
+normalization of one name as an arbitrary function. There is no concurrent
+state, so there is no TLA+ model.
+
+`daemon_report_test.exs` compares generated names with canonical names known by
+construction. Replay a failure with the printed `--seed`.
+`test/support/fixtures/capability_names.json` is language-neutral.
+`reported` normalizes to `normalized`, or is rejected when that is null.
+`requirements` states which placement requirements the result meets on macOS.
+`location_admission_test.exs` runs it here. The Rust daemon's
+`CapabilityReport::satisfies` must give the same answers.
+
+Two names spelled identically in one JSON object collapse during JSON decoding
+and cannot be detected here. Elixir and Rust lowercase a word-final Greek
+capital sigma differently, so avoid it in capability names.

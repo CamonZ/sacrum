@@ -985,7 +985,8 @@ For example,
 ```
 
 Use lowercase names in the bounded boolean maps for tools, providers and
-harnesses. A supplied capability object replaces the previous snapshot.
+harnesses. Sacrum trims and lowercases them and rejects a report with blank or
+colliding names. A supplied capability object replaces the previous snapshot.
 An omitted object on heartbeat retains it. Set `draining` to true in the
 snapshot to stop new dispatches. A location needs a live connection, an
 online heartbeat and healthy capabilities. Missing or false readiness fails

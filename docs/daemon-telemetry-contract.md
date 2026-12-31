@@ -47,6 +47,12 @@ Version 1 is intentionally small and bounded:
 }
 ```
 
+Tool, provider and harness names are trimmed and lowercased before they are
+stored, matched or projected. A report is rejected when a name is blank or
+longer than 64 characters after normalization, or when two names in one group
+normalize to the same key, even if their readiness agrees. Clients should keep
+sending lowercase names.
+
 Capability values are readiness booleans. Missing capability groups or entries
 remain unknown. Version 0, and a missing version for legacy daemons, are
 accepted. A `heartbeat` does not change the stored report version when it has
