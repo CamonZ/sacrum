@@ -493,3 +493,18 @@ both destination and source roles over every subset of completed roles with
 failed and unlinked history in PostgreSQL. Run
 `mix test test/sacrum/orchestrator/resume_or_new_test.exs` for actual dispatch,
 human input, wire commands, conversation roots and pinned retries.
+
+## Disabled workspace reads
+
+`scripts/verify` also checks `formal/WorkspaceRead.lean`. Its invariant is that
+a request made while `:workspace_reads` is not `true` resolves to unavailable
+with no database query or daemon registry lookup, and that the gate leaves
+enabled requests unchanged. `ungatedViolates` is the negative control. The
+bound is every combination of four facts: enabled, well-formed, owned and
+online. The proof assumes the flag is read once per resolution. Later flag or
+ownership changes are outside it and are caught by `WorkspaceReads.status/1`
+before delivery and reply.
+
+`mix test test/sacrum_web/channels/workspace_read_channel_test.exs` checks the
+same rule in production with generated requests, Repo telemetry and call
+tracing. Replay a failure with the printed `--seed`.

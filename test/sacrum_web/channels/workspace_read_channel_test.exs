@@ -1,8 +1,12 @@
 defmodule SacrumWeb.WorkspaceReadChannelTest do
   use Sacrum.DataCase, async: false
+  use ExUnitProperties
   import Phoenix.ChannelTest
   alias Sacrum.Accounts
+  alias Sacrum.Accounts.WorkspaceReads
   alias Sacrum.Auth
+  alias Sacrum.DaemonConnectionRegistry
+  alias Sacrum.QueryCounter
   alias SacrumWeb.UserSocket
   @endpoint SacrumWeb.Endpoint
 
@@ -197,5 +201,111 @@ defmodule SacrumWeb.WorkspaceReadChannelTest do
     late = result(replacement, id)
     assert_reply late, :error
     refute_push "workspace_read", _
+  end
+
+  test "a disabled channel request makes no database or registry calls", c do
+    join_peer(c)
+    configure(:workspace_reads, false)
+    {:ok, _, reader} = subscribe_and_join(c.socket, "workspace_read:" <> Ecto.UUID.generate())
+
+    {_, queries, lookups} =
+      trace_calls(reader.channel_pid, fn ->
+        ref = push(reader, "read", c.params)
+        assert_reply ref, :error, %{reason: "unavailable"}
+      end)
+
+    assert queries == []
+    assert lookups == 0
+    refute_push "workspace_read", _
+  end
+
+  # Mirrors `gated` in formal/WorkspaceRead.lean.
+  property "only an enabled, well-formed request from the current online owner resolves", c do
+    {:ok, stranger} =
+      Repo.Users.insert(%{
+        email: "stranger@example.com",
+        username: "stranger",
+        password: "password123"
+      })
+
+    {:ok, _, stranger_token} = Auth.create_api_token(stranger, %{name: "reads"})
+
+    actors = %{
+      owner: %{current_user: c.user, api_token_id: c.api_token.id},
+      foreign: %{current_user: stranger, api_token_id: stranger_token.id},
+      foreign_token: %{current_user: c.user, api_token_id: stranger_token.id}
+    }
+
+    check all(
+            enabled <- boolean(),
+            disabled_value <- filter(term(), &(&1 != true)),
+            malformed <- frequency([{3, constant(%{})}, {1, malformed_params()}]),
+            actor <-
+              frequency([{3, constant(:owner)}, {1, member_of([:foreign, :foreign_token])}]),
+            member <- frequency([{3, constant(true)}, {1, constant(false)}]),
+            online <- frequency([{3, constant(true)}, {1, constant(false)}]),
+            max_runs: 200
+          ) do
+      Application.put_env(:sacrum, :workspace_reads, enabled || disabled_value)
+      set_owner(c, member, online)
+      params = Map.merge(c.params, malformed)
+
+      {result, queries, lookups} =
+        trace_calls(self(), fn -> WorkspaceReads.resolve(actors[actor], params) end)
+
+      if enabled and malformed == %{} and actor == :owner and member and online do
+        assert {:ok, %{scope: %{daemon_id: daemon}, pid: pid}} = result
+        assert {daemon, pid} == {c.daemon.id, self()}
+        assert queries != [] and lookups > 0
+      else
+        assert result == :unavailable
+      end
+
+      if not enabled, do: assert({queries, lookups} == {[], 0})
+    end
+  end
+
+  defp malformed_params do
+    one_of([
+      map(string(:alphanumeric, max_length: 12), &%{"task_id" => &1}),
+      map(string(:alphanumeric, max_length: 12), &%{"operation" => &1}),
+      map(integer(2..9), &%{"version" => &1}),
+      map(term(), &%{"path" => &1})
+    ])
+  end
+
+  defp set_owner(c, member, online) do
+    {:ok, _} =
+      Accounts.ProjectLocations.set(
+        c.user.id,
+        c.params["project_id"],
+        c.daemon.location_id,
+        member
+      )
+
+    :ok = DaemonConnectionRegistry.unregister(c.daemon.id)
+
+    if online do
+      session = %{user_id: c.user.id, credential_id: Ecto.UUID.generate(), metrics: nil}
+      :ok = DaemonConnectionRegistry.register(c.daemon.id, session)
+    end
+  end
+
+  defp trace_calls(pid, fun) do
+    lookup = {DaemonConnectionRegistry, :lookup, 1}
+    session = :trace.session_create(:workspace_reads, self(), [])
+
+    try do
+      1 = :trace.process(session, pid, true, [:call])
+      1 = :trace.function(session, lookup, true, [:call_time])
+
+      {result, queries} = QueryCounter.capture(fun, pid)
+      {:call_time, calls} = :trace.info(session, lookup, :call_time)
+      lookups = for {^pid, count, _, _} <- calls, reduce: 0, do: (total -> total + count)
+
+      {result, queries, lookups}
+    after
+      :trace.session_destroy(session)
+    end
   end
 end
