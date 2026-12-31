@@ -1,8 +1,9 @@
 defmodule Sacrum.Tasks.LocationRequestTest do
   use Sacrum.DataCase, async: false
+  use ExUnitProperties
   alias Sacrum.Accounts
   alias Sacrum.Orchestrator.TaskRuns.Root
-  alias Sacrum.Repo.Schemas.{Task, TaskRun}
+  alias Sacrum.Repo.Schemas.{Project, Task, TaskRun}
 
   setup do
     {:ok, user} =
@@ -117,4 +118,95 @@ defmodule Sacrum.Tasks.LocationRequestTest do
                ~s|updateTask(id: "#{id}", pinnedLocationId: "#{Ecto.UUID.generate()}") { id }|
              )
   end
+
+  property "every insert arity rejects invalid placement without persisting anything", c do
+    project = Repo.reload!(c.project)
+
+    for {expected, request} <- rejected_requests(c) do
+      check all(attrs <- request, max_runs: 25) do
+        attrs = Map.put(attrs, :title, "Rejected")
+
+        results = [
+          Repo.Tasks.insert(project, attrs),
+          Repo.Tasks.insert(project.id, c.user.id, attrs),
+          Accounts.Tasks.insert(project, attrs),
+          Accounts.Tasks.insert(c.user.id, project.id, attrs)
+        ]
+
+        for result <- results do
+          assert {:error, reason} = result
+          assert rejection(reason) == expected
+        end
+
+        refute Repo.exists?(Task)
+        assert Repo.get!(Project, project.id) == project
+      end
+    end
+  end
+
+  test "inserting by project id alone returns placement errors without persisting", c do
+    for {expected, attrs} <- [
+          {:daemon_not_found, %{pinned_location_id: "not-a-uuid"}},
+          {:invalid_workspace, %{clear_workspace: true, worktree: "/tmp/rejected"}}
+        ] do
+      assert {:error, ^expected} =
+               Repo.Tasks.insert(c.project.id, Map.put(attrs, :title, "Rejected"))
+    end
+
+    refute Repo.exists?(Task)
+  end
+
+  # Each generator builds requests whose rejection is known by construction.
+  defp rejected_requests(c) do
+    pin = constant(c.a.location_id)
+    path = string(:alphanumeric, min_length: 1)
+    requirements = list_of(string(:alphanumeric, min_length: 1), max_length: 3)
+
+    # Blank strings are dropped by casting, so only non-string values are rejected.
+    invalid_requirements =
+      one_of([
+        path,
+        map({requirements, one_of([integer(), constant(nil)]), requirements}, fn
+          {before, invalid, rest} -> before ++ [invalid | rest]
+        end)
+      ])
+
+    # The prefix keeps generated pins from casting as UUIDs.
+    malformed_pin = map(path, &("bad-" <> &1))
+    unknown_pin = map(binary(length: 16), &Ecto.UUID.load!/1)
+
+    [
+      {:daemon_not_found,
+       fixed_map(%{
+         pinned_location_id: one_of([malformed_pin, unknown_pin]),
+         placement_requirements: one_of([requirements, invalid_requirements])
+       })},
+      {:invalid_workspace,
+       bind(member_of([:worktree, :workspace]), fn key ->
+         value = if key == :worktree, do: path, else: fixed_map(%{worktree_path: path})
+
+         fixed_map(%{
+           key => value,
+           clear_workspace: constant(true),
+           pinned_location_id: one_of([pin, malformed_pin, constant(nil)])
+         })
+       end)},
+      {:worktree_decision_required,
+       fixed_map(%{
+         pinned_location_id: pin,
+         placement_requirements: requirements,
+         workspace: fixed_map(%{daemon_id: constant(c.b.id), worktree_path: path})
+       })},
+      {[:placement_requirements],
+       fixed_map(%{
+         pinned_location_id: one_of([pin, constant(nil)]),
+         placement_requirements: invalid_requirements
+       })}
+    ]
+  end
+
+  defp rejection(%Ecto.Changeset{valid?: false} = changeset),
+    do: changeset |> errors_on() |> Map.keys()
+
+  defp rejection(reason), do: reason
 end

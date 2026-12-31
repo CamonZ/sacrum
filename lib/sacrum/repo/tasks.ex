@@ -4,7 +4,9 @@ defmodule Sacrum.Repo.Tasks do
 
   ## Error Contract
 
-  - `insert/2` returns `{:ok, task}` or `{:error, changeset}`
+  - `insert/2` and `insert/3` return `{:ok, task}` or `{:error, changeset | reason}`, where
+    `reason` is a rejected placement request: `:daemon_not_found`, `:invalid_workspace` or
+    `:worktree_decision_required`
   - `update/1` returns `{:ok, task}` or `{:error, changeset}`
   - `delete/1` returns `{:ok, task}` or `{:error, changeset | :not_found | :delete_conflict}`
   """
@@ -317,7 +319,8 @@ defmodule Sacrum.Repo.Tasks do
     end
   end
 
-  @spec insert(Project.t(), map()) :: {:ok, Task.t()} | {:error, Ecto.Changeset.t()}
+  @spec insert(Project.t(), map()) ::
+          {:ok, Task.t()} | {:error, Ecto.Changeset.t() | atom()}
   def insert(%Project{id: project_id, user_id: user_id}, attrs) when is_binary(user_id) do
     insert(project_id, user_id, attrs)
   end
@@ -326,14 +329,16 @@ defmodule Sacrum.Repo.Tasks do
     insert(project_id, attrs)
   end
 
-  @spec insert(String.t(), map()) :: {:ok, Task.t()} | {:error, Ecto.Changeset.t()}
+  @spec insert(String.t(), map()) ::
+          {:ok, Task.t()} | {:error, Ecto.Changeset.t() | atom()}
   def insert(project_id, attrs) when is_binary(project_id) and is_map(attrs) do
     do_insert(%Task{project_id: project_id}, project_id, nil, attrs)
   end
 
   defoverridable insert: 2
 
-  @spec insert(String.t(), String.t(), map()) :: {:ok, Task.t()} | {:error, Ecto.Changeset.t()}
+  @spec insert(String.t(), String.t(), map()) ::
+          {:ok, Task.t()} | {:error, Ecto.Changeset.t() | atom()}
   def insert(project_id, user_id, attrs) when is_binary(project_id) and is_binary(user_id) do
     do_insert(%Task{project_id: project_id, user_id: user_id}, project_id, user_id, attrs)
   end
