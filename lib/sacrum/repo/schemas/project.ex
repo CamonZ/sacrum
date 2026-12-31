@@ -2,6 +2,8 @@ defmodule Sacrum.Repo.Schemas.Project do
   use Ecto.Schema
   import Ecto.Changeset
 
+  alias Sacrum.RepositoryOrigin
+
   @type t :: %__MODULE__{}
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
@@ -14,6 +16,8 @@ defmodule Sacrum.Repo.Schemas.Project do
     field :name, :string
     field :slug, :string
     field :description, :string
+    # Owner-authorized Git remote in canonical form, matched against inventories.
+    field :origin, :string
     field :require_capabilities, :boolean, default: false
     field :require_locations, :boolean, default: false
     # Prefix of human-readable task keys (`VTB-1`). Unset until the user chooses
@@ -36,8 +40,9 @@ defmodule Sacrum.Repo.Schemas.Project do
   @spec create_changeset(t(), map()) :: Ecto.Changeset.t()
   def create_changeset(project, attrs) do
     project
-    |> cast(attrs, [:name, :slug, :description, :key_prefix])
+    |> cast(attrs, [:name, :slug, :description, :origin, :key_prefix])
     |> validate_required([:name])
+    |> canonicalize_origin()
     |> maybe_generate_slug()
     |> validate_slug()
     |> validate_key_prefix()
@@ -57,11 +62,13 @@ defmodule Sacrum.Repo.Schemas.Project do
       :name,
       :slug,
       :description,
+      :origin,
       :key_prefix,
       :require_locations,
       :require_capabilities
     ])
     |> validate_required([:require_locations, :require_capabilities])
+    |> canonicalize_origin()
     |> validate_slug_if_changed()
     |> validate_key_prefix()
     |> validate_key_prefix_unissued()
@@ -85,6 +92,21 @@ defmodule Sacrum.Repo.Schemas.Project do
     do: "#{prefix}-#{number}"
 
   def task_key(_prefix, _number), do: nil
+
+  # A rejected origin may embed credentials, so it is dropped from the changeset.
+  defp canonicalize_origin(%{changes: %{origin: origin}} = changeset) when is_binary(origin) do
+    case RepositoryOrigin.canonicalize(origin) do
+      {:ok, canonical} ->
+        put_change(changeset, :origin, canonical)
+
+      :error ->
+        changeset
+        |> delete_change(:origin)
+        |> add_error(:origin, "must be a Git remote URL without credentials")
+    end
+  end
+
+  defp canonicalize_origin(changeset), do: changeset
 
   defp validate_key_prefix(changeset) do
     changeset
