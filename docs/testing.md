@@ -695,3 +695,40 @@ daemons, missing Git, Linux against Xcode, saturation, budgets and pins. It also
 replays the Once and Recheck counterexamples through real dispatch. Ranking is a
 pure rule over those facts and has no formal model. Replay a property failure
 with the seed ExUnit prints.
+
+## Run history and evidence verification
+
+One pass over a history returns no row twice and every row that existed when it
+began, whatever is inserted or changed meanwhile. A reload with no later writes
+matches the stored rows. Evidence of an execution never depends on the current
+workflow, checkout or artifact.
+
+`formal/RunHistory.tla` checks the paging rules. The bound is two to four rows,
+pages of one row, three writes and two passes, with inserts, changes, lost
+responses and a reconnect in any order. `scripts/verify` runs it (7352 states
+generated, 4229 distinct, depth 10). It assumes rows commit in key order. One
+that commits late, or on a node with a slower clock, may be absent from a pass
+in progress and appears on the next reload.
+
+| Model constant | Implementation | FALSE violates |
+| --- | --- | --- |
+| Immutable | Order by `(inserted_at, id)`, not `updated_at` | Complete: a changed run jumps above the cursor and is missed |
+| Keyset | The cursor holds the last row's key, not an offset | Once: an insert shifts rows and one is returned twice |
+
+Reproduce a negative control, expecting exit 12, with
+
+```sh
+cfg=$(mktemp)
+sed 's/Immutable = TRUE/Immutable = FALSE/' formal/RunHistory.cfg > "$cfg"
+npx --yes everystate@0.4.1 -json -config "$cfg" formal/RunHistory.tla
+```
+
+`run_history_property_test.exs` pages through GraphQL during generated writes,
+with colliding insertion times, and compares the result with the list of
+writes. It also compares attempt numbers with a fold over each run, before and
+after a step is deleted. `run_evidence_test.exs` drives real dispatch, retry,
+routing and artifact persistence, then changes the workflow, checkout and
+artifact between two pages. `redaction_test.exs` generates credentials apart
+from the text around them, so its oracle never parses. Evidence and redaction
+are pure functions of stored rows and have no formal model. Replay a property
+failure with the seed ExUnit prints.

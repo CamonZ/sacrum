@@ -18,7 +18,7 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
   alias Sacrum.Repo.Schemas.WorkflowStep
   alias Sacrum.Repo.Schemas.WorkflowStep.Config.HumanInput, as: HumanInputConfig
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
-  alias SacrumWeb.Graphql.ChangesetErrors
+  alias SacrumWeb.Graphql.{ChangesetErrors, HistoryErrors}
 
   object :task_run do
     field :id, :id
@@ -272,6 +272,12 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
     field :duration_ms, :integer
     field :conversation_root_execution_id, :id
     field :forked_from_execution_id, :id
+
+    field :attempt, non_null(:integer) do
+      description("1 for a new visit to the step, increasing with each retry of a failure.")
+    end
+
+    field :retry_of_execution_id, :id
     field :has_logs, non_null(:boolean)
     field :inserted_at, non_null(:datetime)
     field :updated_at, non_null(:datetime)
@@ -521,7 +527,7 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
           cursor: Map.get(args, :before_cursor),
           limit: Map.get(args, :limit)
         )
-        |> log_history_result()
+        |> HistoryErrors.translate()
       end)
     end
 
@@ -553,7 +559,7 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
           cursor: Map.get(args, :before_cursor),
           limit: Map.get(args, :limit)
         )
-        |> log_history_result()
+        |> HistoryErrors.translate()
       end)
     end
 
@@ -573,7 +579,7 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
           cursor: Map.get(args, :before_cursor),
           limit: Map.get(args, :limit)
         )
-        |> log_history_result()
+        |> HistoryErrors.translate()
       end)
     end
 
@@ -916,24 +922,6 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
     do: {:error, "limit must be between 1 and #{Accounts.TaskRuns.max_history_page_size()}"}
 
   defp history_result(result), do: result
-
-  defp log_history_result({:error, :invalid_limit}) do
-    {:error,
-     %{
-       message: "limit must be between 1 and #{Accounts.TaskRuns.max_log_history_page_size()}",
-       code: "invalid_limit"
-     }}
-  end
-
-  defp log_history_result({:error, :invalid_cursor}) do
-    {:error,
-     %{
-       message: "beforeCursor is invalid",
-       code: "invalid_cursor"
-     }}
-  end
-
-  defp log_history_result(result), do: result
 
   defp legacy_read_limit_error(:task_run_trace) do
     {:error,

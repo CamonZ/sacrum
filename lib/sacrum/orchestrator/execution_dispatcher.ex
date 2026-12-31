@@ -21,6 +21,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
   alias Sacrum.Orchestrator.TaskRuns.{Failure, Lookup, Root}
   alias Sacrum.Realtime.CommandBroadcaster
   alias Sacrum.Repo
+  alias Sacrum.Repo.ProjectLocations
   alias Sacrum.Repo.Schemas.{StepExecution, Task, TaskRun, WorkflowStep}
   alias Sacrum.Repo.Schemas.WorkflowStep.Config
   alias Sacrum.Routing.RouteMode
@@ -107,7 +108,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
          {:ok, current_task} <- validate_current_visit(task, step, opts),
          :ok <- validate_owner(current_task, locked),
          :ok <- Root.validate_dependencies(locked),
-         {:ok, _} <-
+         {:ok, daemon} <-
            Placement.execution_daemon(
              current_task,
              Task.workspace_daemon(current_task),
@@ -116,7 +117,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
       commit_dispatch(
         current_task,
         locked,
-        changeset,
+        put_source_revision(changeset, daemon, current_task),
         Keyword.get_lazy(opts, :now, &DateTime.utc_now/0)
       )
     else
@@ -127,6 +128,11 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
       {:error, reason} ->
         Multi.error(Multi.new(), :execution, reason)
     end
+  end
+
+  defp put_source_revision(changeset, daemon, task) do
+    revision = ProjectLocations.ready_revision(daemon, task.project_id)
+    Ecto.Changeset.put_change(changeset, :source_revision, revision)
   end
 
   defp cursor(run, lock \\ nil)

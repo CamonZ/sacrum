@@ -52,6 +52,11 @@ defmodule Sacrum.Accounts.Artifacts do
     end
   end
 
+  @doc "Retrieve one version of an artifact in the caller's ownership scope."
+  @spec get_revision(String.t(), String.t(), integer()) ::
+          {:ok, ArtifactRevision.t()} | {:error, :not_found}
+  defdelegate get_revision(user_id, artifact_id, revision), to: ArtifactsRepo, as: :fetch_revision
+
   @doc """
   Create an artifact and attach it to a supported subject.
 

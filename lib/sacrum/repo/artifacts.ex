@@ -115,8 +115,47 @@ defmodule Sacrum.Repo.Artifacts do
   @spec list_revisions(String.t(), String.t()) :: [ArtifactRevision.t()]
   def list_revisions(user_id, artifact_id)
       when is_binary(user_id) and is_binary(artifact_id) do
-    scoped = artifact_in_scope_query(user_id, artifact_id)
+    user_id
+    |> artifact_in_scope_query(artifact_id)
+    |> versions()
+    |> order_by([r], desc: r.revision)
+    |> Repo.all()
+    |> Enum.map(&struct!(ArtifactRevision, &1))
+  end
 
+  @spec fetch_revision(String.t(), String.t(), integer()) ::
+          {:ok, ArtifactRevision.t()} | {:error, :not_found}
+  def fetch_revision(user_id, artifact_id, revision)
+      when is_binary(user_id) and is_binary(artifact_id) and is_integer(revision) do
+    query =
+      user_id
+      |> artifact_in_scope_query(artifact_id)
+      |> versions()
+      |> where([r], r.revision == ^revision)
+
+    with {:ok, version} <- fetch_one(query), do: {:ok, struct!(ArtifactRevision, version)}
+  end
+
+  @doc "Lists the versions an execution produced, without bodies, oldest first."
+  @spec list_produced(StepExecution.t()) :: [ArtifactRevision.t()]
+  def list_produced(%StepExecution{} = execution) do
+    Artifact
+    |> where_in_scope(execution.user_id, execution.project_id)
+    |> versions()
+    |> where([r], r.producing_execution_id == ^execution.id)
+    |> order_by([r], asc: r.written_at, asc: r.artifact_id)
+    |> select([r], %{
+      artifact_id: type(r.artifact_id, :binary_id),
+      revision: r.revision,
+      filename: r.filename,
+      written_at: type(r.written_at, :utc_datetime_usec)
+    })
+    |> Repo.all()
+    |> Enum.map(&struct!(ArtifactRevision, &1))
+  end
+
+  # The current and superseded versions of the given artifacts.
+  defp versions(scoped) do
     current =
       select(scoped, [a], %{
         artifact_id: a.id,
@@ -139,12 +178,7 @@ defmodule Sacrum.Repo.Artifacts do
         written_at: r.written_at
       })
 
-    current
-    |> union_all(^superseded)
-    |> subquery()
-    |> order_by([r], desc: r.revision)
-    |> Repo.all()
-    |> Enum.map(&struct!(ArtifactRevision, &1))
+    current |> union_all(^superseded) |> subquery()
   end
 
   @spec list_for_project(String.t(), String.t()) :: [Artifact.t()]

@@ -459,6 +459,77 @@ query StepExecutionLogHistory(
 | `invalid_cursor` | `beforeCursor` is malformed, oversized, wrong kind, or unsupported version. |
 | `history_read_limit_exceeded` | Legacy full-history read (`taskRunTrace`, `sessionLogs`, or `StepExecution.sessionLogs`) exceeded the server's safe execution/log/byte budget (including execution `output`/`context`/`config`/`handoff` bytes) before materialization; migrate callers to `resolveTaskRun`, `taskRunExecutions`, and `stepExecutionLogHistory` instead of retrying an unbounded read. |
 
+### Replaying Runs and Original Evidence
+
+Use these queries to rebuild a timeline, including after a disconnect, and to
+see what each attempt really ran with.
+
+```graphql
+query Timeline($project: Uuid4!, $root: Uuid4, $before: String) {
+  taskRunTimeline(projectId: $project, rootTaskRunId: $root, beforeCursor: $before) {
+    entries { id taskId status parentTaskRunId rootTaskRunId triggeredByStepExecutionId insertedAt }
+    hasMore
+    nextCursor
+  }
+}
+
+query Evidence($run: Uuid4!, $execution: Uuid4!) {
+  stepExecutionEvidence(taskRunId: $run, stepExecutionId: $execution) {
+    stepExecution { id stepName status attempt retryOfExecutionId }
+    redacted
+    renderedConfig
+    session { resumeSessionId conversationRootExecutionId forkedFromExecutionId }
+    nativeSessionId
+    routing {
+      mode configVersion matchedRuleId usedDefault sourceExecutionId
+      destinationType destinationId context session handoff
+    }
+    sourceRevision
+    artifacts { artifactId revision filename writtenAt }
+    unavailable { field reason }
+  }
+}
+
+query Version($artifact: Uuid4!, $revision: Int!) {
+  artifactRevision(artifactId: $artifact, revision: $revision) {
+    filename body producingExecutionId writtenAt
+  }
+}
+```
+
+- **Runs:** `taskRunTimeline` returns runs in every status, archived tasks
+  included, by `(insertedAt DESC, id DESC)`. `taskId` narrows to one task and
+  `rootTaskRunId` to a root run and all its descendants. Unlike
+  `projectRunHistory`, a run never moves when it changes. `limit`, cursors and
+  error codes follow the bounded history queries above.
+- **Attempts:** `taskRunExecutions` entries carry `attempt` and
+  `retryOfExecutionId`. An execution retries the one before it when that one
+  failed at the same step. Returning to a step through a loop starts again at 1.
+- **Reconnect:** resume an interrupted pass with the cursor you hold. It never
+  repeats a row. Then rejoin the channel, buffer events, and reload runs and
+  `taskRunExecutions` from the first page, replacing rows by `id`. The reload
+  picks up status changes and rows inserted or committed after the pass began.
+- **Evidence:** values come from the execution and the artifact versions it
+  produced, so later workflow, checkout or artifact changes do not alter them.
+  Deleting a workflow step keeps its executions and clears their `stepId`.
+- **Unavailable fields:** an evidence field is null exactly when `unavailable`
+  lists it. `NOT_APPLICABLE` means the step type never has it. `NOT_RECORDED`
+  means nothing was captured, or not yet. It applies to executions older than
+  the capture, to a missing or stale checkout report and to artifacts written
+  without a known producer.
+- **`renderedConfig`** is the config the attempt used, with snake_case keys.
+  The prompt is `prompt`, or `question` for `human_input` and `script` for
+  `execute`.
+- **`sourceRevision`** is the commit the location's checkout last reported
+  before dispatch. It is not the HEAD of the task's worktree, which daemons do
+  not report.
+- **Credentials:** values under credential names and flags, credential
+  assignments, URL passwords, private keys and common token formats become
+  `[REDACTED]`, and `redacted` is true. `${NAME}` references stay visible. This
+  applies to `renderedConfig`, `routing` and the timeline's `outcomeContext`.
+  A secret written as ordinary prose cannot be recognized. `stepExecution`,
+  `taskRun` and artifact bodies still return stored values unmasked.
+
 ### Single Run Trace (Legacy)
 
 `taskRunTrace` returns one `TaskRun` and its directly attached attempts and logs. It enforces safe legacy execution-count, log-count, and total-byte budgets (accounting for both log bodies and execution `output`/`context`/`config`/`handoff` fields) before materializing rows; runs exceeding those limits fail with `history_read_limit_exceeded` instead of silently truncating. Migrate chat and trace viewers to `resolveTaskRun`, `taskRunExecutions`, and `stepExecutionLogHistory`. It does not include parent, child, sibling, grandchild, or legacy task-level executions.

@@ -9,9 +9,10 @@ defmodule Sacrum.Accounts.TaskRuns do
     default_order: [desc: :inserted_at]
 
   alias Sacrum.Accounts.{Projects, Tasks}
+  alias Sacrum.Repo.Artifacts, as: ArtifactsRepo
   alias Sacrum.Repo.Schemas.{SessionLog, StepExecution, TaskRun}
   alias Sacrum.Repo.TaskRuns, as: TaskRunsRepo
-  alias Sacrum.TaskRuns.LogHistory
+  alias Sacrum.TaskRuns.{Evidence, LogHistory, Redaction}
 
   defdelegate observation(user_id, project_id, run_id), to: TaskRunsRepo
 
@@ -22,6 +23,12 @@ defmodule Sacrum.Accounts.TaskRuns do
           entries: [TaskRunsRepo.history_entry()],
           has_more: boolean(),
           hidden_completed_count: non_neg_integer()
+        }
+
+  @type timeline_page :: %{
+          entries: [TaskRun.t()],
+          has_more: boolean(),
+          next_cursor: String.t() | nil
         }
 
   @type execution_index_page :: %{
@@ -124,6 +131,62 @@ defmodule Sacrum.Accounts.TaskRuns do
     end
   end
 
+  @doc """
+  Page through a project's runs in every status, newest first.
+
+  Runs keep their position when they change, so a cursor held across a
+  disconnect resumes without repeating or skipping an older run. Outcome
+  contexts have credentials masked.
+
+  Options are `:cursor`, `:limit`, `:task_id` and `:root_task_run_id`. The last
+  selects a root run and every descendant.
+  """
+  @spec list_timeline(String.t(), String.t(), keyword()) ::
+          {:ok, timeline_page()} | {:error, :not_found | :invalid_limit | :invalid_cursor}
+  def list_timeline(user_id, project_id, opts \\ [])
+      when is_binary(user_id) and is_binary(project_id) and is_list(opts) do
+    with {:ok, limit} <- LogHistory.validate_limit(Keyword.get(opts, :limit)),
+         {:ok, cursor} <- LogHistory.decode_run_cursor(Keyword.get(opts, :cursor)),
+         {:ok, _project} <- Projects.get_by(user_id, conditions: [id: project_id]) do
+      filters = Keyword.take(opts, [:task_id, :root_task_run_id])
+      rows = TaskRunsRepo.list_timeline(user_id, project_id, filters, cursor, limit + 1)
+
+      runs = Enum.map(rows, &redact_outcome/1)
+
+      {:ok, item_page(runs, limit, &LogHistory.encode_run_cursor/1)}
+    end
+  end
+
+  defp redact_outcome(run) do
+    {context, _redacted} = Redaction.redact(run.outcome_context)
+    %{run | outcome_context: context}
+  end
+
+  # `rows` holds one row beyond the page when older ones exist.
+  defp item_page(rows, limit, encode_cursor) do
+    {entries, rest} = Enum.split(rows, limit)
+    has_more = rest != []
+
+    %{
+      entries: entries,
+      has_more: has_more,
+      next_cursor: if(has_more, do: entries |> List.last() |> encode_cursor.())
+    }
+  end
+
+  @doc "Original evidence for one execution of a run. See `Sacrum.TaskRuns.Evidence`."
+  @spec get_execution_evidence(String.t(), String.t(), String.t()) ::
+          {:ok, %{step_execution: TaskRunsRepo.log_history_execution(), evidence: Evidence.t()}}
+          | {:error, :not_found}
+  def get_execution_evidence(user_id, task_run_id, step_execution_id) do
+    with {:ok, summary} <- get_execution_summary_for_run(user_id, task_run_id, step_execution_id),
+         {:ok, execution} <-
+           TaskRunsRepo.fetch_execution_for_run(user_id, task_run_id, step_execution_id) do
+      evidence = Evidence.build(execution, ArtifactsRepo.list_produced(execution))
+      {:ok, %{step_execution: summary, evidence: evidence}}
+    end
+  end
+
   @spec list_execution_index_for_run(String.t(), String.t(), keyword()) ::
           {:ok, execution_index_page()} | {:error, :not_found | :invalid_limit | :invalid_cursor}
   def list_execution_index_for_run(user_id, task_run_id, opts \\ [])
@@ -132,23 +195,9 @@ defmodule Sacrum.Accounts.TaskRuns do
          {:ok, cursor} <- LogHistory.decode_execution_cursor(Keyword.get(opts, :cursor)),
          {:ok, task_run} <- get_by(user_id, conditions: [id: task_run_id]) do
       rows = TaskRunsRepo.list_execution_index_for_run(user_id, task_run.id, cursor, limit + 1)
-      {entries, rest} = Enum.split(rows, limit)
-      has_more = rest != []
+      page = item_page(rows, limit, &LogHistory.encode_execution_cursor/1)
 
-      next_cursor =
-        if has_more do
-          entries
-          |> List.last()
-          |> LogHistory.encode_execution_cursor()
-        end
-
-      {:ok,
-       %{
-         task_run: task_run,
-         entries: entries,
-         has_more: has_more,
-         next_cursor: next_cursor
-       }}
+      {:ok, Map.put(page, :task_run, task_run)}
     end
   end
 

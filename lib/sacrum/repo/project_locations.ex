@@ -213,6 +213,21 @@ defmodule Sacrum.Repo.ProjectLocations do
     |> select([d, p, m, c, i], {d, p.require_capabilities, checkout_ready(m, c, i, ^cutoff)})
   end
 
+  @doc "Commit of the daemon's enabled checkout, when its latest report is fresh and ready."
+  @spec ready_revision(Daemon.t(), binary()) :: String.t() | nil
+  def ready_revision(%Daemon{location_id: nil}, _project_id), do: nil
+
+  def ready_revision(daemon, project_id) do
+    cutoff = freshness_cutoff()
+
+    daemon.user_id
+    |> owned()
+    |> where([m], m.project_id == ^project_id and m.location_id == ^daemon.location_id)
+    |> where([m], m.enabled and m.ready and m.reported_at > ^cutoff)
+    |> select([m], m.revision)
+    |> Repo.one()
+  end
+
   defp join_checkouts(query) do
     from [d, p] in query,
       left_join: m in ProjectLocation,
