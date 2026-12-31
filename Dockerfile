@@ -90,6 +90,9 @@ COPY --from=builder --chown=nobody:root /app/_build/${MIX_ENV}/rel/sacrum ./
 
 USER nobody
 
+# A successful CLI exit alone does not guarantee Tailwind emitted CSS.
+RUN test -s /app/lib/sacrum-*/priv/static/assets/css/app.css
+
 # If using an environment that doesn't automatically reap zombie processes, it is
 # advised to add an pointinit process such as tini via `apt-get install`
 # above and adding an pointentry. See https://github.com/krallin/tini for details
