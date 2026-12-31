@@ -15,7 +15,8 @@ defmodule Sacrum.Accounts.WorkspaceReads do
         } = params
       )
       when map_size(params) == 5 and op in ["changes", "conversation"] do
-    with {:ok, project} <- Ecto.UUID.cast(project),
+    with true <- enabled?(),
+         {:ok, project} <- Ecto.UUID.cast(project),
          {:ok, task} <- Ecto.UUID.cast(task),
          {:ok, location} <- Ecto.UUID.cast(location),
          {daemon, generation, workspace} when not is_nil(workspace) <-
@@ -63,7 +64,7 @@ defmodule Sacrum.Accounts.WorkspaceReads do
       }) do
     expected = {s.daemon_id, s.generation, workspace}
 
-    with true <- Application.get_env(:sacrum, :workspace_reads, false) == true,
+    with true <- enabled?(),
          [{^pid, %{credential_id: ^credential}}] <- DaemonConnectionRegistry.lookup(s.daemon_id),
          {:ok, _, _} <- Repo.Daemons.revalidate_access(s.daemon_id, credential),
          ^expected <-
@@ -79,4 +80,6 @@ defmodule Sacrum.Accounts.WorkspaceReads do
       _ -> :unavailable
     end
   end
+
+  defp enabled?, do: Application.get_env(:sacrum, :workspace_reads, false) == true
 end

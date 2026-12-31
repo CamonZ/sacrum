@@ -1,13 +1,13 @@
 defmodule Sacrum.QueryCounter do
   @moduledoc """
-  Captures the SQL statements `Sacrum.Repo` runs in the calling process.
+  Captures the SQL statements `Sacrum.Repo` runs in one process.
   """
 
   @event [:sacrum, :repo, :query]
 
-  @doc "Runs `fun` and returns `{result, statements}` for this process only."
-  @spec capture((-> result)) :: {result, [String.t()]} when result: var
-  def capture(fun) when is_function(fun, 0) do
+  @doc "Runs `fun` and returns `{result, statements}` for `observed` only, by default the caller."
+  @spec capture((-> result), pid()) :: {result, [String.t()]} when result: var
+  def capture(fun, observed \\ self()) when is_function(fun, 0) and is_pid(observed) do
     handler_id = {__MODULE__, make_ref()}
     parent = self()
 
@@ -16,7 +16,7 @@ defmodule Sacrum.QueryCounter do
         handler_id,
         @event,
         fn _event, _measurements, %{query: query}, _config ->
-          if self() == parent, do: send(parent, {handler_id, query})
+          if self() == observed, do: send(parent, {handler_id, query})
         end,
         nil
       )
