@@ -133,6 +133,52 @@ defmodule Sacrum.Repo.Schemas.DaemonReportTest do
            }
   end
 
+  @resources %{
+    "version" => 1,
+    "cpu_cores" => 8,
+    "available_memory_mib" => 16_384,
+    "free_disk_mib" => 0
+  }
+
+  test "resource observations become amounts in the units of task requests" do
+    parse = &DaemonReport.parse(%{"resources" => &1})
+    amounts = %{"cpu_cores" => 8, "memory_mib" => 16_384, "disk_mib" => 0}
+
+    assert {:ok, %{resources: ^amounts}} = parse.(@resources)
+    assert {:ok, %{resources: ^amounts}} = parse.(Map.put(@resources, "accelerators", %{}))
+    assert {:ok, %{resources: nil}} = parse.(nil)
+
+    assert {:ok, report} = parse.(Map.put(@resources, "accelerators", %{" CUDA " => 2}))
+    assert report.resources == Map.put(amounts, "accelerator:cuda", 2)
+  end
+
+  test "incomplete, mistyped and unsupported resource observations reject the report" do
+    incomplete = for field <- Map.keys(@resources), do: Map.delete(@resources, field)
+
+    mistyped =
+      for field <- ["cpu_cores", "available_memory_mib", "free_disk_mib"],
+          value <- [-1, 1.5, "8", nil, true, 9_007_199_254_740_992],
+          do: Map.put(@resources, field, value)
+
+    accelerators =
+      for value <- [
+            [],
+            %{"cuda" => -1},
+            %{"cuda" => true},
+            %{"" => 1},
+            %{"a:b" => 1},
+            %{"CUDA" => 1, "cuda" => 1},
+            Map.new(1..33, &{"gpu#{&1}", 1})
+          ],
+          do: Map.put(@resources, "accelerators", value)
+
+    for resources <-
+          [[], Map.put(@resources, "version", 2)] ++ incomplete ++ mistyped ++ accelerators do
+      assert DaemonReport.parse(%{"resources" => resources}) == {:error, :invalid_report},
+             inspect(resources)
+    end
+  end
+
   # Each spelling is built from a known canonical name, so the expected result
   # never depends on the production normalization.
   property "accepts exactly the groups whose canonical names are distinct and present" do

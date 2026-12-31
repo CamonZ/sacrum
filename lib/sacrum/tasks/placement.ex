@@ -9,11 +9,12 @@ defmodule Sacrum.Tasks.Placement do
   import Ecto.Query
 
   alias Ecto.Multi
+  alias Sacrum.DaemonConnectionRegistry
   alias Sacrum.Repo
   alias Sacrum.Repo.ProjectLocations
-  alias Sacrum.Repo.Schemas.{Daemon, Task, TaskRun, TaskWorkspace}
+  alias Sacrum.Repo.Schemas.{Daemon, Project, Task, TaskRun, TaskWorkspace}
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
-  alias Sacrum.Tasks.LocationAdmission
+  alias Sacrum.Tasks.{LocationAdmission, Resources}
 
   @type workspace_attrs :: map() | nil
   @type placement_update :: %{task: Task.t(), workspace: TaskWorkspace.t() | nil | :not_set}
@@ -378,10 +379,53 @@ defmodule Sacrum.Tasks.Placement do
     end
   end
 
+  @doc "Resource amounts to reserve with a slot. Empty unless the project checks capabilities."
+  @spec reservation(Task.t()) :: Resources.amounts()
+  def reservation(%Task{} = task) do
+    with {:ok, amounts, _} when amounts != %{} <- Resources.split(task.placement_requirements),
+         true <-
+           Repo.exists?(
+             from p in Project,
+               where: p.id == ^task.project_id and p.user_id == ^task.user_id,
+               where: p.require_capabilities
+           ) do
+      amounts
+    else
+      _ -> %{}
+    end
+  end
+
+  @doc """
+  Ranks the task's candidate locations as admission would and says why each is
+  rejected. An existing workspace owner is the only candidate. Reserves nothing.
+  """
+  @spec explain(Task.t()) :: [LocationAdmission.decision()]
+  def explain(%Task{} = task) do
+    owner = Task.workspace_daemon(task)
+    connected = DaemonConnectionRegistry.connected_daemon_ids()
+
+    query =
+      from d in Daemon, where: d.user_id == ^task.user_id and d.status == "active", order_by: d.id
+
+    query = if owner, do: where(query, [d], d.id == ^owner), else: query
+
+    {reachable, offline} =
+      query
+      |> eligible(task)
+      |> Repo.all()
+      |> Enum.split_with(fn {daemon, _, _} -> daemon.id == owner or daemon.id in connected end)
+
+    LocationAdmission.explain(reachable, task) ++
+      for(
+        {daemon, _, _} <- offline,
+        do: %{daemon: daemon, reason: :daemon_unavailable, unmet: []}
+      )
+  end
+
   @doc "Selects an eligible owner for an unassigned task under its placement lock."
   @spec select_connected_daemon(Task.t()) :: {:ok, Daemon.t()} | {:error, atom()}
   def select_connected_daemon(%Task{user_id: user_id} = task) do
-    connected_daemon_ids = Sacrum.DaemonConnectionRegistry.connected_daemon_ids()
+    connected_daemon_ids = DaemonConnectionRegistry.connected_daemon_ids()
 
     if connected_daemon_ids == [] do
       {:error, :daemon_unavailable}

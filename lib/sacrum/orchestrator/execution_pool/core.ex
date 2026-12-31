@@ -6,12 +6,20 @@ defmodule Sacrum.Orchestrator.ExecutionPool.Core do
   or starts running. That key is also its eventual slot ID. Promotion keeps
   the owner and key together, so a pending owner death always identifies the
   right request. Only the GenServer interprets the returned effects.
+
+  A request with resource amounts also needs them to fit the daemon's reported
+  budget. The check and the reservation are one transition. A missing budget
+  fits nothing, and a smaller one never revokes a held reservation.
   """
+
+  alias Sacrum.Tasks.Resources
 
   defstruct next_key: 1,
             in_use: %{},
             in_use_by_scope: %{},
             in_use_by_daemon: %{},
+            budgets: %{},
+            reserved: %{},
             daemon_limits: %{},
             task_groups: %{},
             queue: [],
@@ -50,7 +58,8 @@ defmodule Sacrum.Orchestrator.ExecutionPool.Core do
       scope: scope(root, opts[:max_concurrency]),
       daemon_id: daemon,
       task_group_id: group,
-      attempt_id: opts[:attempt_id]
+      attempt_id: opts[:attempt_id],
+      resources: opts[:resources] || %{}
     }
 
     {bound, reversed} = bind(core, request, opts[:daemon_max_concurrency])
@@ -178,6 +187,14 @@ defmodule Sacrum.Orchestrator.ExecutionPool.Core do
     serve_queue(%{core | daemon_limits: limits}, [])
   end
 
+  @doc "Replaces what the daemon can offer. A nil budget withdraws an expired report."
+  @spec update_daemon_budget(t(), String.t(), Resources.amounts() | nil) :: transition()
+  def update_daemon_budget(core, daemon, nil),
+    do: {%{core | budgets: Map.delete(core.budgets, daemon)}, []}
+
+  def update_daemon_budget(core, daemon, budget),
+    do: serve_queue(%{core | budgets: Map.put(core.budgets, daemon, budget)}, [])
+
   @spec release_task_group(t(), String.t() | nil) :: transition()
   def release_task_group(core, group) do
     busy? =
@@ -226,8 +243,24 @@ defmodule Sacrum.Orchestrator.ExecutionPool.Core do
       core
       | in_use_by_daemon: adjust_counter(core.in_use_by_daemon, request.daemon_id, delta),
         in_use_by_scope:
-          adjust_counter(core.in_use_by_scope, request.scope && request.scope.id, delta)
+          adjust_counter(core.in_use_by_scope, request.scope && request.scope.id, delta),
+        reserved: adjust_reserved(core.reserved, request, delta)
     }
+  end
+
+  defp adjust_reserved(reserved, %{daemon_id: daemon, resources: resources}, _delta)
+       when is_nil(daemon) or resources == %{},
+       do: reserved
+
+  defp adjust_reserved(reserved, %{daemon_id: daemon, resources: resources}, delta) do
+    amounts =
+      Enum.reduce(resources, Map.get(reserved, daemon, %{}), fn {name, amount}, amounts ->
+        adjust_counter(amounts, name, delta * amount)
+      end)
+
+    if amounts == %{},
+      do: Map.delete(reserved, daemon),
+      else: Map.put(reserved, daemon, amounts)
   end
 
   defp adjust_counter(counts, nil, _delta), do: counts
@@ -245,7 +278,18 @@ defmodule Sacrum.Orchestrator.ExecutionPool.Core do
     scope = request.scope
 
     (limit in [nil, :infinity] or Map.get(core.in_use_by_daemon, daemon, 0) < limit) and
-      (is_nil(scope) or Map.get(core.in_use_by_scope, scope.id, 0) < scope.limit)
+      (is_nil(scope) or Map.get(core.in_use_by_scope, scope.id, 0) < scope.limit) and
+      resources_available?(core, request)
+  end
+
+  # Like the daemon limit, a budget applies only once a daemon is known.
+  defp resources_available?(_core, %{daemon_id: nil}), do: true
+
+  defp resources_available?(core, %{daemon_id: daemon, resources: resources}) do
+    reserved = Map.get(core.reserved, daemon, %{})
+    budget = Map.get(core.budgets, daemon, %{})
+
+    Resources.shortages(resources, reserved, budget) == []
   end
 
   @spec status(t()) :: map()
@@ -263,6 +307,8 @@ defmodule Sacrum.Orchestrator.ExecutionPool.Core do
       in_use_by_scope: core.in_use_by_scope,
       in_use_by_daemon: core.in_use_by_daemon,
       task_groups: core.task_groups,
+      budgets: core.budgets,
+      reserved: core.reserved,
       per_daemon: per_daemon
     }
   end

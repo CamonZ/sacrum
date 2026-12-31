@@ -204,6 +204,15 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
       end)
     end
 
+    @desc "Candidate locations for a task in admission order. Reserves nothing."
+    field :placement_decisions, non_null(list_of(non_null(:placement_decision))) do
+      arg(:task_id, non_null(:uuid4))
+
+      resolve(fn %{task_id: id}, %{context: %{current_user: user}} ->
+        Accounts.Tasks.placement_decisions(user.id, id)
+      end)
+    end
+
     field :list_ready, list_of(:task) do
       arg(:project_id, non_null(:uuid4))
 
@@ -254,6 +263,17 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
         end
       end)
     end
+  end
+
+  object :placement_decision do
+    field :daemon_id, non_null(:uuid4), resolve: fn row, _, _ -> {:ok, row.daemon.id} end
+    field :location_id, :uuid4, resolve: fn row, _, _ -> {:ok, row.daemon.location_id} end
+
+    @desc "Null when the location can take the work now, otherwise an admission reason code."
+    field :reason, :string
+
+    @desc "Requirements or resource names behind the reason, when it concerns specific ones."
+    field :unmet, non_null(list_of(non_null(:string)))
   end
 
   object :task_mutations do

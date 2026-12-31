@@ -327,4 +327,35 @@ defmodule Sacrum.Orchestrator.ExecutionPoolTest do
       assert status.queue_length == 0
     end
   end
+
+  describe "resource budgets" do
+    test "an unrefreshed budget expires, so waiters need a new report" do
+      pool = start_supervised!({ExecutionPool, name: nil, budget_ttl_ms: 20}, id: :expiring)
+      :ok = ExecutionPool.update_daemon_budget(pool, "d", %{"memory_mib" => 4})
+      wait_for_expiry(pool, "d", 200)
+
+      opts = [daemon_id: "d", resources: %{"memory_mib" => 4}]
+      ref = ExecutionPool.request_slot_async(pool, self(), opts)
+      assert ExecutionPool.pool_status(pool).queue_length == 1
+
+      :ok = ExecutionPool.update_daemon_budget(pool, "d", %{"memory_mib" => 4})
+      assert_receive {:execution_slot, ^ref, {:ok, _}}
+    end
+
+    test "the timer of a replaced report cannot expire its successor", %{pool: pool} do
+      :ok = ExecutionPool.update_daemon_budget(pool, "d", %{"memory_mib" => 1})
+      %{budget_timers: %{"d" => replaced}} = :sys.get_state(pool)
+      :ok = ExecutionPool.update_daemon_budget(pool, "d", %{"memory_mib" => 2})
+
+      send(pool, {:timeout, replaced, {:budget_expired, "d"}})
+      assert ExecutionPool.pool_status(pool).budgets == %{"d" => %{"memory_mib" => 2}}
+    end
+
+    defp wait_for_expiry(pool, daemon, tries) when tries > 0 do
+      if is_map_key(ExecutionPool.pool_status(pool).budgets, daemon) do
+        Process.sleep(5)
+        wait_for_expiry(pool, daemon, tries - 1)
+      end
+    end
+  end
 end

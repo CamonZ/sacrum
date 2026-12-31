@@ -660,3 +660,38 @@ Replay a failure with the printed `--seed`.
 
 Batched fields resolve after every root field. In a document with several
 mutations, `locations` therefore reflects all of them.
+
+## Resource reservation verification
+
+A grant or dispatch never leaves a location's reservations above its current
+budget, and reservations always equal the sum held by live owners, however often
+one is released.
+
+`formal/Reservations.tla` checks this for three requests of sizes 2, 2 and 1
+against budgets of 0 (expired) to 4, with reports, expiry, cancellation and one
+repeated release in any order. `scripts/verify` runs it (4771 states generated,
+585 distinct, depth 9). It covers one resource on one location and one pool
+process. Bounded waiting is not promised or checked.
+
+| Model constant | Implementation | FALSE violates |
+| --- | --- | --- |
+| Atomic | `ExecutionPool.Core` checks and charges in one transition | WithinBudget: the budget changes between check and grant |
+| Once | `Core.release_slot/2` ignores a slot that is not held | Ledger: a repeated release returns the amount twice |
+| Recheck | `ExecutionDispatcher.reserve/5` checks the ledger again | WithinBudget: work dispatches after its budget expired |
+
+Reproduce a negative control, expecting exit 12, with
+
+```sh
+cfg=$(mktemp)
+sed 's/Atomic = TRUE/Atomic = FALSE/' formal/Reservations.cfg > "$cfg"
+npx --yes everystate@0.4.1 -json -config "$cfg" formal/Reservations.tla
+```
+
+`execution_pool_model_test.exs` runs generated requests, reports, expiries,
+releases and owner deaths against the pure core and the server, comparing both
+with a ledger recomputed from live owners. `resource_admission_test.exs`
+compares ranking with an oracle over generated fleets: disconnected and stale
+daemons, missing Git, Linux against Xcode, saturation, budgets and pins. It also
+replays the Once and Recheck counterexamples through real dispatch. Ranking is a
+pure rule over those facts and has no formal model. Replay a property failure
+with the seed ExUnit prints.

@@ -5,6 +5,7 @@ defmodule Sacrum.Repo.Schemas.Task do
   alias Sacrum.Repo.Schemas.TaskDependency
   alias Sacrum.Repo.Schemas.TaskSection
   alias Sacrum.Repo.Schemas.TaskWorkspace
+  alias Sacrum.Tasks.Resources
 
   @type t :: %__MODULE__{}
   @primary_key {:id, :binary_id, autogenerate: true}
@@ -236,9 +237,13 @@ defmodule Sacrum.Repo.Schemas.Task do
     changeset
     |> validate_required(:placement_requirements)
     |> validate_change(:placement_requirements, fn field, values ->
-      if Enum.all?(values, &(is_binary(&1) and String.trim(&1) != "")),
-        do: [],
-        else: [{field, "must contain nonblank requirements"}]
+      with true <- Enum.all?(values, &(is_binary(&1) and String.trim(&1) != "")),
+           {:ok, _amounts, _capabilities} <- Resources.split(values) do
+        []
+      else
+        false -> [{field, "must contain nonblank requirements"}]
+        {:error, _invalid} -> [{field, "must request each resource once as a positive integer"}]
+      end
     end)
   end
 

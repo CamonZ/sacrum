@@ -7,6 +7,7 @@ npm exec --yes --package=everystate@0.4.1 -- sh -ec '
   everystate -json -config formal/LocationExchange.cfg formal/LocationExchange.tla
   everystate -json -config formal/ArtifactRevisions.cfg formal/ArtifactRevisions.tla
   everystate -json -config formal/CheckoutInventory.cfg formal/CheckoutInventory.tla
+  everystate -json -config formal/Reservations.cfg formal/Reservations.tla
   mix test formal/admission_test.exs
 '
 

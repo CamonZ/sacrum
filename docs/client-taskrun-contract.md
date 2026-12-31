@@ -994,6 +994,45 @@ closed. Use requirements such as `os:macos`, `tool:xcode`, `provider:openai`
 or `harness:codex`. Plain names also match. Xcode requires macOS or Darwin
 and a ready tool. A configured current-step provider is required automatically.
 
+### Resource requests
+
+`placementRequirements` also accepts amounts to reserve while a step runs:
+`cpu_cores:4`, `memory_mib:8192`, `disk_mib:20480` and `accelerator:cuda:1`.
+Amounts are positive integers and each resource may appear once. Anything else
+under these names is rejected when the task is saved. Like capabilities, they
+apply only when the project sets `requireCapabilities`.
+
+A location's budget is its latest
+[resource report](daemon-telemetry-contract.md#report-format), valid for 90
+seconds. The execution pool compares the request with the budget minus active
+reservations and reserves it together with the slot, in one step. Releasing the
+slot or losing its owner returns the reservation once. A smaller or expired
+budget blocks new work but never revokes a held reservation. Dispatch checks
+again. If the reservations no longer fit, the run stays active without an
+execution and the recovery scan retries it. Once the execution is committed, a
+failed readiness check during delivery still fails the run, as for capabilities.
+
+Waiting requests are granted in order when they fit, so smaller requests can
+overtake a large one and there is no bound on its wait. Reservations live in
+memory. After a server restart they return as runs reacquire their slots.
+
+Read `placementDecisions(taskId:)` to see where a task could go now.
+
+```graphql
+{ placementDecisions(taskId: "...") { daemonId locationId reason unmet } }
+```
+
+Rows follow admission order and the first one with a null `reason` is chosen. An
+assigned workspace owner is the only row, and a pin excludes other locations. A
+location excluded by `requireLocations` alone is not listed. See
+`Project.availability` for those. Reasons are `daemon_unavailable`,
+`checkout_not_ready`, `location_offline`, `location_draining`,
+`missing_capability`, `location_degraded`, `location_saturated`,
+`resources_unknown` (no report in 90 seconds) and `insufficient_resources`.
+`unmet` names the requirements or resources involved. The query reserves nothing.
+
+### Selection and rollback
+
 Automatic selection prefers fewer occupied slots, breaking ties by daemon ID.
 The execution pool serializes concurrent grants. A queue assignment does
 not reserve capacity. Admission rechecks eligibility and delivery checks
