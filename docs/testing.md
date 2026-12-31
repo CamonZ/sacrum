@@ -601,3 +601,40 @@ independent model after every command, covering arbitrary workflow and logical
 names, replays, rollbacks, unpersisted outputs and another account.
 `artifact_revisions_concurrency_test.exs` races first writes and the Locked
 counterexample, releasing the contended row only once every writer waits on it.
+
+## Checkout inventory verification
+
+Within one account and location, the discovered projects equal the newest
+accepted complete snapshot plus every accepted partial sent after it. Arrival
+order and repetition do not matter. Only an owner changes execution policy.
+
+`formal/CheckoutInventory.tla` checks both rules. The bound is two projects,
+three snapshots and two generations, with disconnects, owner decisions and any
+sent snapshot arriving late, repeatedly or never. `scripts/verify` runs it
+(352881 states generated, 129327 distinct, depth 12). It assumes atomic
+PostgreSQL commits and omits readiness, origin matching, project deletion and
+credential changes.
+
+| Model constant | Implementation | FALSE violates |
+| --- | --- | --- |
+| Ordered | Generation match and increasing sequence under `FOR UPDATE` | Converges: a delayed snapshot overwrites a newer one |
+| Merge | Only complete snapshots delete unlisted `project_checkouts` | Converges: a partial erases an unrelated project |
+| Keep | Discovery never writes `project_locations` | OwnerDecides: rediscovery changes the policy |
+
+Reproduce a negative control, expecting exit 12, with
+
+```sh
+cfg=$(mktemp)
+sed 's/Ordered = TRUE/Ordered = FALSE/' formal/CheckoutInventory.cfg > "$cfg"
+npx --yes everystate@0.4.1 -json -config "$cfg" formal/CheckoutInventory.tla
+```
+
+`checkout_inventory_property_test.exs` compares production with an oracle over
+generated histories, adding readiness, foreign project IDs and a second account
+that binds the same location UUID. `checkout_inventory_concurrency_test.exs`
+holds the inventory row until all contenders wait on it.
+`checkout_inventory_channel_test.exs` replays the counterexamples over the
+daemon channel with a real disconnect and reconnect.
+`repository_origin_test.exs` generates remotes from a known identity, so its
+oracle never parses. Origin rules are pure string validation and have no formal
+model. Replay a property failure with the seed ExUnit prints.

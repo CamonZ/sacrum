@@ -18,7 +18,7 @@ defmodule SacrumWeb.DaemonChannel do
 
   use Phoenix.Channel
 
-  alias Sacrum.Accounts.{ProjectLocations, WorkspaceReads}
+  alias Sacrum.Accounts.{CheckoutInventories, ProjectLocations, WorkspaceReads}
   alias Sacrum.DaemonHealth
   alias Sacrum.Realtime.CommandBroadcaster
   alias Sacrum.Repo.Daemons, as: DaemonsRepo
@@ -27,6 +27,7 @@ defmodule SacrumWeb.DaemonChannel do
   alias Sacrum.Tasks.Placement
   alias SacrumWeb.AccountChannel
 
+  @location_events ~w(project_locations checkout_report inventory_open checkout_inventory)
   @revalidate_interval :daemon_session_revalidate_interval_ms
 
   @spec join(String.t(), map(), Phoenix.Socket.t()) ::
@@ -88,13 +89,13 @@ defmodule SacrumWeb.DaemonChannel do
   end
 
   @impl true
-  def handle_in(event, payload, socket) when event in ["project_locations", "checkout_report"] do
+  def handle_in(event, payload, socket) when event in @location_events do
     case DaemonsRepo.revalidate_access(socket.assigns.daemon_id, socket.assigns.credential_id) do
       {:ok, daemon, _} ->
         result = reconcile(event, payload, daemon)
 
         socket =
-          if match?({:ok, _}, result) and event == "checkout_report",
+          if match?({:ok, _}, result) and event in ["checkout_report", "checkout_inventory"],
             do: retry_deferred(socket),
             else: socket
 
@@ -251,6 +252,35 @@ defmodule SacrumWeb.DaemonChannel do
       {:ok, row} -> {:ok, %{sequence: row.sequence}}
       {:error, :stale} -> {:error, %{reason: "stale_report"}}
       _ -> {:error, %{reason: "invalid_report"}}
+    end
+  end
+
+  defp reconcile("inventory_open", payload, daemon) when payload == %{} do
+    case CheckoutInventories.open(daemon) do
+      {:ok, inventory} ->
+        {:ok, %{version: 1, generation: inventory.generation, sequence: inventory.sequence}}
+
+      {:error, :location_unbound} ->
+        {:error, %{reason: "location_unbound"}}
+
+      {:error, _} ->
+        {:error, %{reason: "inventory_unavailable"}}
+    end
+  end
+
+  defp reconcile("checkout_inventory", payload, daemon) do
+    case CheckoutInventories.report(daemon, payload) do
+      {:ok, accepted} ->
+        {:ok, accepted}
+
+      {:error, {:unknown_projects, ids}} ->
+        {:error, %{reason: "unknown_project", project_ids: ids}}
+
+      {:error, :stale} ->
+        {:error, %{reason: "stale_report"}}
+
+      {:error, reason} ->
+        {:error, %{reason: Atom.to_string(reason)}}
     end
   end
 

@@ -2,9 +2,39 @@ defmodule Sacrum.Repo.ProjectLocations do
   @moduledoc "Serializes owner changes and daemon observations for project locations."
   import Ecto.Query
   alias Sacrum.Repo
-  alias Sacrum.Repo.Schemas.{ApiToken, Daemon, Project, ProjectLocation, Task, TaskWorkspace}
+
+  alias Sacrum.Repo.Schemas.{
+    ApiToken,
+    CheckoutInventory,
+    Daemon,
+    Project,
+    ProjectCheckout,
+    ProjectLocation,
+    Task,
+    TaskWorkspace
+  }
 
   @fresh_seconds 300
+
+  @typedoc "Independent discovery, policy and readiness facts for one project and location."
+  @type availability :: %{
+          location_id: binary(),
+          discovery: :unknown | :present | :absent,
+          policy: :undecided | :allowed | :denied,
+          readiness: :unknown | :stale | :not_ready | :ready,
+          available: boolean(),
+          discovered_at: DateTime.t() | nil
+        }
+
+  # Only a complete inventory proves absence. Without one, clients that never
+  # send inventories keep their membership-based eligibility.
+  defmacrop checkout_ready(membership, checkout, inventory, cutoff) do
+    quote do
+      unquote(membership).enabled and unquote(membership).ready and
+        unquote(membership).reported_at > unquote(cutoff) and
+        (not is_nil(unquote(checkout).project_id) or is_nil(unquote(inventory).completed_at))
+    end
+  end
 
   @spec list(binary(), binary()) :: [ProjectLocation.t()]
   def list(user_id, project_id) do
@@ -14,6 +44,54 @@ defmodule Sacrum.Repo.ProjectLocations do
         order_by: m.location_id
     )
   end
+
+  @doc "Availability by project for every location that is discovered there or has a policy."
+  @spec availability(binary(), [binary()]) :: %{binary() => [availability()]}
+  def availability(user_id, project_ids) do
+    cutoff = freshness_cutoff()
+
+    Daemon
+    |> join(:inner, [d], p in Project, on: p.user_id == d.user_id)
+    |> where([d, p], d.user_id == ^user_id and p.id in ^project_ids)
+    |> order_by([d], d.location_id)
+    |> join_checkouts()
+    |> where([_, _, m, c], not is_nil(m.project_id) or not is_nil(c.project_id))
+    |> select([d, p, m, c, i], %{
+      project_id: p.id,
+      location_id: d.location_id,
+      enabled: m.enabled,
+      ready: m.ready,
+      fresh: m.reported_at > ^cutoff,
+      discovered_at: c.reported_at,
+      completed_at: i.completed_at,
+      available: coalesce(checkout_ready(m, c, i, ^cutoff), false)
+    })
+    |> Repo.all()
+    |> Enum.group_by(& &1.project_id, &describe/1)
+  end
+
+  defp describe(row) do
+    row
+    |> Map.take([:location_id, :available, :discovered_at])
+    |> Map.merge(%{
+      discovery: discovery(row),
+      policy: policy(row.enabled),
+      readiness: readiness(row)
+    })
+  end
+
+  defp discovery(%{discovered_at: %DateTime{}}), do: :present
+  defp discovery(%{completed_at: %DateTime{}}), do: :absent
+  defp discovery(_), do: :unknown
+
+  defp policy(nil), do: :undecided
+  defp policy(true), do: :allowed
+  defp policy(false), do: :denied
+
+  defp readiness(%{ready: nil}), do: :unknown
+  defp readiness(%{fresh: false}), do: :stale
+  defp readiness(%{ready: true}), do: :ready
+  defp readiness(%{ready: false}), do: :not_ready
 
   @spec desired(Daemon.t()) :: [map()]
   def desired(%Daemon{location_id: nil}), do: []
@@ -118,18 +196,29 @@ defmodule Sacrum.Repo.ProjectLocations do
 
   @spec candidates(Ecto.Query.t(), binary()) :: Ecto.Query.t()
   def candidates(query, project_id) do
-    cutoff = DateTime.add(DateTime.utc_now(), -@fresh_seconds)
+    cutoff = freshness_cutoff()
 
-    from d in query,
-      join: p in Project,
-      on: p.user_id == d.user_id and p.id == ^project_id,
+    query
+    |> join(:inner, [d], p in Project, on: p.user_id == d.user_id and p.id == ^project_id)
+    |> join_checkouts()
+    |> where(
+      [_, p, m, c, i],
+      p.require_capabilities or not p.require_locations or checkout_ready(m, c, i, ^cutoff)
+    )
+    |> select([d, p, m, c, i], {d, p.require_capabilities, checkout_ready(m, c, i, ^cutoff)})
+  end
+
+  defp join_checkouts(query) do
+    from [d, p] in query,
       left_join: m in ProjectLocation,
       on: m.project_id == p.id and m.location_id == d.location_id,
-      where:
-        p.require_capabilities or not p.require_locations or
-          (m.enabled and m.ready and m.reported_at > ^cutoff),
-      select: {d, p.require_capabilities, m.enabled and m.ready and m.reported_at > ^cutoff}
+      left_join: c in ProjectCheckout,
+      on: c.project_id == p.id and c.location_id == d.location_id,
+      left_join: i in CheckoutInventory,
+      on: i.user_id == d.user_id and i.location_id == d.location_id
   end
+
+  defp freshness_cutoff, do: DateTime.add(DateTime.utc_now(), -@fresh_seconds)
 
   @doc "Current API token, workspace owner and enabled membership in a single snapshot."
   @spec read_owner(binary(), binary(), binary(), binary(), binary()) ::

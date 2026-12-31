@@ -19,6 +19,41 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
     field :reported_at, :datetime
   end
 
+  enum :checkout_discovery do
+    value(:unknown, description: "No complete inventory has covered this location.")
+    value(:present, description: "An accepted inventory listed the project.")
+    value(:absent, description: "A complete inventory omitted the project.")
+  end
+
+  enum :checkout_policy do
+    value(:undecided, description: "The owner has not set a policy. Execution is not allowed.")
+    value(:allowed)
+    value(:denied)
+  end
+
+  enum :checkout_readiness do
+    value(:unknown, description: "No checkout report for the current policy generation.")
+    value(:stale, description: "The last checkout report is five minutes old or more.")
+    value(:not_ready)
+    value(:ready)
+  end
+
+  object :project_availability do
+    field :location_id, non_null(:uuid4)
+    field :discovery, non_null(:checkout_discovery)
+    field :policy, non_null(:checkout_policy)
+    field :readiness, non_null(:checkout_readiness)
+
+    @desc """
+    Allowed, freshly ready and not absent. Daemon connection, capacity and
+    capabilities are checked separately at admission.
+    """
+    field :available, non_null(:boolean)
+
+    @desc "When an accepted inventory last listed the project. Null unless present."
+    field :discovered_at, :datetime
+  end
+
   object :project do
     field :require_capabilities, non_null(:boolean)
     field :require_locations, non_null(:boolean)
@@ -28,6 +63,18 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
         {:ok, Accounts.ProjectLocations.list(user.id, project.id)}
       end)
     end
+
+    @desc "Every location with a discovered checkout or an owner policy for this project."
+    field :availability, non_null(list_of(non_null(:project_availability))) do
+      resolve(fn project, _, %{context: %{current_user: user}} ->
+        batch({Accounts.ProjectLocations, :availability, user.id}, project.id, fn results ->
+          {:ok, Map.get(results, project.id, [])}
+        end)
+      end)
+    end
+
+    @desc "Canonical Git remote (`host[:port]/path`) that checkout inventories match."
+    field :origin, :string
 
     field :id, :id
     field :name, :string
@@ -98,6 +145,7 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
       arg(:name, non_null(:string))
       arg(:description, :string)
       arg(:slug, :string)
+      arg(:origin, :string)
       arg(:key_prefix, :string)
 
       arg(:codex_installed, non_null(:boolean),
@@ -120,6 +168,7 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
       arg(:name, :string)
       arg(:description, :string)
       arg(:slug, :string)
+      arg(:origin, :string)
       arg(:key_prefix, :string)
 
       resolve(fn %{id: id} = args, %{context: %{current_user: user}} ->

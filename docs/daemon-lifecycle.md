@@ -314,7 +314,7 @@ legacy daemons can continue to execute without reporting.
    ```
 
    Use a full lowercase Git object ID (40 or 64 hex digits), or null when
-   unready. Keep paths, remotes, credentials and diagnostics local. Start at
+   unready. Keep paths, remotes, credentials and diagnostics out of this report. Start at
    sequence 1 and increment per generation for each new observation, up to
    2147483647. Exact retries acknowledge the same sequence without refreshing
    the server receipt time. On `stale_report`, refetch membership and observe
@@ -332,3 +332,94 @@ For rollback, explicitly set `requireLocations` to false before reverting
 clients or Sacrum. This restores legacy eligibility, including for disabled
 locations. Retain the migration and membership data. An older server cannot
 enforce the policy. Verify fresh reports before reactivation.
+
+## Checkout inventories
+
+An inventory tells Sacrum which projects have a checkout at a location. Three
+facts stay separate, and none implies another.
+
+| Fact | Set by | GraphQL `project.availability` |
+| --- | --- | --- |
+| Discovery | `checkout_inventory` from the bound daemon | `UNKNOWN`, `PRESENT`, `ABSENT` |
+| Execution policy | Owner, through `setProjectLocation` | `UNDECIDED`, `ALLOWED`, `DENIED` |
+| Readiness | `checkout_report` for the current policy generation | `UNKNOWN`, `STALE`, `NOT_READY`, `READY` |
+
+`available` is true when policy is `ALLOWED`, readiness is `READY` and discovery
+is not `ABSENT`. `requireLocations` and `requireCapabilities` enforce the same
+rule. Connection, capacity and capabilities are still checked at admission.
+Discovery alone never permits execution, and rediscovery never changes a denial.
+An undecided project appears in `availability` but not in `locations`.
+
+1. After each join, send `inventory_open` with `{}` on `daemon:<daemon_id>`. The
+   reply is `{"version": 1, "generation": "<uuid>", "sequence": 0}`. The server
+   issues the generation, and every snapshot from an earlier one becomes stale.
+   This inventory generation is unrelated to the policy generation returned by
+   `project_locations`.
+2. Send `checkout_inventory` with exactly these fields. Start at sequence 1 and
+   increase it for every new observation, up to 2147483647.
+
+   ```json
+   {
+     "version": 1,
+     "generation": "256ce807-993e-4eab-a8af-6491226901f3",
+     "sequence": 1,
+     "complete": true,
+     "checkouts": [
+       {"origin": "git@example.com:team/app.git"},
+       {"project_id": "417cc959-76bc-4918-b9e3-892530a4ecc5"}
+     ]
+   }
+   ```
+
+   A complete snapshot replaces the location's discoveries. A partial one
+   (`"complete": false`) only adds to them. Use partial snapshots when a scan was
+   interrupted or has more than 500 entries, which is the limit per snapshot.
+3. The reply contains the accepted `sequence` and `project_ids`, all projects now
+   discovered at this location. Origins that match no project are ignored and
+   not stored. Resending an identical snapshot is safe.
+4. Send a complete snapshot periodically and after local checkouts change.
+   Matching happens on acceptance, so a new project or a changed origin takes
+   effect with the next new sequence.
+
+Rejected snapshots change nothing, and their sequence can be reused.
+
+| `reason` | Action |
+| --- | --- |
+| `stale_report` | Rescan and send a higher sequence, or reopen after reconnecting |
+| `unknown_project` | Drop the listed `project_ids`. Deleted and foreign projects look the same |
+| `invalid_origin` | Remove credentials, or omit a remote that is not a supported URL |
+| `invalid_report` | Fix the payload |
+| `location_unbound` | Bind a location with exchange v2 |
+| `inventory_unavailable` | The daemon was removed. Enroll again |
+
+Disconnecting keeps discoveries, and readiness still expires after five minutes.
+Deleting a project or daemon deletes its discoveries.
+
+### Origin matching
+
+The owner authorizes a remote with `origin` on `createProject` or
+`updateProject`. Null clears it. A daemon's origin matches only projects in its
+own account, and several projects can share one origin, as in a monorepo.
+
+Sacrum stores and compares `host[:port]/path`. It lowercases the host, keeps path
+case, and drops the scheme, default port, SSH login name, trailing slashes and
+`.git`. HTTP(S), `git://`, `ssh://`, `user@host:path` and the canonical form are
+accepted, up to 1024 bytes. Any HTTP userinfo, SSH password, query or fragment is
+rejected without echoing the value. Local paths, `file://` and IPv6 literals are
+unsupported. Clients must still strip credentials before sending, because
+Sacrum cannot recognize a secret placed inside a path.
+
+### Non-Git associations
+
+For a directory without a supported remote, the user links it to a project on
+that machine and the daemon sends `{"project_id": "<uuid>"}`. The link and its
+path stay local. The project must belong to the daemon's account.
+
+### Adoption and rollback
+
+Deploy the additive migration and Sacrum before the clients. A location that has
+never sent a complete snapshot reports `UNKNOWN`, and its eligibility stays as it
+was. After its first complete snapshot, unlisted projects are `ABSENT` even if a
+later client version stops sending inventories. Before downgrading a client, send
+a complete snapshot listing every project it should keep serving. An older Sacrum
+ignores discovery and reverts to policy and readiness alone.
