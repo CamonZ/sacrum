@@ -3,6 +3,7 @@ defmodule Sacrum.Accounts.ProjectLocations do
   alias Sacrum.Repo.ProjectLocations
 
   defdelegate list(user_id, project_id), to: ProjectLocations
+  defdelegate owned(user_id), to: ProjectLocations
   defdelegate availability(user_id, project_ids), to: ProjectLocations
   defdelegate set(user_id, project_id, location_id, enabled), to: ProjectLocations
   defdelegate desired(daemon), to: ProjectLocations

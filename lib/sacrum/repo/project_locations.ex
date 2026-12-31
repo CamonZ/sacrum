@@ -38,11 +38,16 @@ defmodule Sacrum.Repo.ProjectLocations do
 
   @spec list(binary(), binary()) :: [ProjectLocation.t()]
   def list(user_id, project_id) do
-    Repo.all(
-      from m in ProjectLocation,
-        where: m.user_id == ^user_id and m.project_id == ^project_id,
-        order_by: m.location_id
-    )
+    user_id
+    |> owned()
+    |> where(project_id: ^project_id)
+    |> Repo.all()
+  end
+
+  @doc "Memberships of one account in listing order, for single and batched reads."
+  @spec owned(binary()) :: Ecto.Query.t()
+  def owned(user_id) do
+    from m in ProjectLocation, where: m.user_id == ^user_id, order_by: m.location_id
   end
 
   @doc "Availability by project for every location that is discovered there or has a policy."
