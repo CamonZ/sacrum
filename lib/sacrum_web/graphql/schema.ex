@@ -5,6 +5,9 @@ defmodule SacrumWeb.Graphql.Schema do
 
   use Absinthe.Schema
 
+  alias Sacrum.Accounts.ProjectLocations
+  alias Sacrum.Repo.Schemas.ProjectLocation
+
   # Import all type modules
   import_types(SacrumWeb.Graphql.Types.CustomScalars)
   import_types(SacrumWeb.Graphql.Types.ProjectType)
@@ -72,8 +75,17 @@ defmodule SacrumWeb.Graphql.Schema do
       |> Dataloader.add_source(Sacrum.Accounts.StepExecutions, Dataloader.Ecto.new(Sacrum.Repo))
       |> Dataloader.add_source(Sacrum.Accounts.SessionLogs, Dataloader.Ecto.new(Sacrum.Repo))
       |> Dataloader.add_source(Sacrum.Accounts.TaskRuns, Dataloader.Ecto.new(Sacrum.Repo))
+      |> Dataloader.add_source(ProjectLocations, project_locations_source(ctx))
 
     Map.put(ctx, :loader, loader)
+  end
+
+  defp project_locations_source(ctx) do
+    Dataloader.Ecto.new(Sacrum.Repo,
+      query: fn ProjectLocation, _args ->
+        ProjectLocations.owned(ctx.current_user.id)
+      end
+    )
   end
 
   @spec plugins() :: [atom()]

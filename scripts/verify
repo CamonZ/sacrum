@@ -23,4 +23,5 @@ fi
 elan run --install "$(cat lean-toolchain)" lean --version
 lean -DwarningAsError=true formal/WorkspaceRead.lean
 lean -DwarningAsError=true formal/CapabilityKeys.lean
+lean -DwarningAsError=true formal/ProjectLocations.lean
 mix test formal/session_test.exs

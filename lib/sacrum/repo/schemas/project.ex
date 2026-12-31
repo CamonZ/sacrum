@@ -29,6 +29,7 @@ defmodule Sacrum.Repo.Schemas.Project do
     belongs_to :user, Sacrum.Repo.Schemas.User
     has_many :workflows, Sacrum.Repo.Schemas.Workflow
     has_many :tasks, Sacrum.Repo.Schemas.Task
+    has_many :locations, Sacrum.Repo.Schemas.ProjectLocation
 
     timestamps(type: :utc_datetime_usec)
   end

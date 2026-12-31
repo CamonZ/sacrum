@@ -59,9 +59,7 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
     field :require_locations, non_null(:boolean)
 
     field :locations, non_null(list_of(non_null(:project_location))) do
-      resolve(fn project, _, %{context: %{current_user: user}} ->
-        {:ok, Accounts.ProjectLocations.list(user.id, project.id)}
-      end)
+      resolve(dataloader(Accounts.ProjectLocations))
     end
 
     @desc "Every location with a discovered checkout or an owner policy for this project."

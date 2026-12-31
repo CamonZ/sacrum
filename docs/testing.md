@@ -638,3 +638,25 @@ daemon channel with a real disconnect and reconnect.
 `repository_origin_test.exs` generates remotes from a known identity, so its
 oracle never parses. Origin rules are pure string validation and have no formal
 model. Replay a property failure with the seed ExUnit prints.
+
+## Project location batch verification
+
+`Project.locations` returns exactly the caller's memberships of that project,
+ordered by location. Resolving it for any number of projects adds at most one
+membership query. Other accounts' rows are never returned.
+
+`scripts/verify` proves in `formal/ProjectLocations.lean`, for any rows and
+requested projects, that an account-scoped batch grouped by project equals the
+individual read, including order. `unscopedViolates` is the negative control:
+without the account filter, a loaded foreign project returns its rows. The proof
+assumes both reads see the same snapshot and that Dataloader groups rows by
+project. The read has no concurrent protocol, so there is no TLA+ model.
+
+`project_locations_batch_test.exs` checks both assumptions against PostgreSQL
+with generated overlapping memberships for two accounts that bind the same
+location UUIDs: up to six projects, four locations and six owner decisions per
+project. Its oracle records owner decisions and never reads memberships back.
+Replay a failure with the printed `--seed`.
+
+Batched fields resolve after every root field. In a document with several
+mutations, `locations` therefore reflects all of them.
