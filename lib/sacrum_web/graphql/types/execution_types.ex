@@ -58,7 +58,9 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
 
     field :artifact_links, non_null(list_of(non_null(:run_artifact_link))) do
       resolve(fn run, _, %{context: %{current_user: user}} ->
-        {:ok, Accounts.Artifacts.run_links(user.id, run.project_id, run.id)}
+        batch({Accounts.Artifacts, :run_links, user.id}, run.id, fn links ->
+          {:ok, Map.get(links, run.id, [])}
+        end)
       end)
     end
 

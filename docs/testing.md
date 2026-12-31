@@ -661,6 +661,31 @@ Replay a failure with the printed `--seed`.
 Batched fields resolve after every root field. In a document with several
 mutations, `locations` therefore reflects all of them.
 
+## Run artifact link batch verification
+
+`TaskRun.artifactLinks` returns exactly the caller's links in the run's project
+whose subject is the run or any of its executions, newest first with link ID as
+the tie-breaker. Resolving it for any number of runs adds at most one link
+query. Links of the ticket, another project or another account are never
+returned.
+
+`scripts/verify` proves in `formal/RunArtifactLinks.lean`, for any links,
+executions and requested runs, that the batch grouped by run equals the
+individual read, including order. `unscopedViolates` is the negative control:
+without the project match, another project's link is returned. The proof assumes
+unique run and execution IDs and one snapshot for both reads. The read has no
+concurrent protocol, so there is no TLA+ model.
+
+`run_artifact_links_batch_test.exs` checks the rule against PostgreSQL. The
+generated bound is five runs of three executions, five links per run with
+colliding times, and three shared artifacts that are rewritten afterwards. Its
+oracle records links as they are written and never reads them back. Examples
+cover query counts for one and eight runs, history pages, several projects,
+original artifact revisions and account isolation. Replay a failure with the
+printed `--seed`.
+
+Like `Project.locations`, the field resolves after every root field.
+
 ## Resource reservation verification
 
 A grant or dispatch never leaves a location's reservations above its current
