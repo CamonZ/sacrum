@@ -50,24 +50,54 @@ defmodule Sacrum.Repo.ArtifactLinks do
     end
   end
 
-  @spec run_links(binary(), binary(), binary()) :: [map()]
-  def run_links(user_id, project_id, run_id) do
-    steps =
-      from e in StepExecution,
-        where: e.user_id == ^user_id and e.project_id == ^project_id and e.task_run_id == ^run_id,
-        select: e.id
+  @doc """
+  Links attached to each run or to any of its executions, newest first, by run ID.
 
-    Repo.all(
-      from l in ArtifactLink,
-        join: a in Artifact,
-        on: a.id == l.artifact_id and a.user_id == l.user_id and a.project_id == l.project_id,
-        where: l.user_id == ^user_id and l.project_id == ^project_id,
-        where:
-          (l.subject_type == "task_run" and l.subject_id == ^run_id) or
-            (l.subject_type == "step_execution" and l.subject_id in subquery(steps)),
-        order_by: [desc: l.inserted_at, desc: l.id],
-        select: map(l, [:id, :artifact_id, :subject_id, :subject_type, :logical_name])
+  Runs without links, and runs of other accounts, have no entry.
+  """
+  @spec run_links(binary(), [binary()]) :: %{binary() => [map()]}
+  def run_links(user_id, run_ids) when is_binary(user_id) and is_list(run_ids) do
+    ArtifactLink
+    |> join(:inner, [l], a in Artifact,
+      on: a.id == l.artifact_id and a.user_id == l.user_id and a.project_id == l.project_id
     )
+    |> join(:inner, [l], s in subquery(run_subjects(user_id, run_ids)),
+      on:
+        s.project_id == l.project_id and s.subject_type == l.subject_type and
+          s.subject_id == l.subject_id
+    )
+    |> where([l], l.user_id == ^user_id)
+    |> order_by([l], desc: l.inserted_at, desc: l.id)
+    |> select(
+      [l, _a, s],
+      {s.run_id, map(l, [:id, :artifact_id, :subject_id, :subject_type, :logical_name])}
+    )
+    |> Repo.all()
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+  end
+
+  defp run_subjects(user_id, run_ids) do
+    runs = from r in TaskRun, where: r.user_id == ^user_id and r.id in ^run_ids
+
+    executions =
+      from r in runs,
+        join: e in StepExecution,
+        on: e.task_run_id == r.id and e.user_id == r.user_id and e.project_id == r.project_id,
+        select: %{
+          run_id: r.id,
+          project_id: r.project_id,
+          subject_type: "step_execution",
+          subject_id: e.id
+        }
+
+    from r in runs,
+      select: %{
+        run_id: r.id,
+        project_id: r.project_id,
+        subject_type: "task_run",
+        subject_id: r.id
+      },
+      union_all: ^executions
   end
 
   @spec list_by_subject(String.t(), String.t(), String.t(), String.t()) :: [ArtifactLink.t()]
