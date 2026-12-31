@@ -36,8 +36,11 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Commits do
   defp artifact(data, step, changes) do
     prepared =
       case changes do
-        %{waiting_execution: execution} -> OutputArtifact.prepare(step, execution.output)
-        _ -> OutputArtifact.prepare_completed(data, step)
+        %{waiting_execution: execution} ->
+          OutputArtifact.prepare(step, execution.output, execution.id)
+
+        _ ->
+          OutputArtifact.prepare_completed(data, step)
       end
 
     OutputArtifact.append_upsert_multi(Multi.new(), data, prepared)

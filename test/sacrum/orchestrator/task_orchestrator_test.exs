@@ -403,7 +403,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
                )
 
       pid = start_orchestrator!(task, user)
-      await_dispatch(task, pid)
+      execution_id = await_dispatch(task, pid)
 
       simulate_daemon_completion(task.id, project.id, ~s({"result":"ready"}))
 
@@ -414,12 +414,17 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
                %{
                  filename: "step_result.json",
                  body: ~s({"result":"ready"}),
-                 logical_name: "step_result"
+                 logical_name: "step_result",
+                 producing_execution_id: ^execution_id
                }
              ] =
                Accounts.Artifacts.list_for_subject(user.id, project.id, "task", task.id)
 
-      :gen_statem.stop(pid)
+      simulate_daemon_completion(task.id, project.id, ~s({"result":"unpersisted"}))
+      await_exit(pid)
+
+      assert [%{revision: 1, body: ~s({"result":"ready"}), producing_execution_id: ^execution_id}] =
+               Accounts.Artifacts.list_for_subject(user.id, project.id, "task", task.id)
     end
 
     test "fails without advancing when configured structured output cannot be persisted" do
@@ -472,7 +477,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
                  }
                )
 
-      assert {:ok, _existing} =
+      assert {:ok, %{artifact: existing}} =
                Accounts.Artifacts.create_and_link(
                  user.id,
                  project.id,
@@ -481,7 +486,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
                )
 
       pid = start_orchestrator!(task, user)
-      await_dispatch(task, pid)
+      execution_id = await_dispatch(task, pid)
       simulate_daemon_completion(task.id, project.id, ~s({"result":"ready"}))
       await_dispatch(task, pid)
 
@@ -492,6 +497,18 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
                Accounts.Artifacts.list_for_subject(user.id, project.id, "task", task.id)
 
       assert Jason.decode!(body) == %{"result" => "ready"}
+
+      assert {:ok,
+              [
+                %{revision: 2, body: ^body, producing_execution_id: ^execution_id},
+                %{
+                  revision: 1,
+                  filename: "existing.json",
+                  body: ~s({"result":"existing"}),
+                  producing_execution_id: nil
+                }
+              ]} = Accounts.Artifacts.list_revisions(user.id, existing.id)
+
       :gen_statem.stop(pid)
     end
 
@@ -1763,7 +1780,14 @@ defmodule Sacrum.Orchestrator.TaskOrchestratorTest do
       parent_task = Repo.get!(Sacrum.Repo.Schemas.Task, parent_task.id)
       assert parent_task.current_step_id == final_step.id
 
-      assert [%{logical_name: "children_result", filename: "children_result.json", body: body}] =
+      assert [
+               %{
+                 logical_name: "children_result",
+                 filename: "children_result.json",
+                 body: body,
+                 producing_execution_id: ^waiting_exec_id
+               }
+             ] =
                Accounts.Artifacts.list_for_subject(user.id, project.id, "task", parent_task.id)
 
       assert Jason.decode!(body)["snapshot_type"] == "wait_children_status"

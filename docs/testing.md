@@ -570,3 +570,34 @@ construction. Replay a failure with the printed `--seed`.
 Two names spelled identically in one JSON object collapse during JSON decoding
 and cannot be detected here. Elixir and Rust lowercase a word-final Greek
 capital sigma differently, so avoid it in capability names.
+## Artifact revision verification
+
+Every accepted artifact write keeps its bytes, producer and number forever, the
+artifact row is always the last accepted write, and an execution contributes at
+most one revision per artifact.
+
+`formal/ArtifactRevisions.tla` checks this for one pre-existing artifact, one
+execution delivered twice, a competing execution and one edit without a known
+producer. `scripts/verify` runs it (153 states generated, 129 distinct, depth
+9). It assumes atomic PostgreSQL commits. It leaves out creation of the first
+revision, rollback, deletion and attachments.
+
+| Model constant | Implementation | FALSE violates |
+| --- | --- | --- |
+| Locked | `Repo.Artifacts.update/3` reloads the row `FOR UPDATE` | Preserved: two writers replace one version and a write is lost |
+| Archive | Insert into `artifact_revisions` in the same transaction | Preserved: the replaced version is gone |
+| Dedupe | Producer check on the current and archived versions, backed by a unique index | Once: a replay adds a second revision |
+
+Reproduce a negative control, expecting exit 12, with
+
+```sh
+cfg=$(mktemp)
+sed 's/Locked = TRUE/Locked = FALSE/' formal/ArtifactRevisions.cfg > "$cfg"
+npx --yes everystate@0.4.1 -json -config "$cfg" formal/ArtifactRevisions.tla
+```
+
+`artifact_revisions_property_test.exs` compares generated histories with an
+independent model after every command, covering arbitrary workflow and logical
+names, replays, rollbacks, unpersisted outputs and another account.
+`artifact_revisions_concurrency_test.exs` races first writes and the Locked
+counterexample, releasing the contended row only once every writer waits on it.

@@ -5,6 +5,7 @@ npm exec --yes --package=everystate@0.4.1 -- sh -ec '
   everystate --version | grep -Fx "everystate 0.4.1"
   everystate -json -config formal/Admission.cfg formal/Admission.tla
   everystate -json -config formal/LocationExchange.cfg formal/LocationExchange.tla
+  everystate -json -config formal/ArtifactRevisions.cfg formal/ArtifactRevisions.tla
   mix test formal/admission_test.exs
 '
 
