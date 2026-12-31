@@ -1215,6 +1215,33 @@ workers until all distributed runs, including queued, waiting and stopping
 descendants, have drained. Repeat the check before reverting the application.
 Leave the column installed so older workers create root-affinity trees.
 
+Running legacy trees do not block a downgrade. An older server finishes them
+with the same executions and credentials. It cannot resolve the owner of a
+ticket placed away from its root. The daemon's result is stored but the run
+stays active until a compatible release returns, which then finishes it.
+
+A downgrade replaces the application only. Rolling back the schema is a
+separate, lossy operation that a downgrade never needs. With all workers
+stopped,
+
+```sh
+bin/sacrum eval 'Sacrum.Release.rollback(Sacrum.Repo, 20261230190053)'
+```
+
+raises and changes nothing while the check above fails, for that version and
+any earlier one. The check covers only the environment of the process running
+it and cannot see a worker that is still admitting. `mix ecto.rollback` has no
+such guard and is for development. Once drained, rolling back past the location
+migrations keeps every older column but permanently discards
+
+- `actualDaemonId` and `actualLocationId` of finished runs
+- superseded artifact revisions and the producer of the current one
+- location bindings, memberships, checkout inventories and source revisions
+
+Migrating up again restores the columns, not their contents.
+[Upgrade and downgrade rehearsal](testing.md#upgrade-and-downgrade-rehearsal)
+exercises this boundary.
+
 ## Remote workspace reads v1
 
 Deploy Sacrum first. Reads default to off. Enable with
