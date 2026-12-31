@@ -12,7 +12,7 @@ defmodule Sacrum.Accounts.Artifacts do
   alias Sacrum.Repo
   alias Sacrum.Repo.ArtifactLinks
   alias Sacrum.Repo.Artifacts, as: ArtifactsRepo
-  alias Sacrum.Repo.Schemas.{Artifact, ArtifactLink, ArtifactLinkMetadata}
+  alias Sacrum.Repo.Schemas.{Artifact, ArtifactLink, ArtifactLinkMetadata, ArtifactRevision}
 
   defdelegate run_links(user_id, project_id, run_id), to: ArtifactLinks
 
@@ -35,6 +35,21 @@ defmodule Sacrum.Accounts.Artifacts do
   def get_presentation(user_id, project_id, artifact_id)
       when is_binary(user_id) and is_binary(project_id) and is_binary(artifact_id) do
     ArtifactsRepo.get_presentation(user_id, project_id, artifact_id)
+  end
+
+  @doc """
+  List every version of an artifact in the caller's ownership scope, newest first.
+
+  The first entry is the current version. `producing_execution_id` is nil when
+  no execution is known to have produced a version.
+  """
+  @spec list_revisions(String.t(), String.t()) ::
+          {:ok, [ArtifactRevision.t()]} | {:error, :not_found}
+  def list_revisions(user_id, artifact_id) when is_binary(user_id) and is_binary(artifact_id) do
+    case ArtifactsRepo.list_revisions(user_id, artifact_id) do
+      [] -> {:error, :not_found}
+      revisions -> {:ok, revisions}
+    end
   end
 
   @doc """
@@ -75,7 +90,9 @@ defmodule Sacrum.Accounts.Artifacts do
 
   @doc """
   Appends a scoped artifact insert and its attachment. Builders derive the
-  project and attributes from earlier operations in the same transaction.
+  project and attributes from earlier operations in the same transaction. When
+  the artifact completes a human_input execution, it records that execution as
+  its producer.
   """
   @spec append_create_and_link_multi(
           Multi.t(),
@@ -87,12 +104,15 @@ defmodule Sacrum.Accounts.Artifacts do
     multi
     |> Multi.run(:artifact, fn _, changes ->
       {project_id, attrs} = artifact_params.(changes)
-      ArtifactsRepo.insert(user_id, project_id, attrs)
+      ArtifactsRepo.insert(user_id, project_id, attrs, completed_execution_id(changes))
     end)
     |> Multi.run(:link, fn _, %{artifact: artifact} = changes ->
       ArtifactLinks.insert(user_id, artifact.project_id, artifact.id, link_attrs.(changes))
     end)
   end
+
+  defp completed_execution_id(%{completion: %{execution: execution}}), do: execution.id
+  defp completed_execution_id(_changes), do: nil
 
   # Acquire gate locks before inserting the unique attachment, as draft submission does.
   defp append_artifact_completion(multi, user_id, project_id, artifact, link) do
@@ -112,6 +132,7 @@ defmodule Sacrum.Accounts.Artifacts do
   @doc """
   Update an artifact and optionally replace its sole attachment.
 
+  Changing file fields keeps the superseded version in the artifact's revisions.
   Attachment replacement preserves the existing metadata unless the caller
   supplies a replacement value.
   Artifacts with multiple links require callers to update file fields without
@@ -140,7 +161,8 @@ defmodule Sacrum.Accounts.Artifacts do
   end
 
   @doc """
-  Delete an artifact owned by the user. Its links are deleted by the database cascade.
+  Delete an artifact owned by the user. Its links and revisions are deleted by the
+  database cascade.
   """
   @spec delete(String.t(), String.t()) ::
           {:ok, Artifact.t()} | {:error, Ecto.Changeset.t() | :not_found}

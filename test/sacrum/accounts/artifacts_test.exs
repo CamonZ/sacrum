@@ -7,7 +7,7 @@ defmodule Sacrum.Accounts.ArtifactsTest do
   alias Sacrum.Repo
   alias Sacrum.Repo.ArtifactLinks
   alias Sacrum.Repo.Artifacts, as: ArtifactsRepo
-  alias Sacrum.Repo.Schemas.{Artifact, ArtifactLink}
+  alias Sacrum.Repo.Schemas.{Artifact, ArtifactLink, ArtifactRevision}
   alias Sacrum.Repo.StepExecutions
   alias Sacrum.Repo.TaskSections
   alias Sacrum.Repo.TaskRuns
@@ -558,6 +558,64 @@ defmodule Sacrum.Accounts.ArtifactsTest do
 
       assert {:ok, persisted_artifact} = ArtifactsRepo.get_in_scope(user.id, artifact.id)
       assert persisted_artifact.filename == artifact.filename
+    end
+  end
+
+  describe "list_revisions/2" do
+    setup :setup_artifact_scope
+
+    test "keeps superseded content stable through edits and moves", %{
+      user: user,
+      project: project,
+      task: task
+    } do
+      producer = Ecto.UUID.generate()
+
+      {:ok, artifact} =
+        ArtifactsRepo.insert(
+          user.id,
+          project.id,
+          %{filename: "a.md", body: "one"},
+          producer
+        )
+
+      link_artifact(user, project, artifact, "project", project.id)
+      {:ok, [original]} = Artifacts.list_revisions(user.id, artifact.id)
+      assert %{revision: 1, body: "one", producing_execution_id: ^producer} = original
+
+      assert {:ok, _} = Artifacts.update(user.id, artifact.id, %{filename: "b.md"})
+
+      assert {:ok, _} =
+               Artifacts.update(user.id, artifact.id, %{}, %{
+                 subject_type: "task",
+                 subject_id: task.id,
+                 logical_name: "moved"
+               })
+
+      assert {:ok,
+              [
+                %{revision: 2, filename: "b.md", body: "one", producing_execution_id: nil},
+                ^original
+              ]} = Artifacts.list_revisions(user.id, artifact.id)
+    end
+
+    test "PostgreSQL rejects rewriting a revision and deletion removes the history", %{
+      user: user,
+      project: project
+    } do
+      artifact = create_artifact(user, project, %{body: "one"})
+
+      {:ok, _} = Artifacts.update(user.id, artifact.id, %{body: "two"})
+      revisions = from(r in ArtifactRevision, where: r.artifact_id == ^artifact.id)
+
+      assert_raise Postgrex.Error, ~r/artifact revisions are immutable/, fn ->
+        Repo.update_all(revisions, [set: [body: "forged"]], mode: :savepoint)
+      end
+
+      assert Repo.exists?(revisions)
+      assert {:ok, _} = Artifacts.delete(user.id, artifact.id)
+      refute Repo.exists?(revisions)
+      assert {:error, :not_found} = Artifacts.list_revisions(user.id, artifact.id)
     end
   end
 

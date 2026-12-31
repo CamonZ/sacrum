@@ -511,6 +511,7 @@ defmodule Sacrum.Orchestrator.IntegrationTest do
 
       assert artifact.logical_name == "resolution"
       assert link.subject_id == waiting_execution.id
+      assert artifact.producing_execution_id == waiting_execution.id
 
       await_next_execution(task, 2)
       [completed_gate, next_execution] = executions_for_task(task.id)

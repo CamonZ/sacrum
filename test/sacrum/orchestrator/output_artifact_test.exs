@@ -113,7 +113,7 @@ defmodule Sacrum.Orchestrator.OutputArtifactTest do
 
     data = %FSMData{user_id: user.id, project_id: project.id, task: task, task_run_id: run.id}
     step = %{step() | id: source.id}
-    prepared = OutputArtifact.prepare(step, output)
+    prepared = OutputArtifact.prepare(step, output, execution.id)
 
     for cursor <- [nil, execution.id] do
       scoped = %{data | current_execution_id: cursor}

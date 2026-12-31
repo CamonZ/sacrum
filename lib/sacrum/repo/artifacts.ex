@@ -10,6 +10,7 @@ defmodule Sacrum.Repo.Artifacts do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.Artifact
   alias Sacrum.Repo.Schemas.ArtifactLink
+  alias Sacrum.Repo.Schemas.ArtifactRevision
   alias Sacrum.Repo.Schemas.Project
   alias Sacrum.Repo.Schemas.StepExecution
   alias Sacrum.Repo.Schemas.Task
@@ -37,12 +38,16 @@ defmodule Sacrum.Repo.Artifacts do
     |> fetch_one()
   end
 
-  @spec insert(String.t(), String.t(), map()) ::
+  @spec insert(String.t(), String.t(), map(), Ecto.UUID.t() | nil) ::
           {:ok, Artifact.t()} | {:error, Ecto.Changeset.t()} | {:error, :not_found}
-  def insert(user_id, project_id, attrs \\ %{})
+  def insert(user_id, project_id, attrs \\ %{}, producing_execution_id \\ nil)
       when is_user_project_scope(user_id, project_id) and is_attrs(attrs) do
     if project_exists?(user_id, project_id) do
-      %Artifact{user_id: user_id, project_id: project_id}
+      %Artifact{
+        user_id: user_id,
+        project_id: project_id,
+        producing_execution_id: producing_execution_id
+      }
       |> Artifact.create_changeset(attrs)
       |> Repo.insert()
     else
@@ -50,11 +55,96 @@ defmodule Sacrum.Repo.Artifacts do
     end
   end
 
-  @spec update(Artifact.t(), map()) :: {:ok, Artifact.t()} | {:error, Ecto.Changeset.t()}
-  def update(%Artifact{} = artifact, attrs) when is_attrs(attrs) do
-    artifact
-    |> Artifact.update_changeset(attrs)
-    |> Repo.update()
+  @doc """
+  Replaces an artifact's file content, archiving the version it supersedes.
+
+  The current row is locked and reloaded, so concurrent writes each supersede
+  the version committed before them. An execution contributes at most one
+  revision per artifact: replaying it returns the current version unchanged. A
+  write without a known execution is skipped when it changes nothing.
+  """
+  @spec update(Artifact.t(), map(), Ecto.UUID.t() | nil) ::
+          {:ok, Artifact.t()} | {:error, Ecto.Changeset.t() | :not_found}
+  def update(%Artifact{} = artifact, attrs, producing_execution_id \\ nil)
+      when is_attrs(attrs) do
+    Repo.transact(fn ->
+      with {:ok, current} <- get_in_scope_for_update(artifact.user_id, artifact.id) do
+        current
+        |> Artifact.update_changeset(attrs)
+        |> write_revision(producing_execution_id)
+      end
+    end)
+  end
+
+  defp write_revision(changeset, producing_execution_id) do
+    if recorded?(changeset, producing_execution_id),
+      do: {:ok, changeset.data},
+      else: supersede(changeset, producing_execution_id)
+  end
+
+  defp recorded?(changeset, nil), do: changeset.valid? and changeset.changes == %{}
+
+  defp recorded?(%{data: %{producing_execution_id: id}}, id), do: true
+
+  defp recorded?(%{data: artifact}, execution_id) do
+    ArtifactRevision
+    |> where([r], r.artifact_id == ^artifact.id and r.producing_execution_id == ^execution_id)
+    |> Repo.exists?()
+  end
+
+  defp supersede(%{data: current} = changeset, producing_execution_id) do
+    with {:ok, updated} <-
+           changeset |> Artifact.put_next_revision(producing_execution_id) |> Repo.update(),
+         {:ok, _archived} <- Repo.insert(revision_of(current)) do
+      {:ok, updated}
+    end
+  end
+
+  defp revision_of(artifact) do
+    %ArtifactRevision{
+      artifact_id: artifact.id,
+      revision: artifact.revision,
+      filename: artifact.filename,
+      body: artifact.body,
+      producing_execution_id: artifact.producing_execution_id,
+      written_at: artifact.updated_at
+    }
+  end
+
+  @doc "Lists an artifact's current and superseded versions, newest first, in one snapshot."
+  @spec list_revisions(String.t(), String.t()) :: [ArtifactRevision.t()]
+  def list_revisions(user_id, artifact_id)
+      when is_binary(user_id) and is_binary(artifact_id) do
+    scoped = artifact_in_scope_query(user_id, artifact_id)
+
+    current =
+      select(scoped, [a], %{
+        artifact_id: a.id,
+        revision: a.revision,
+        filename: a.filename,
+        body: a.body,
+        producing_execution_id: a.producing_execution_id,
+        written_at: a.updated_at
+      })
+
+    superseded =
+      scoped
+      |> join(:inner, [a], r in ArtifactRevision, on: r.artifact_id == a.id)
+      |> select([_a, r], %{
+        artifact_id: r.artifact_id,
+        revision: r.revision,
+        filename: r.filename,
+        body: r.body,
+        producing_execution_id: r.producing_execution_id,
+        written_at: r.written_at
+      })
+
+    current
+    |> union_all(^superseded)
+    |> subquery()
+    |> order_by([r], desc: r.revision)
+    |> Repo.all()
+    |> Enum.map(&struct!(ArtifactRevision, &1))
   end
 
   @spec list_for_project(String.t(), String.t()) :: [Artifact.t()]

@@ -92,9 +92,10 @@ both `output_schema` and the following step configuration:
 The orchestrator decodes and validates the completed output, serializes it as
 canonical JSON, and attaches one `.json` artifact to the task under the
 configured logical name before advancing the workflow. If the task already has
-an artifact with that logical name, the artifact is updated in place. This
-replacement behavior makes retries safe and keeps the task's logical name
-stable. Persistence configuration is separate from the daemon's prompt and
+an artifact with that logical name, the artifact keeps its ID and moves to a new
+revision that records the producing execution. The version it replaces stays in
+the artifact's history. Persisting the same execution twice adds nothing, and
+the task's logical name always resolves to the latest revision. Persistence configuration is separate from the daemon's prompt and
 `agent_config`; the daemon only produces the structured output.
 
 Artifact persistence is supported for `execute`, `evaluate`, `route`,

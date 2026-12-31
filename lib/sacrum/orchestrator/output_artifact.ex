@@ -13,26 +13,31 @@ defmodule Sacrum.Orchestrator.OutputArtifact do
             when is_binary(data.user_id) and is_binary(data.project_id) and
                    is_binary(data.task.id)
 
-  @type prepared :: {:ok, :skip | %{logical_name: String.t(), body: binary()}} | {:error, term()}
+  @type prepared ::
+          {:ok,
+           :skip
+           | %{logical_name: String.t(), body: binary(), execution_id: Ecto.UUID.t() | nil}}
+          | {:error, term()}
 
-  @spec prepare(WorkflowStep.t(), term()) :: prepared()
-  def prepare(%WorkflowStep{} = step, raw_output) do
+  @doc "Validates output for persistence. `execution_id` names its producer when known."
+  @spec prepare(WorkflowStep.t(), term(), Ecto.UUID.t() | nil) :: prepared()
+  def prepare(%WorkflowStep{} = step, raw_output, execution_id \\ nil) do
     case PersistenceOptions.artifact_logical_name(step.persistence_options) do
       nil -> {:ok, :skip}
-      name -> prepare_named(name, WorkflowStep.output_schema(step), raw_output)
+      name -> prepare_named(name, WorkflowStep.output_schema(step), raw_output, execution_id)
     end
   end
 
-  defp prepare_named(_name, schema, _output) when not is_map(schema),
+  defp prepare_named(_name, schema, _output, _execution_id) when not is_map(schema),
     do: {:error, :missing_output_schema}
 
-  defp prepare_named(_name, _schema, output) when not is_binary(output),
+  defp prepare_named(_name, _schema, output, _execution_id) when not is_binary(output),
     do: {:error, :missing_output}
 
-  defp prepare_named(name, schema, output) do
+  defp prepare_named(name, schema, output, execution_id) do
     with {:ok, value} <- OutputValidator.decode_and_validate(output, schema),
          {:ok, body} <- Jason.encode(value) do
-      {:ok, %{logical_name: name, body: body}}
+      {:ok, %{logical_name: name, body: body, execution_id: execution_id}}
     else
       {:error, %Jason.DecodeError{}} -> {:error, :invalid_json}
       {:error, _} = error -> error
@@ -44,7 +49,7 @@ defmodule Sacrum.Orchestrator.OutputArtifact do
     if PersistenceOptions.artifact_logical_name(step.persistence_options) do
       case fetch_completed_execution(data, step) do
         nil -> {:error, :completed_execution_not_found}
-        execution -> prepare(step, execution.output)
+        execution -> prepare(step, execution.output, execution.id)
       end
     else
       {:ok, :skip}
@@ -69,7 +74,7 @@ defmodule Sacrum.Orchestrator.OutputArtifact do
         e.user_id == ^data.user_id and e.project_id == ^data.project_id and
           e.task_id == ^data.task.id and e.task_run_id == ^data.task_run_id and
           e.step_id == ^step.id and e.status == "completed",
-      select: %{output: e.output},
+      select: %{id: e.id, output: e.output},
       order_by: [desc: e.inserted_at, desc: e.id],
       limit: 1
   end
@@ -82,7 +87,7 @@ defmodule Sacrum.Orchestrator.OutputArtifact do
   def append_upsert_multi(multi, _data, {:error, reason}, operation),
     do: Multi.error(multi, operation, reason)
 
-  def append_upsert_multi(multi, data, {:ok, %{logical_name: name, body: body}}, operation)
+  def append_upsert_multi(multi, data, {:ok, %{logical_name: name} = output}, operation)
       when scoped_task(data) do
     Multi.run(multi, operation, fn repo, _changes ->
       # Serialize even the first write, when there is no link row to lock yet.
@@ -96,7 +101,7 @@ defmodule Sacrum.Orchestrator.OutputArtifact do
 
       case repo.one(scope) do
         nil -> {:error, :subject_scope_mismatch}
-        task_id -> upsert(data, task_id, name, %{filename: name <> ".json", body: body})
+        task_id -> upsert(data, task_id, name, output)
       end
     end)
   end
@@ -104,15 +109,17 @@ defmodule Sacrum.Orchestrator.OutputArtifact do
   def append_upsert_multi(multi, _data, {:ok, %{}}, operation),
     do: Multi.error(multi, operation, :subject_scope_mismatch)
 
-  defp upsert(%{user_id: user, project_id: project}, task_id, name, attrs) do
+  defp upsert(%{user_id: user, project_id: project}, task_id, name, output) do
+    attrs = %{filename: name <> ".json", body: output.body}
+
     case Artifacts.get_for_subject_by_logical_name(user, project, "task", task_id, name) do
       {:ok, artifact} ->
-        Artifacts.update(artifact, attrs)
+        Artifacts.update(artifact, attrs, output.execution_id)
 
       {:error, :not_found} ->
         link_attrs = %{subject_type: "task", subject_id: task_id, logical_name: name}
 
-        with {:ok, artifact} <- Artifacts.insert(user, project, attrs),
+        with {:ok, artifact} <- Artifacts.insert(user, project, attrs, output.execution_id),
              {:ok, _link} <- ArtifactLinks.insert(user, project, artifact.id, link_attrs) do
           {:ok, artifact}
         end
