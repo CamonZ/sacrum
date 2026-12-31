@@ -120,8 +120,12 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
         Keyword.get_lazy(opts, :now, &DateTime.utc_now/0)
       )
     else
-      {:error, :blocked} -> Multi.error(Multi.new(), :execution, :stale_dispatch)
-      {:error, reason} -> Multi.error(Multi.new(), :execution, reason)
+      # The run stays active. Recovery admits it again once the condition clears.
+      {:error, reason} when reason in [:blocked, :resources_unknown, :insufficient_resources] ->
+        Multi.error(Multi.new(), :execution, :stale_dispatch)
+
+      {:error, reason} ->
+        Multi.error(Multi.new(), :execution, reason)
     end
   end
 

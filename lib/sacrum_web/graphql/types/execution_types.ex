@@ -813,6 +813,9 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
       location_draining: "Stop draining the location before scheduling new work",
       location_saturated: "Wait for a free execution slot or increase the daemon limit",
       location_degraded: "Report healthy capabilities before scheduling work",
+      resources_unknown: "Send a resource report from the daemon at least every 90 seconds",
+      insufficient_resources:
+        "Wait for reserved resources to be released or lower the task's resource requests",
       missing_capability:
         "Check the location OS, tools, harnesses and inference providers against the task requirements"
     }

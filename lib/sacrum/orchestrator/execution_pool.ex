@@ -5,6 +5,10 @@ defmodule Sacrum.Orchestrator.ExecutionPool do
   Legacy groups bind to their first daemon. Distributed trees omit that binding
   and share a root limit across independently charged daemon slots. The
   coordinator has no fleet-wide capacity limit.
+
+  Each daemon's resource budget is its latest observation, withdrawn once the
+  report that carried it no longer counts as online. A reservation lives as long
+  as its slot, so releasing the slot or losing its owner returns both.
   """
 
   use GenServer
@@ -12,6 +16,8 @@ defmodule Sacrum.Orchestrator.ExecutionPool do
   require Logger
 
   alias __MODULE__.Core
+  alias Sacrum.DaemonHealth
+  alias Sacrum.Tasks.Resources
 
   @type slot_id :: pos_integer()
 
@@ -77,9 +83,22 @@ defmodule Sacrum.Orchestrator.ExecutionPool do
   def update_daemon_limit(server \\ __MODULE__, daemon_id, limit) when is_binary(daemon_id),
     do: GenServer.call(server, {:update_daemon_limit, daemon_id, limit})
 
+  @doc "Replaces a daemon's resource budget with a fresh observation."
+  @spec update_daemon_budget(GenServer.server(), String.t(), Resources.amounts()) :: :ok
+  def update_daemon_budget(server \\ __MODULE__, daemon_id, budget)
+      when is_binary(daemon_id) and is_map(budget),
+      do: GenServer.call(server, {:update_daemon_budget, daemon_id, budget})
+
   @impl true
   def init(opts) do
-    {:ok, %{core: Core.new(opts), refs_by_key: %{}, keys_by_ref: %{}}}
+    {:ok,
+     %{
+       core: Core.new(opts),
+       refs_by_key: %{},
+       keys_by_ref: %{},
+       budget_timers: %{},
+       budget_ttl_ms: Keyword.get(opts, :budget_ttl_ms, DaemonHealth.online_seconds() * 1000)
+     }}
   end
 
   @impl true
@@ -99,6 +118,15 @@ defmodule Sacrum.Orchestrator.ExecutionPool do
   def handle_call({:update_daemon_limit, id, limit}, _from, state),
     do: {:reply, :ok, apply_transition(state, Core.update_daemon_limit(state.core, id, limit))}
 
+  def handle_call({:update_daemon_budget, id, budget}, _from, state) do
+    timer = :erlang.start_timer(state.budget_ttl_ms, self(), {:budget_expired, id})
+    {previous, timers} = Map.get_and_update(state.budget_timers, id, &{&1, timer})
+    if previous, do: :erlang.cancel_timer(previous)
+
+    state = %{state | budget_timers: timers}
+    {:reply, :ok, apply_transition(state, Core.update_daemon_budget(state.core, id, budget))}
+  end
+
   @impl true
   def handle_cast({:request_slot, owner, ref, opts}, state) do
     request = %{pid: owner, opts: opts}
@@ -114,6 +142,18 @@ defmodule Sacrum.Orchestrator.ExecutionPool do
 
     {:noreply,
      apply_transition(forget_monitor(state, key, ref), Core.owner_down(state.core, key))}
+  end
+
+  # A timer that fired just before a newer report replaced it no longer matches.
+  def handle_info({:timeout, timer, {:budget_expired, id}}, state) do
+    case state.budget_timers do
+      %{^id => ^timer} ->
+        state = %{state | budget_timers: Map.delete(state.budget_timers, id)}
+        {:noreply, apply_transition(state, Core.update_daemon_budget(state.core, id, nil))}
+
+      _ ->
+        {:noreply, state}
+    end
   end
 
   def handle_info(_message, state) do

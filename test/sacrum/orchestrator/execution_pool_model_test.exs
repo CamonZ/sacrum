@@ -51,6 +51,25 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
     run_sequence({:core, Core.new(max_queue_size: @queue_limit)}, trace)
   end
 
+  # The Atomic counterexample in formal/Reservations.tla, then a cancelled holder
+  # whose slot is also released explicitly.
+  test "competing reservations wait, survive expiry and are released once" do
+    trace = [
+      {:request, "a", nil, nil, "x", %{"memory_mib" => 2}},
+      {:limit, "a", 3},
+      {:budget, "a", %{"memory_mib" => 3, "cpu_cores" => 1}},
+      {:request, "a", nil, nil, "y", %{"memory_mib" => 2}},
+      {:budget, "a", nil},
+      {:release, 0},
+      {:budget, "a", %{"memory_mib" => 1, "cpu_cores" => 1}},
+      {:budget, "a", %{"memory_mib" => 2, "cpu_cores" => 1}},
+      {:down, 0}
+    ]
+
+    run_server(trace)
+    run_sequence({:core, Core.new(max_queue_size: @queue_limit)}, trace)
+  end
+
   defp run_server(commands) do
     pool = start_supervised!({ExecutionPool, name: nil, max_queue_size: @queue_limit})
     :ok = Sacrum.ExecutionPoolObserver.install(pool)
@@ -68,21 +87,29 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
     request =
       tuple(
         {constant(:request), member_of([nil, "a", "b"]), member_of([nil, "g"]),
-         member_of([nil, "s"]), member_of([nil, "x", "y"])}
+         member_of([nil, "s"]), member_of([nil, "x", "y"]),
+         member_of([%{}, %{"memory_mib" => 2}, %{"memory_mib" => 1, "cpu_cores" => 1}])}
       )
 
     other =
       one_of([
         tuple({member_of([:release, :down]), integer(0..10)}),
         tuple({constant(:limit), member_of(["a", "b"]), member_of([1, 2, 3, :infinity, nil])}),
+        tuple({constant(:budget), member_of(["a", "b"]), one_of([constant(nil), budget()])}),
         constant(:unpin)
       ])
 
     list_of(frequency([{5, request}, {3, other}]), max_length: 45)
   end
 
+  defp budget do
+    gen all(memory <- integer(1..4), cpu <- integer(0..2)) do
+      %{"memory_mib" => memory, "cpu_cores" => cpu}
+    end
+  end
+
   defp run_sequence(target, commands) do
-    model = %{active: [], queue: [], pins: %{}, limits: %{}}
+    model = %{active: [], queue: [], pins: %{}, limits: %{}, budgets: %{}}
     driver = %{target: target, owners: %{}, slots: %{}, keys: %{}}
 
     {model, driver} =
@@ -117,8 +144,23 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
     end
 
     refute Enum.any?(next.queue, &eligible?(next, &1))
+    if List.keymember?(replies, :grant, 1), do: assert_within_budget(driver, model, next)
     {next, driver}
   end
+
+  # Independent of the model's own ledger: a grant never leaves a daemon over budget.
+  defp assert_within_budget(driver, before, next) do
+    %{reserved: reserved, budgets: budgets} = status(driver.target)
+
+    for %{daemon: daemon, resources: resources} <- next.active -- before.active,
+        daemon != nil,
+        {name, _} <- resources do
+      assert reserved[daemon][name] <= budgets[daemon][name]
+    end
+  end
+
+  defp resolve({:request, daemon, group, scope, attempt}, _),
+    do: {:request, daemon, group, scope, attempt, %{}}
 
   defp resolve({:release, n}, m), do: {:release_owner, pick(m.active, n)}
   defp resolve({:down, n}, m), do: {:down_owner, pick(m.queue ++ m.active, n)}
@@ -126,13 +168,21 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
   defp pick([], _), do: nil
   defp pick(rows, n), do: Enum.at(rows, rem(n, length(rows))).id
 
-  defp predict({:request, daemon, group, scope, attempt}, id, m) do
+  defp predict({:request, daemon, group, scope, attempt, resources}, id, m) do
     daemon = Map.get(m.pins, group, daemon)
     pins = if group && daemon, do: Map.put(m.pins, group, daemon), else: m.pins
     queue = Enum.map(m.queue, fn r -> %{r | daemon: Map.get(pins, r.group, r.daemon)} end)
     limits = if daemon, do: Map.put_new(m.limits, daemon, 1), else: m.limits
     bound = %{m | pins: pins, limits: limits, queue: queue}
-    r = %{id: id, daemon: daemon, group: group, scope: scope, attempt: attempt}
+
+    r = %{
+      id: id,
+      daemon: daemon,
+      group: group,
+      scope: scope,
+      attempt: attempt,
+      resources: resources
+    }
 
     {queue, resolved} = reconcile(queue, m.active)
     bound = %{bound | queue: queue}
@@ -150,6 +200,12 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
 
   defp predict({:limit, daemon, n}, _, m),
     do: promote(%{m | limits: Map.put(m.limits, daemon, n)})
+
+  defp predict({:budget, daemon, nil}, _, m),
+    do: {%{m | budgets: Map.delete(m.budgets, daemon)}, []}
+
+  defp predict({:budget, daemon, budget}, _, m),
+    do: promote(%{m | budgets: Map.put(m.budgets, daemon, budget)})
 
   defp predict({_removal, id}, _, m) do
     promote(%{
@@ -204,7 +260,15 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
   defp eligible?(m, r) do
     (m.limits[r.daemon] in [nil, :infinity] or
        Enum.count(m.active, &(&1.daemon == r.daemon)) < m.limits[r.daemon]) and
-      (is_nil(r.scope) or Enum.all?(m.active, &(&1.scope != r.scope)))
+      (is_nil(r.scope) or Enum.all?(m.active, &(&1.scope != r.scope))) and
+      (is_nil(r.daemon) or
+         Enum.all?(r.resources, fn {name, n} ->
+           n + held(m, r.daemon, name) <= (m.budgets[r.daemon] || %{name => 0})[name]
+         end))
+  end
+
+  defp held(m, daemon, name) do
+    Enum.sum(for r <- m.active, r.daemon == daemon, do: Map.get(r.resources, name, 0))
   end
 
   defp expected_status(m) do
@@ -221,7 +285,22 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
         {d, %{daemon_id: d, configured: n, in_use: used, available: available}}
       end)
 
+    reserved =
+      for d <- ["a", "b"],
+          amounts =
+            for(
+              n <- ["memory_mib", "cpu_cores"],
+              held(m, d, n) > 0,
+              into: %{},
+              do: {n, held(m, d, n)}
+            ),
+          amounts != %{},
+          into: %{},
+          do: {d, amounts}
+
     %{
+      budgets: m.budgets,
+      reserved: reserved,
       in_use_count: length(m.active),
       in_use_by_daemon: daemons,
       in_use_by_scope: counts.(:scope),
@@ -231,14 +310,15 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
     }
   end
 
-  defp opts({:request, daemon, group, scope, attempt}),
+  defp opts({:request, daemon, group, scope, attempt, resources}),
     do: [
       daemon_id: daemon,
       task_group_id: group,
       root_task_run_id: scope,
       max_concurrency: 1,
       daemon_max_concurrency: 1,
-      attempt_id: attempt
+      attempt_id: attempt,
+      resources: resources
     ]
 
   defp status({:core, c}), do: Core.status(c)
@@ -247,12 +327,15 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
   defp apply_command(%{target: {:core, c}} = d, cmd, id, expected) do
     {next, effects} =
       case cmd do
-        {:request, _, _, _, _} ->
+        {:request, _, _, _, _, _} ->
           target = if rem(id, 2) == 0, do: {:async, id, id}, else: id
           Core.request_slot(c, %{pid: id, opts: opts(cmd)}, target)
 
         {:limit, daemon, n} ->
           Core.update_daemon_limit(c, daemon, n)
+
+        {:budget, daemon, budget} ->
+          Core.update_daemon_budget(c, daemon, budget)
 
         {:release_owner, owner} ->
           slot = d.slots[owner]
@@ -278,7 +361,7 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
     assert length(replies) == length(expected)
     monitors = for {:monitor, key, owner} <- effects, do: {owner, key}
     # Only a newly accepted request may establish a monitor. Promotion retains it.
-    if match?({:request, _, _, _, _}, cmd) and
+    if match?({:request, _, _, _, _, _}, cmd) and
          List.keyfind(expected, id, 0) in [nil, {id, :grant}] do
       assert [{^id, _}] = monitors
     else
@@ -295,7 +378,7 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
   defp apply_command(%{target: {:server, pool, workers}} = d, cmd, id, expected) do
     d =
       case cmd do
-        {:request, _, _, _, _} ->
+        {:request, _, _, _, _, _} ->
           parent = self()
 
           {:ok, pid} =
@@ -325,6 +408,14 @@ defmodule Sacrum.Orchestrator.ExecutionPoolModelTest do
 
         {:limit, daemon, n} ->
           assert :ok = ExecutionPool.update_daemon_limit(pool, daemon, n)
+          d
+
+        {:budget, daemon, nil} ->
+          Sacrum.ExecutionPoolObserver.expire_budget(pool, daemon)
+          d
+
+        {:budget, daemon, budget} ->
+          assert :ok = ExecutionPool.update_daemon_budget(pool, daemon, budget)
           d
 
         :unpin ->

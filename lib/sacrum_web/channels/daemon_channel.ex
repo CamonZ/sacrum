@@ -20,6 +20,7 @@ defmodule SacrumWeb.DaemonChannel do
 
   alias Sacrum.Accounts.{CheckoutInventories, ProjectLocations, WorkspaceReads}
   alias Sacrum.DaemonHealth
+  alias Sacrum.Orchestrator.ExecutionPool
   alias Sacrum.Realtime.CommandBroadcaster
   alias Sacrum.Repo.Daemons, as: DaemonsRepo
   alias Sacrum.Repo.Schemas.DaemonReport
@@ -331,6 +332,7 @@ defmodule SacrumWeb.DaemonChannel do
     metrics = DaemonReport.merge_metrics(report, previous, event == "heartbeat", now)
     metrics = Map.merge(metrics, DaemonHealth.derive(socket.assigns.daemon, metrics, now))
     :ok = Sacrum.DaemonConnectionRegistry.update_metrics(daemon_id, metrics)
+    if report.resources, do: ExecutionPool.update_daemon_budget(daemon_id, report.resources)
 
     :ok =
       AccountChannel.broadcast_daemon_metrics(

@@ -166,6 +166,7 @@ Queries and mutations are grouped by resource in `lib/sacrum_web/graphql/types/`
 | `task` | `id!` | Single task by canonical UUID |
 | `taskByKey` | `project_id!`, `key!` | Single task by readable key (`VTB-12`) within a project |
 | `resolveShortId` | `project_id!`, `prefix!` | Single task by 1-8 character UUID prefix within a project |
+| `placementDecisions` | `task_id!` | Candidate locations in admission order, with rejection reasons |
 | `listReady` | `project_id!` | Tasks with no incomplete blockers |
 | `findPath` | `from_id!`, `to_id!` | Shortest dependency path between tasks |
 

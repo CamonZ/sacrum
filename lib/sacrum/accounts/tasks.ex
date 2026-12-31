@@ -22,7 +22,7 @@ defmodule Sacrum.Accounts.Tasks do
   alias Sacrum.Repo.Tasks, as: TasksRepo
   alias Sacrum.Repo.TaskSections
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
-  alias Sacrum.Tasks.Placement
+  alias Sacrum.Tasks.{LocationAdmission, Placement}
 
   defdelegate placement_request(user_id, project_id, task_id), to: TasksRepo
 
@@ -30,6 +30,13 @@ defmodule Sacrum.Accounts.Tasks do
     "task_dependencies_task_scope_fkey",
     "task_dependencies_depends_on_scope_fkey"
   ]
+
+  @doc "Explains where the caller's task could be placed now, best location first."
+  @spec placement_decisions(String.t(), String.t()) ::
+          {:ok, [LocationAdmission.decision()]} | {:error, :not_found}
+  def placement_decisions(user_id, task_id) do
+    with {:ok, task} <- find(user_id, task_id), do: {:ok, Placement.explain(task)}
+  end
 
   @doc """
   Find a task by UUID within a user's scope.

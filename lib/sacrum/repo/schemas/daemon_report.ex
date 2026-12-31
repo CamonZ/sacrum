@@ -16,8 +16,12 @@ defmodule Sacrum.Repo.Schemas.DaemonReport do
   @max_capability_entries 32
   @max_capability_name_length 64
   @supported_versions [0, 1]
-  @fields ~w(version daemon_id daemon_version os architecture host started_at capabilities)a
+  @resources_version 1
+  @max_amount 9_007_199_254_740_991
+  @fields ~w(version daemon_id daemon_version os architecture host started_at capabilities resources)a
   @string_fields ~w(daemon_version os architecture host)a
+
+  defguardp is_amount(value) when is_integer(value) and value in 0..@max_amount
 
   @primary_key false
 
@@ -30,6 +34,7 @@ defmodule Sacrum.Repo.Schemas.DaemonReport do
     field :host, :string
     field :started_at, :utc_datetime_usec
     field :capabilities, :map
+    field :resources, :map
   end
 
   @type t :: %__MODULE__{}
@@ -70,7 +75,8 @@ defmodule Sacrum.Repo.Schemas.DaemonReport do
     |> validate_inclusion(:version, @supported_versions)
     |> normalize_strings()
     |> validate_lengths()
-    |> validate_capabilities()
+    |> normalize_with(:capabilities, &normalize_capabilities/1)
+    |> normalize_with(:resources, &normalize_resources/1)
   end
 
   @doc "Merges a report into the previous live metrics without retaining raw input."
@@ -120,29 +126,23 @@ defmodule Sacrum.Repo.Schemas.DaemonReport do
     if value == "", do: [{field, "can't be blank"}], else: []
   end
 
-  defp validate_capabilities(changeset) do
-    changeset
-    |> validate_change(:capabilities, fn field, capabilities ->
-      case normalize_capabilities(capabilities) do
-        {:ok, _normalized} -> []
-        {:error, _reason} -> [{field, "is invalid"}]
-      end
-    end)
-    |> update_change(:capabilities, fn capabilities ->
-      case normalize_capabilities(capabilities) do
-        {:ok, normalized} -> normalized
-        {:error, _reason} -> capabilities
-      end
-    end)
+  defp normalize_with(changeset, field, normalize) do
+    with {:ok, value} <- fetch_change(changeset, field),
+         {:ok, normalized} <- normalize.(value) do
+      put_change(changeset, field, normalized)
+    else
+      :error -> changeset
+      {:error, _reason} -> add_error(changeset, field, "is invalid")
+    end
   end
 
   defp normalize_capabilities(nil), do: {:ok, nil}
 
   defp normalize_capabilities(capabilities) when is_map(capabilities) do
     with drain when is_boolean(drain) <- Map.get(capabilities, "draining", false),
-         {:ok, tools} <- parse_group(Map.get(capabilities, "tools")),
-         {:ok, providers} <- parse_group(Map.get(capabilities, "providers")),
-         {:ok, harnesses} <- parse_group(Map.get(capabilities, "harnesses")) do
+         {:ok, tools} <- parse_group(Map.get(capabilities, "tools"), &is_boolean/1),
+         {:ok, providers} <- parse_group(Map.get(capabilities, "providers"), &is_boolean/1),
+         {:ok, harnesses} <- parse_group(Map.get(capabilities, "harnesses"), &is_boolean/1) do
       result = Map.take(capabilities, ["draining"])
       result = if tools, do: Map.put(result, "tools", tools), else: result
       result = if providers, do: Map.put(result, "providers", providers), else: result
@@ -155,27 +155,52 @@ defmodule Sacrum.Repo.Schemas.DaemonReport do
 
   defp normalize_capabilities(_value), do: {:error, :invalid_report}
 
-  defp parse_group(nil), do: {:ok, nil}
+  # Reservations are charged in the units and names of task requests.
+  defp normalize_resources(nil), do: {:ok, nil}
 
-  defp parse_group(group) when is_map(group) and map_size(group) <= @max_capability_entries do
-    case Enum.reduce_while(group, {:ok, %{}}, &parse_capability/2) do
+  defp normalize_resources(
+         %{
+           "version" => @resources_version,
+           "cpu_cores" => cpu,
+           "available_memory_mib" => memory,
+           "free_disk_mib" => disk
+         } = resources
+       )
+       when is_amount(cpu) and is_amount(memory) and is_amount(disk) do
+    with {:ok, accelerators} <- parse_group(resources["accelerators"], &is_amount/1),
+         accelerators = accelerators || %{},
+         false <- Enum.any?(accelerators, fn {name, _} -> String.contains?(name, ":") end) do
+      budget = %{"cpu_cores" => cpu, "memory_mib" => memory, "disk_mib" => disk}
+
+      {:ok, Enum.into(accelerators, budget, fn {name, n} -> {"accelerator:" <> name, n} end)}
+    else
+      _ -> {:error, :invalid_report}
+    end
+  end
+
+  defp normalize_resources(_value), do: {:error, :invalid_report}
+
+  defp parse_group(nil, _valid?), do: {:ok, nil}
+
+  defp parse_group(group, valid?)
+       when is_map(group) and map_size(group) <= @max_capability_entries do
+    case Enum.reduce_while(group, {:ok, %{}}, &parse_entry(&1, &2, valid?)) do
       {:ok, result} when map_size(result) == 0 -> {:ok, nil}
       result -> result
     end
   end
 
-  defp parse_group(_value), do: {:error, :invalid_report}
+  defp parse_group(_value, _valid?), do: {:error, :invalid_report}
 
-  defp parse_capability({name, ready}, {:ok, result})
-       when is_binary(name) and is_boolean(ready) do
+  defp parse_entry({name, value}, {:ok, result}, valid?) when is_binary(name) do
     name = normalize_name(name)
 
-    if valid_name?(name) and not is_map_key(result, name),
-      do: {:cont, {:ok, Map.put(result, name, ready)}},
+    if valid?.(value) and valid_name?(name) and not is_map_key(result, name),
+      do: {:cont, {:ok, Map.put(result, name, value)}},
       else: {:halt, {:error, :invalid_report}}
   end
 
-  defp parse_capability(_entry, _acc), do: {:halt, {:error, :invalid_report}}
+  defp parse_entry(_entry, _acc, _valid?), do: {:halt, {:error, :invalid_report}}
 
   defp normalize_name(name), do: name |> String.trim() |> String.downcase()
 

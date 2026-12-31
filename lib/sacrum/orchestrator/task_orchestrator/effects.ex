@@ -24,6 +24,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Effects do
   alias Sacrum.Orchestrator.TaskRuns.Failure
   alias Sacrum.Repo.Tasks
   alias Sacrum.Routing.RouteMode
+  alias Sacrum.Tasks.Placement
 
   @spec run(Transitions.result()) :: {atom(), FSMData.t(), list()}
   def run(result), do: interpret(result, [])
@@ -164,6 +165,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Effects do
         [
           daemon_id: data.daemon_id,
           daemon_max_concurrency: data.daemon_max_concurrency,
+          resources: Placement.reservation(data.task),
           attempt_id: attempt_id(data.current_execution),
           execution_id: data.current_execution_id
         ]

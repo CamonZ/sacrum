@@ -43,6 +43,13 @@ Version 1 is intentionally small and bounded:
   "capabilities": {
     "providers": {"openai": true, "anthropic": false},
     "harnesses": {"codex": true, "claude_code": true}
+  },
+  "resources": {
+    "version": 1,
+    "cpu_cores": 16,
+    "available_memory_mib": 24576,
+    "free_disk_mib": 204800,
+    "accelerators": {"cuda": 1}
   }
 }
 ```
@@ -58,10 +65,24 @@ remain unknown. Version 0, and a missing version for legacy daemons, are
 accepted. A `heartbeat` does not change the stored report version when it has
 no version of its own.
 
+`resources` is optional and versioned separately. Version 1 requires
+`cpu_cores` (logical cores), `available_memory_mib` and `free_disk_mib` as whole
+numbers from 0 to 2^53-1. `accelerators` maps up to 32 device kinds to device
+counts and may be omitted. Kinds follow the capability name rules and cannot
+contain a colon. An unsupported version or invalid value rejects the message.
+
+Each accepted `resources` object replaces the daemon's budget for 90 seconds.
+Messages without one do not extend it, so include it in every heartbeat. An
+expired budget admits no work that requests resources. Work without resource
+requests is unaffected. Sacrum subtracts its active reservations from the
+reported amounts. A daemon that can attribute usage to Sacrum executions should
+therefore report memory and disk as if that usage were still available.
+Otherwise the usage counts twice and Sacrum admits less work than would fit.
+
 The server rejects payloads over 32 KiB, payloads with more than 64 top-level
 keys, strings over 256 characters, and capability groups over 32 entries.
 Unknown top-level fields are ignored. Raw reports, credentials, token hashes,
-executable paths, diagnostics, project identifiers, capacity, active-work,
+executable paths, diagnostics, project identifiers, resource budgets, active-work,
 slot, and queue counts are never persisted or projected.
 
 ## Live report and health

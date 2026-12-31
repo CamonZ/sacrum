@@ -4,6 +4,10 @@ defmodule Sacrum.DaemonHealth do
   @online_seconds 90
   @stale_seconds 300
 
+  @doc "How long one report keeps a daemon online."
+  @spec online_seconds() :: pos_integer()
+  def online_seconds, do: @online_seconds
+
   @spec derive(map(), map() | nil, DateTime.t()) :: %{
           connection_status: String.t(),
           health: String.t(),

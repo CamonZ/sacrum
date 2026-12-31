@@ -4,27 +4,54 @@ defmodule Sacrum.Tasks.LocationAdmission do
   alias Sacrum.Orchestrator.ExecutionPool
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{Daemon, Task, WorkflowStep}
+  alias Sacrum.Tasks.Resources
 
-  @spec choose([{Daemon.t(), boolean(), boolean() | nil}], Task.t(), :admission | :reserved) ::
+  @type candidate :: {Daemon.t(), boolean(), boolean() | nil}
+
+  @typedoc "One ranked location. A nil reason means it can take the work now."
+  @type decision :: %{daemon: Daemon.t(), reason: atom() | nil, unmet: [String.t()]}
+
+  @doc "Takes the first eligible location, or the best ranked location's rejection."
+  @spec choose([candidate()], Task.t(), :admission | :reserved) ::
           {:ok, Daemon.t()} | {:error, atom()}
-  def choose([], _, _), do: {:error, :daemon_unavailable}
-  def choose([{daemon, false, _} | _], _, _), do: {:ok, daemon}
-
   def choose(candidates, task, phase) do
+    candidates
+    |> rank(task, phase)
+    |> Enum.reduce_while({:error, :daemon_unavailable}, fn
+      {%{reason: nil, daemon: daemon}, _}, _ -> {:halt, {:ok, daemon}}
+      {%{reason: reason}, 0}, _ -> {:cont, {:error, reason}}
+      _, first_error -> {:cont, first_error}
+    end)
+  end
+
+  @doc "Every location in ranked order with the reason it cannot take the work."
+  @spec explain([candidate()], Task.t()) :: [decision()]
+  def explain(candidates, task),
+    do: candidates |> rank(task, :admission) |> Enum.map(&elem(&1, 0))
+
+  # Lazy, so choosing a location stops checking at the first eligible one.
+  defp rank([{_, true, _} | _] = candidates, task, phase) do
     task = with_step_provider(task)
-    usage = if phase == :admission, do: ExecutionPool.pool_status().in_use_by_daemon, else: %{}
+    pool = ExecutionPool.pool_status()
 
     candidates
     |> Enum.sort_by(fn {daemon, _, ready} ->
-      {ready != true, Map.get(usage, daemon.id, 0), daemon.id}
+      {ready != true, slots(pool, daemon, phase), daemon.id}
     end)
-    |> Enum.reduce_while(nil, fn candidate, first_error ->
-      case check(candidate, task, usage) do
-        {:ok, daemon} -> {:halt, {:ok, daemon}}
-        error -> {:cont, first_error || error}
-      end
+    |> Stream.map(&check(&1, task, pool, phase))
+    |> Stream.with_index()
+  end
+
+  # Projects without capability admission keep their connected UUID order.
+  defp rank(candidates, _, _) do
+    Enum.with_index(candidates, fn {daemon, _, _}, index ->
+      {%{daemon: daemon, reason: nil, unmet: []}, index}
     end)
   end
+
+  # The granted slot is already counted once dispatch rechecks a location.
+  defp slots(_, _, :reserved), do: 0
+  defp slots(pool, daemon, :admission), do: Map.get(pool.in_use_by_daemon, daemon.id, 0)
 
   defp with_step_provider(%Task{current_step_id: nil} = task), do: task
 
@@ -45,25 +72,62 @@ defmodule Sacrum.Tasks.LocationAdmission do
     end
   end
 
-  defp check({daemon, true, true}, task, usage) do
+  defp check({daemon, true, true}, task, pool, phase) do
     with [{_, %{user_id: owner, credential_id: credential, metrics: metrics}}]
          when owner == task.user_id <-
            DaemonConnectionRegistry.lookup(daemon.id),
          {:ok, %Daemon{status: "active"} = daemon, _} <-
            Repo.Daemons.revalidate_access(daemon.id, credential),
-         :ok <- healthy(daemon, metrics, task.placement_requirements) do
-      if is_integer(daemon.max_concurrency) and
-           Map.get(usage, daemon.id, 0) >= daemon.max_concurrency,
-         do: {:error, :location_saturated},
-         else: {:ok, daemon}
+         {:ok, request} <- healthy(daemon, metrics, task.placement_requirements),
+         :ok <- slot_free(daemon, slots(pool, daemon, phase)),
+         :ok <-
+           resources_free(
+             request,
+             pool.budgets[daemon.id],
+             reserved(pool, daemon, request, phase)
+           ) do
+      decision(daemon, nil)
     else
-      {:error, :invalid_credentials} -> {:error, :daemon_unavailable}
-      {:error, _} = error -> error
-      _ -> {:error, :daemon_unavailable}
+      {:error, :invalid_credentials} -> decision(daemon, :daemon_unavailable)
+      {:error, reason} -> decision(daemon, reason)
+      {:error, reason, unmet} -> decision(daemon, reason, unmet)
+      _ -> decision(daemon, :daemon_unavailable)
     end
   end
 
-  defp check(_, _, _), do: {:error, :checkout_not_ready}
+  defp check({daemon, _, _}, _, _, _), do: decision(daemon, :checkout_not_ready)
+
+  defp decision(daemon, reason, unmet \\ []), do: %{daemon: daemon, reason: reason, unmet: unmet}
+
+  defp slot_free(%{max_concurrency: limit}, used) when is_integer(limit) and used >= limit,
+    do: {:error, :location_saturated}
+
+  defp slot_free(_, _), do: :ok
+
+  # A dispatch already holds its request, so exclude it before adding it again.
+  defp reserved(pool, daemon, request, phase) do
+    held = Map.get(pool.reserved, daemon.id, %{})
+
+    case phase do
+      :admission ->
+        held
+
+      :reserved ->
+        Map.new(held, fn {name, n} -> {name, max(n - Map.get(request, name, 0), 0)} end)
+    end
+  end
+
+  defp resources_free(request, _, _) when request == %{}, do: :ok
+
+  defp resources_free(request, nil, _),
+    do: {:error, :resources_unknown, request |> Map.keys() |> Enum.sort()}
+
+  defp resources_free(request, budget, reserved) do
+    case Resources.shortages(request, reserved, budget) do
+      [] -> :ok
+      names -> {:error, :insufficient_resources, names}
+    end
+  end
 
   defp healthy(daemon, metrics, requirements) do
     health = DaemonHealth.derive(daemon, metrics, DateTime.utc_now())
@@ -75,14 +139,22 @@ defmodule Sacrum.Tasks.LocationAdmission do
       metrics.capabilities["draining"] == true ->
         {:error, :location_draining}
 
-      !is_binary(metrics.os) or !Enum.all?(requirements, &matches?(&1, metrics)) ->
-        {:error, :missing_capability}
-
-      health.health != "healthy" ->
-        {:error, :location_degraded}
-
       true ->
-        :ok
+        capable(requirements, metrics, health.health)
+    end
+  end
+
+  defp capable(requirements, metrics, health) do
+    with {:ok, request, capabilities} <- Resources.split(requirements),
+         true <- is_binary(metrics.os),
+         [] <- Enum.reject(capabilities, &matches?(&1, metrics)),
+         "healthy" <- health do
+      {:ok, request}
+    else
+      false -> {:error, :missing_capability}
+      {:error, invalid} -> {:error, :missing_capability, invalid}
+      [_ | _] = unmet -> {:error, :missing_capability, unmet}
+      _unhealthy -> {:error, :location_degraded}
     end
   end
 
