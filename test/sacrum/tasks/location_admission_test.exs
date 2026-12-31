@@ -222,6 +222,48 @@ defmodule Sacrum.Tasks.LocationAdmissionTest do
     assert {:error, :missing_capability} = Placement.execution_daemon(task, daemon.id)
   end
 
+  test "admission follows the shared capability name fixture", c do
+    {:ok, _} = Accounts.Projects.update(c.project, %{require_capabilities: true})
+    task = task(c, c.mac.location_id)
+
+    for fixture <- capability_name_fixtures() do
+      parsed =
+        DaemonReport.parse(%{"os" => "macos", "capabilities" => fixture["reported"]})
+
+      case fixture["normalized"] do
+        nil ->
+          assert parsed == {:error, :invalid_report}, fixture["name"]
+
+        normalized ->
+          assert {:ok, report} = parsed
+          assert report.capabilities == normalized, fixture["name"]
+
+          DaemonConnectionRegistry.update_metrics(
+            c.mac.id,
+            DaemonReport.merge_metrics(report, nil, false, DateTime.utc_now())
+          )
+
+          for {requirement, satisfied?} <- fixture["requirements"] do
+            result =
+              Placement.execution_daemon(
+                %{task | placement_requirements: [requirement]},
+                c.mac.id
+              )
+
+            assert result != {:error, :missing_capability} == satisfied?,
+                   "#{fixture["name"]}: #{requirement} gave #{inspect(result)}"
+          end
+      end
+    end
+  end
+
+  defp capability_name_fixtures do
+    "../../support/fixtures/capability_names.json"
+    |> Path.expand(__DIR__)
+    |> File.read!()
+    |> Jason.decode!()
+  end
+
   test "extended reports reject malformed readiness and drain values" do
     for caps <- [
           %{"tools" => %{"xcode" => 1}},

@@ -359,6 +359,42 @@ defmodule SacrumWeb.DaemonChannelTest do
     assert Sacrum.DaemonConnectionRegistry.metrics(daemon.id) == nil
   end
 
+  test "projects normalized names and keeps the last snapshot when names collide" do
+    {user, daemon, token, socket} = setup_daemon("capability_names")
+
+    {:ok, _, channel} =
+      subscribe_and_join(socket, "daemon:#{daemon.id}", %{"access_token" => token})
+
+    :ok = Phoenix.PubSub.subscribe(Sacrum.PubSub, "account:#{user.id}")
+
+    ref =
+      Phoenix.ChannelTest.push(channel, "report", %{
+        "capabilities" => %{"tools" => %{" Xcode " => true}}
+      })
+
+    assert_reply ref, :ok, %{accepted: true}
+
+    assert_receive %Phoenix.Socket.Broadcast{
+      event: "daemon_metrics",
+      payload: %{capabilities: %{"tools" => tools}}
+    }
+
+    assert tools == %{"xcode" => true}
+    metrics = Sacrum.DaemonConnectionRegistry.metrics(daemon.id)
+
+    for event <- ["report", "heartbeat"] do
+      ref =
+        Phoenix.ChannelTest.push(channel, event, %{
+          "capabilities" => %{"tools" => %{"Docker" => true, "docker" => false}}
+        })
+
+      assert_reply ref, :error, %{reason: "invalid_report"}
+    end
+
+    assert Sacrum.DaemonConnectionRegistry.metrics(daemon.id) == metrics
+    refute_receive %Phoenix.Socket.Broadcast{event: "daemon_metrics"}, 20
+  end
+
   test "delivers a run command only to the assigned daemon" do
     {user, daemon, token, socket} = setup_daemon("execution_delivery")
 

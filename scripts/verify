@@ -20,4 +20,5 @@ if ! command -v elan >/dev/null && [ "${GITHUB_ACTIONS:-}" = true ]; then
 fi
 elan run --install "$(cat lean-toolchain)" lean --version
 lean -DwarningAsError=true formal/WorkspaceRead.lean
+lean -DwarningAsError=true formal/CapabilityKeys.lean
 mix test formal/session_test.exs

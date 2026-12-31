@@ -166,18 +166,21 @@ defmodule Sacrum.Repo.Schemas.DaemonReport do
 
   defp parse_group(_value), do: {:error, :invalid_report}
 
-  defp parse_capability({name, value}, {:ok, result}) do
-    case {valid_name?(name), readiness(value)} do
-      {true, {:ok, readiness}} -> {:cont, {:ok, Map.put(result, name, readiness)}}
-      _ -> {:halt, {:error, :invalid_report}}
-    end
+  defp parse_capability({name, ready}, {:ok, result})
+       when is_binary(name) and is_boolean(ready) do
+    name = normalize_name(name)
+
+    if valid_name?(name) and not is_map_key(result, name),
+      do: {:cont, {:ok, Map.put(result, name, ready)}},
+      else: {:halt, {:error, :invalid_report}}
   end
 
-  defp valid_name?(name),
-    do: is_binary(name) and name != "" and String.length(name) <= @max_capability_name_length
+  defp parse_capability(_entry, _acc), do: {:halt, {:error, :invalid_report}}
 
-  defp readiness(value) when is_boolean(value), do: {:ok, value}
-  defp readiness(_value), do: {:error, :invalid_report}
+  defp normalize_name(name), do: name |> String.trim() |> String.downcase()
+
+  defp valid_name?(name),
+    do: name != "" and String.length(name) <= @max_capability_name_length
 
   defp default_metrics do
     %{

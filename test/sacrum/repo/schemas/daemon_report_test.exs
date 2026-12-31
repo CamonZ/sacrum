@@ -1,5 +1,6 @@
 defmodule Sacrum.Repo.Schemas.DaemonReportTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Sacrum.Repo.Schemas.DaemonReport
 
@@ -90,5 +91,95 @@ defmodule Sacrum.Repo.Schemas.DaemonReportTest do
     assert metrics.daemon_version == "v1.2.3"
     assert metrics.capabilities == %{"providers" => %{"openai" => true}}
     assert metrics.last_seen_at == later
+  end
+
+  for group <- ~w(tools providers harnesses) do
+    test "normalizes #{group} names and rejects blanks and collisions" do
+      parse = fn names ->
+        DaemonReport.parse(%{"capabilities" => %{unquote(group) => names}})
+      end
+
+      assert {:ok, report} = parse.(%{"  XCode\t" => true, "docker" => false})
+      assert report.capabilities == %{unquote(group) => %{"xcode" => true, "docker" => false}}
+
+      for invalid <- [
+            %{"" => true},
+            %{" \t\n" => true},
+            %{"Xcode" => true, "xcode" => false},
+            %{"Xcode" => true, " xcode " => true}
+          ] do
+        assert parse.(invalid) == {:error, :invalid_report}
+      end
+    end
+  end
+
+  test "bounds the length of the normalized name" do
+    name = String.duplicate("X", 64)
+    parse = &DaemonReport.parse(%{"capabilities" => %{"tools" => %{&1 => true}}})
+
+    assert {:ok, report} = parse.("  #{name}  ")
+    assert report.capabilities == %{"tools" => %{String.duplicate("x", 64) => true}}
+    assert parse.(name <> "X") == {:error, :invalid_report}
+  end
+
+  test "the same name in different groups is not a collision" do
+    capabilities = %{"providers" => %{"TypeSafe" => true}, "harnesses" => %{"typesafe" => false}}
+
+    assert {:ok, report} = DaemonReport.parse(%{"capabilities" => capabilities})
+
+    assert report.capabilities == %{
+             "providers" => %{"typesafe" => true},
+             "harnesses" => %{"typesafe" => false}
+           }
+  end
+
+  # Each spelling is built from a known canonical name, so the expected result
+  # never depends on the production normalization.
+  property "accepts exactly the groups whose canonical names are distinct and present" do
+    check all(
+            group <- member_of(~w(tools providers harnesses)),
+            entries <- uniq_list_of(entry(), uniq_fun: &elem(&1, 1), max_length: 6),
+            max_runs: 300
+          ) do
+      reported = Map.new(entries, fn {_canonical, spelling, ready} -> {spelling, ready} end)
+      canonical = Enum.map(entries, &elem(&1, 0))
+
+      result = DaemonReport.parse(%{"capabilities" => %{group => reported}})
+
+      if "" in canonical or canonical != Enum.uniq(canonical) do
+        assert result == {:error, :invalid_report}
+      else
+        expected = Map.new(entries, fn {name, _spelling, ready} -> {name, ready} end)
+
+        assert {:ok, report} = result
+        assert Map.get(report.capabilities, group, %{}) == expected
+      end
+    end
+  end
+
+  defp entry do
+    letters = [{"x", "X"}, {"c", "C"}, {"é", "É"}, {"_", "_"}, {"7", "7"}]
+    padding = string([?\s, ?\t, ?\n, 0x00A0, 0x2003], max_length: 2)
+
+    gen all(
+          letters <-
+            frequency([
+              {1, constant([])},
+              {9, list_of(member_of(letters), min_length: 1, max_length: 3)}
+            ]),
+          upper? <- list_of(boolean(), length: length(letters)),
+          leading <- padding,
+          trailing <- padding,
+          ready <- boolean()
+        ) do
+      canonical = Enum.map_join(letters, &elem(&1, 0))
+
+      spelling =
+        Enum.zip_with(letters, upper?, fn {lower, upper}, upper? ->
+          if upper?, do: upper, else: lower
+        end)
+
+      {canonical, Enum.join([leading, spelling, trailing]), ready}
+    end
   end
 end
