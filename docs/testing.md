@@ -757,3 +757,47 @@ artifact between two pages. `redaction_test.exs` generates credentials apart
 from the text around them, so its oracle never parses. Evidence and redaction
 are pure functions of stored rows and have no formal model. Replay a property
 failure with the seed ExUnit prints.
+
+## Observer absence verification
+
+Six sibling tickets, 1, 2 and 5 on one location with two slots and 3, 4 and 6
+on another with one, each complete once on their own location whether or not a
+client is watching. No location exceeds its limit. An observer that rejoins and
+reloads run history holds the server's state for every ticket.
+
+`formal/ObserverAbsence.tla` checks this for those tickets and limits, with the
+observer leaving, rejoining or staying away in any order. `scripts/verify` runs
+it (107891 states generated, 22498 distinct, depth 14). It assumes connected
+daemons that eventually finish their work and changes delivered in commit order
+to a joined observer. It leaves out projection delay and slots during recovery.
+
+| Model constant | Implementation | FALSE violates |
+| --- | --- | --- |
+| Detached | Orchestration never reads channel presence | Progress: work stops while the observer is away (exit 13) |
+| Capped | `ExecutionPool` and `LocationAdmission` check the daemon limit | WithinCapacity: a location runs too many tickets |
+| Adopt | `ExecutionDispatcher.reserve/5` replays the current execution | Once: a restarted owner dispatches a second execution |
+| Refetch | The client reloads `projectRunHistory` after joining | Reconciled: changes made during the absence stay missing |
+
+Reproduce a negative control, expecting exit 12 unless noted, with
+
+```sh
+cfg=$(mktemp)
+sed 's/Refetch = TRUE/Refetch = FALSE/' formal/ObserverAbsence.cfg > "$cfg"
+npx --yes everystate@0.4.1 -json -config "$cfg" formal/ObserverAbsence.tla
+```
+
+`observer_absence_test.exs` runs the same scenario through real orchestration.
+`Sacrum.Peers` gives each daemon and the observer its own credential, used for
+both its socket and its GraphQL requests. Writes commit on a connection without
+a sandbox transaction, so the observer receives projections of the real WAL.
+The generated test mixes completions, acceptances, absences, daemon reconnects
+and recovery scans. After each command it compares the running tickets with the
+slot model and, while joined, the observer's view with the commands sent. It
+finally compares owners, executions and outputs with what the daemons reported.
+Another test covers an offline pin and an Xcode request on Linux, alone and
+beside a runnable sibling. Replay a failure with the printed `--seed`.
+
+Peers use the Phoenix test transport, so WebSocket framing, a native daemon and
+the GUI are not exercised here. If an owner process dies, its slot is released
+while the daemon keeps working, so the location can briefly exceed its limit.
+The scenario kills an owner only when no other ticket waits for its slot.
