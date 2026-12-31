@@ -498,9 +498,17 @@ defmodule Sacrum.Repo.Daemons do
 
   # Only called under the daemon lock after verifying the one-time token.
   defp bind_location!(daemon, nil), do: daemon
-  defp bind_location!(%Daemon{location_id: id} = daemon, id), do: daemon
 
-  defp bind_location!(%Daemon{location_id: nil} = daemon, id) do
+  defp bind_location!(daemon, location_id) do
+    case Ecto.UUID.cast(location_id) do
+      {:ok, id} -> bind_valid_location!(daemon, id)
+      :error -> Repo.rollback(:invalid_credentials)
+    end
+  end
+
+  defp bind_valid_location!(%Daemon{location_id: id} = daemon, id), do: daemon
+
+  defp bind_valid_location!(%Daemon{location_id: nil} = daemon, id) do
     {:ok, installation} = ChatCatalog.register(daemon.user_id, id)
 
     if is_nil(installation.location_id) do
@@ -517,7 +525,7 @@ defmodule Sacrum.Repo.Daemons do
     end
   end
 
-  defp bind_location!(_, _), do: Repo.rollback(:invalid_credentials)
+  defp bind_valid_location!(_, _), do: Repo.rollback(:invalid_credentials)
 
   defp record_enrollment!(%Daemon{enrolled_at: %DateTime{}} = daemon, _now), do: daemon
 

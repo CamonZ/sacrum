@@ -81,6 +81,27 @@ defmodule Sacrum.Repo.DaemonsTest do
     assert reenrolled.status == "active"
   end
 
+  test "malformed location rolls back so the same bootstrap token can be retried" do
+    {:ok, user} =
+      Users.insert(%{
+        email: "malformed-location@example.com",
+        username: "malformed_location",
+        password: "password123"
+      })
+
+    {:ok, daemon, bootstrap} = Daemons.create(user.id)
+
+    assert {:error, :invalid_credentials} =
+             Daemons.exchange_bootstrap(daemon.id, bootstrap, location_id: "bad")
+
+    assert %{location_id: nil, enrolled_at: nil} = Repo.get!(Daemon, daemon.id)
+
+    location = Ecto.UUID.generate()
+
+    assert {:ok, %{location_id: ^location}, _pair} =
+             Daemons.exchange_bootstrap(daemon.id, bootstrap, location_id: location)
+  end
+
   test "unregister atomically removes the daemon and cascaded credentials" do
     {:ok, user} =
       Users.insert(%{

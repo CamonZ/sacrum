@@ -508,3 +508,38 @@ before delivery and reply.
 `mix test test/sacrum_web/channels/workspace_read_channel_test.exs` checks the
 same rule in production with generated requests, Repo telemetry and call
 tracing. Replay a failure with the printed `--seed`.
+
+## Location exchange verification
+
+For a non-nil `location_id`, `Repo.Daemons.exchange_bootstrap/3` either binds
+its canonical UUID and issues one credential pair, or returns
+`{:error, :invalid_credentials}` without changing enrollment rows. A rejected
+ID leaves the bootstrap token usable. One account binds a location to at most
+one daemon and another account can bind the same UUID independently.
+
+`formal/LocationExchange.tla` checks this for one malformed and two valid
+attempts on each of three daemons, two of which share an account, all using
+one location. `scripts/verify` runs it (19311 states generated, 5535 distinct,
+depth 15). It assumes a valid bootstrap proof, atomic PostgreSQL commits and
+rollbacks, and no rotation, expiry, deletion or connection failure.
+
+| Model constant | Implementation | FALSE violates |
+| --- | --- | --- |
+| Cast | `Ecto.UUID.cast/1` before enrollment writes | Typed: a malformed attempt raises |
+| Locked | `FOR UPDATE` on the daemon row | Once: two retries both issue credentials |
+| Unique | Unique index on `(user_id, location_id)` | OneOwner: two daemons bind one location |
+
+Reproduce a negative control, expecting exit 12, with
+
+```sh
+cfg=$(mktemp)
+sed 's/Cast = TRUE/Cast = FALSE/' formal/LocationExchange.cfg > "$cfg"
+npx --yes everystate@0.4.1 -json -config "$cfg" formal/LocationExchange.tla
+```
+
+The Cast counterexample is the malformed-location example in
+`test/sacrum/repo/daemons_test.exs`. `location_exchange_property_test.exs`
+compares generated histories, including rotation and repeated, foreign and
+non-canonical IDs, with an independent model after every command.
+`location_exchange_concurrency_test.exs` holds the daemon locks until all
+contenders wait on them. Replay a property failure with the seed ExUnit prints.
