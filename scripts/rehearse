@@ -1,0 +1,12 @@
+#!/bin/sh
+# Rehearses upgrades and rollbacks in a database created and dropped by this run.
+# REHEARSAL_SERVER selects another PostgreSQL server. Arguments go to mix test.
+set -eu
+cd "$(dirname "$0")/.."
+
+server=${REHEARSAL_SERVER:-ecto://postgres:postgres@localhost}
+export MIX_ENV=test POOL_SIZE=20
+export DATABASE_URL="$server/sacrum_rehearsal_$$"
+
+trap 'mix ecto.drop --quiet --force-drop' EXIT
+mix test rehearsal/upgrade_test.exs "$@"

@@ -1,0 +1,23 @@
+#!/bin/sh
+# Hands a populated database to the last release without tree policy, built from
+# local history. Pass another ref to rehearse against that release instead.
+set -eu
+cd "$(dirname "$0")/.."
+
+ref=${1:-ce855b3}
+previous=$(mktemp -d)
+export MIX_ENV=test POOL_SIZE=20
+export REHEARSAL_HANDOFF="$previous/handoff"
+export DATABASE_URL="${REHEARSAL_SERVER:-ecto://postgres:postgres@localhost}/sacrum_rehearsal_$$"
+trap 'mix ecto.drop --quiet --force-drop; rm -rf "$previous"' EXIT
+
+git archive "$ref" | tar -x -C "$previous"
+cp -R deps rehearsal "$previous"
+cp test/support/peers.ex "$previous/test/support"
+(cd "$previous" && mix deps.get >/dev/null && mix compile >/dev/null) &
+build=$!
+
+mix test rehearsal/previous_release_test.exs --only leave
+wait "$build"
+(cd "$previous" && mix test rehearsal/previous_release_test.exs --only recover)
+mix test rehearsal/previous_release_test.exs --only resume

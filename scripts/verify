@@ -10,8 +10,10 @@ npm exec --yes --package=everystate@0.4.1 -- sh -ec '
   everystate -json -config formal/Reservations.cfg formal/Reservations.tla
   everystate -json -config formal/RunHistory.cfg formal/RunHistory.tla
   everystate -json -config formal/ObserverAbsence.cfg formal/ObserverAbsence.tla
+  everystate -json -config formal/PlacementDowngrade.cfg formal/PlacementDowngrade.tla
   mix test formal/admission_test.exs
 '
+scripts/rehearse
 
 # Use the repository toolchain through elan. Bootstrap only on the Linux CI runner.
 export PATH="$HOME/.elan/bin:$PATH"

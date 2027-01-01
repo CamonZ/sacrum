@@ -801,3 +801,64 @@ Peers use the Phoenix test transport, so WebSocket framing, a native daemon and
 the GUI are not exercised here. If an owner process dies, its slot is released
 while the daemon keeps working, so the location can briefly exceed its limit.
 The scenario kills an owner only when no other ticket waits for its slot.
+
+## Upgrade and downgrade rehearsal
+
+Invariant: a downgrade proceeds only when no distributed tree is active, and an
+upgrade or permitted rollback changes no value in a column that both schemas
+have. A refused rollback changes neither rows nor schema.
+
+`formal/PlacementDowngrade.tla` checks the procedure for two workers that start
+with either setting, two consecutive trees of one root and one child, and
+admissions that read the setting before they commit. `scripts/verify` runs it
+(570 states generated, 205 distinct, depth 13). It assumes nobody enables the
+setting again after disabling it and that active runs eventually finish.
+
+| Model constant | Implementation | FALSE violates Recoverable |
+| --- | --- | --- |
+| Everywhere | The operator runs the check on every worker | An unchecked worker admits a tree after the other passed |
+| Restart | Disabling restarts the worker | An admission that read the old setting commits after the checks |
+| Descendants | `check_placement_downgrade/0` joins each run to its root | A stopped root hides its active child |
+
+Reproduce a negative control, expecting exit 12, with
+
+```sh
+cfg=$(mktemp)
+sed 's/Descendants = TRUE/Descendants = FALSE/' formal/PlacementDowngrade.cfg > "$cfg"
+npx --yes everystate@0.4.1 -json -config "$cfg" formal/PlacementDowngrade.tla
+```
+
+`placement_downgrade_property_test.exs` runs generated admissions, children,
+stops and restarts against the real check and compares each answer with a list
+of the trees. Joining a run to itself instead of its root shrinks to
+`[{:root, :b, :stopped}, {:child, 0, :queued}]`, the Descendants trace.
+
+`scripts/rehearse` creates a database, runs `rehearsal/upgrade_test.exs` and
+drops it. `scripts/verify` includes it. Set `REHEARSAL_SERVER` to use another
+server and pass `--seed` to replay a failure. The scenario
+
+1. completes a ticket and leaves a legacy tree running, with one command
+   accepted and one not, then removes the location schema to obtain a populated
+   older database
+2. upgrades and compares every row, then resumes the tree under its old daemon
+   credential and execution IDs
+3. starts a distributed tree on two locations and expects a rollback to be
+   refused while the setting is on, while both tickets run and while one runs
+4. drains it, retries the rollback with the legacy tree still running, compares
+   every remaining column, upgrades again and finishes the legacy tree
+
+A property repeats the rollback and upgrade over generated run statuses,
+lineages and artifact edits.
+
+`scripts/rehearse-previous` needs full Git history, so CI does not run it. It
+builds `ce855b3`, the last release without tree policy, and hands it a database
+with a legacy, a drained and an active distributed tree on the current schema.
+That release finishes the legacy tree and leaves the drained tree's runs,
+executions, artifacts and credentials identical. It rejects the active ticket
+with `child_daemon_conflict` and leaves the run executing after its result
+arrives. The current release then finishes it without a second execution.
+
+The older database in step 1 comes from reversing the migrations rather than
+from an older release. Peers use the Phoenix test transport. Not covered are
+production data volumes, lock times, native daemons, the GUI and workers of both
+releases running at once.
