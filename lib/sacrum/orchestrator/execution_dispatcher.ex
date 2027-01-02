@@ -28,6 +28,9 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
   alias Sacrum.Tasks.{Placement, Status}
 
+  # Evidence for these can return, so the run keeps its machine and waits.
+  @awaited_evidence [:missing_execution_profile, :placement_policy_unmet]
+
   @typep handoff :: map() | nil
   @doc """
   Dispatches a daemon step, marking standalone preparation failures on its run.
@@ -126,7 +129,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
       {:error, reason} when reason in [:blocked, :resources_unknown, :insufficient_resources] ->
         Multi.error(Multi.new(), :execution, :stale_dispatch)
 
-      {:error, {:missing_execution_profile, _steps}} ->
+      {:error, {reason, _details}} when reason in @awaited_evidence ->
         Multi.error(Multi.new(), :execution, :stale_dispatch)
 
       {:error, reason} ->
@@ -304,7 +307,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
   def deliver(action, task, step, execution, run) when action in [:dispatch, :replay] do
     case broadcast_dispatch(task, step, execution, run) do
       # Nothing was sent. The attempt stays started and recovery replays it.
-      {:error, {:missing_execution_profile, _steps}} -> {:error, :stale_dispatch}
+      {:error, {reason, _details}} when reason in @awaited_evidence -> {:error, :stale_dispatch}
       {:error, reason} -> fail_delivery(run.id, execution.id, reason)
       delivered -> delivered
     end

@@ -4,7 +4,7 @@ defmodule Sacrum.Tasks.LocationAdmission do
   alias Sacrum.Orchestrator.ExecutionPool
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{BlockingStep, Daemon, Task}
-  alias Sacrum.Tasks.{ExecutionCompatibility, Resources}
+  alias Sacrum.Tasks.{ExecutionCompatibility, PolicyEvaluation, Resources}
 
   @type candidate :: {Daemon.t(), boolean(), boolean() | nil}
 
@@ -16,7 +16,10 @@ defmodule Sacrum.Tasks.LocationAdmission do
           blocking_steps: [BlockingStep.t()]
         }
 
-  @type rejection :: atom() | {:missing_execution_profile, [BlockingStep.t()]}
+  @type rejection ::
+          atom()
+          | {:missing_execution_profile, [BlockingStep.t()]}
+          | {:placement_policy_unmet, [String.t()]}
 
   @doc "Takes the first eligible location, or the best ranked location's rejection."
   @spec choose(
@@ -36,6 +39,7 @@ defmodule Sacrum.Tasks.LocationAdmission do
   end
 
   defp rejection(%{blocking_steps: [_ | _] = steps, reason: reason}), do: {reason, steps}
+  defp rejection(%{reason: :placement_policy_unmet = reason, unmet: unmet}), do: {reason, unmet}
   defp rejection(%{reason: reason}), do: reason
 
   @doc "Every location in ranked order with the reason it cannot take the work."
@@ -46,6 +50,7 @@ defmodule Sacrum.Tasks.LocationAdmission do
   # Lazy, so choosing a location stops checking at the first eligible one.
   defp rank([{_, true, _} | _] = candidates, task, phase, launching) do
     fits = fits(candidates, task, phase, launching, true)
+    policy = PolicyEvaluation.load(task)
     pool = ExecutionPool.pool_status()
 
     candidates
@@ -53,7 +58,7 @@ defmodule Sacrum.Tasks.LocationAdmission do
       {ready != true, fits[daemon.id].rank, slots(pool, daemon, phase), daemon.id}
     end)
     |> Stream.map(fn {daemon, _, _} = candidate ->
-      check(candidate, fits[daemon.id], task, pool, phase)
+      check(candidate, fits[daemon.id], task, policy, pool, phase)
     end)
     |> Stream.with_index()
   end
@@ -87,7 +92,7 @@ defmodule Sacrum.Tasks.LocationAdmission do
   defp slots(_, _, :reserved), do: 0
   defp slots(pool, daemon, :admission), do: Map.get(pool.in_use_by_daemon, daemon.id, 0)
 
-  defp check({daemon, true, true}, fit, task, pool, phase) do
+  defp check({daemon, true, true}, fit, task, policy, pool, phase) do
     with [{_, %{user_id: owner, credential_id: credential, metrics: metrics}}]
          when owner == task.user_id <-
            DaemonConnectionRegistry.lookup(daemon.id),
@@ -95,6 +100,8 @@ defmodule Sacrum.Tasks.LocationAdmission do
            Repo.Daemons.revalidate_access(daemon.id, credential),
          {:ok, request} <-
            healthy(daemon, metrics, fit.providers ++ task.placement_requirements),
+         [] <- PolicyEvaluation.unmet(policy, daemon, metrics, DateTime.utc_now()),
+         request = Resources.larger(request, PolicyEvaluation.resources(policy)),
          %{reason: nil} <- launch_decision(daemon, fit),
          :ok <- slot_free(daemon, slots(pool, daemon, phase)),
          :ok <-
@@ -106,6 +113,7 @@ defmodule Sacrum.Tasks.LocationAdmission do
       decision(daemon, nil)
     else
       %{reason: _} = rejected -> rejected
+      [<<_::binary>> | _] = unmet -> decision(daemon, :placement_policy_unmet, unmet)
       {:error, :invalid_credentials} -> decision(daemon, :daemon_unavailable)
       {:error, reason} -> decision(daemon, reason)
       {:error, reason, unmet} -> decision(daemon, reason, unmet)
@@ -113,7 +121,7 @@ defmodule Sacrum.Tasks.LocationAdmission do
     end
   end
 
-  defp check({daemon, _, _}, _, _, _, _), do: decision(daemon, :checkout_not_ready)
+  defp check({daemon, _, _}, _, _, _, _, _), do: decision(daemon, :checkout_not_ready)
 
   defp decision(daemon, reason, unmet \\ []),
     do: %{daemon: daemon, reason: reason, unmet: unmet, blocking_steps: []}

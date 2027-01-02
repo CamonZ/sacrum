@@ -4,10 +4,10 @@ How a project says what its work needs, and how machines say what they have.
 The two never mix. Owners write policy over GraphQL. Daemons report observations
 that expire, and no observation changes a policy.
 
-This release stores and returns policies, repositories and capability evidence.
-**It does not enforce them.** See [Enforcement flags](#enforcement-flags).
-[Inference evidence](#inference-evidence) is the exception: a daemon that reports
-it only receives steps it can launch.
+A project enforces its policy only while `requireCapabilities` is true. See
+[How a policy is enforced](#how-a-policy-is-enforced).
+[Inference evidence](#inference-evidence) does not depend on that flag: a daemon that
+reports it only receives steps it can launch.
 
 | Value | Written by | Read from |
 | --- | --- | --- |
@@ -75,6 +75,41 @@ the machine.
 and the larger amount of each resource, so a ticket cannot weaken its project.
 `placementRequirements` is separate and keeps working as before. Additions cannot
 change while the ticket has an active run (`workspace_locked`).
+
+### How a policy is enforced
+
+With `requireCapabilities`, a machine must meet the whole `effectivePlacementPolicy` in
+addition to the checks in [Enforcement flags](#enforcement-flags).
+
+| Need | Met by |
+| --- | --- |
+| Repository | A `READY` observation at the machine's location. The project's own checkout is still required too |
+| `OS` | The reported `os`, compared exactly |
+| `TOOL`, `SERVICE` | A ready, unexpired entry in [capability evidence](#capability-evidence) within the version range. An entry for this project replaces the machine-wide one. `capabilities.tools` does not count |
+| `PROVIDER`, `HARNESS` | True in `capabilities.providers` or `capabilities.harnesses`, under the names used there |
+| Resource | The larger of the policy's amount and the one in `placementRequirements`, reserved with the slot |
+
+`placementDecisions`, admission, dispatch and delivery use the same check. A machine that
+lacks repositories or capabilities has the reason `placement_policy_unmet`, and `unmet`
+says what was found:
+
+```text
+repository:trade_gateway (absent)
+tool:rust >=1.85 <2 (found 1.79.0)
+service:docker (unavailable) or service:podman (missing)
+```
+
+These strings are display text. Resources keep the reasons `resources_unknown` and
+`insufficient_resources`.
+
+Among eligible machines, those that can launch more of the remaining steps come first, then
+those with fewer occupied slots, then the lower daemon ID. A pin or an assigned workspace
+leaves one candidate, and the work waits for it.
+
+An assigned run waits on its machine while the policy is unmet and continues once it is
+met, as for `missing_execution_profile`. Accepted work is not interrupted. A changed
+project policy applies from the next check, and changed amounts are reserved with the next
+slot.
 
 ## Repository inventory
 
@@ -257,16 +292,16 @@ The name alone does not prove the harness or model, so a launch can still fail t
 
 ## Enforcement flags
 
-Both flags are off by default and independent. Neither reads policies, repositories or
-capability evidence yet. Saving a policy changes no placement decision under any
-combination. Inference evidence applies under every combination, because it protects the
+Both flags are off by default and independent. Only `requireCapabilities` reads policies,
+repositories and capability evidence. Without it, saving a policy changes no placement
+decision. With it, a project without a policy keeps its earlier decisions. Inference evidence applies under every combination, because it protects the
 launch itself and is not a project preference.
 
 | `requireLocations` | `requireCapabilities` | Admission today |
 | --- | --- | --- |
 | false | false | Any connected daemon, in ID order. Policy and readiness are informational |
 | true | false | The location must be allowed by the owner, freshly ready and not absent |
-| false | true | The same checkout rule, plus an online and healthy daemon, `placementRequirements`, the providers of mandatory steps, free slots and requested resources |
+| false | true | The same checkout rule, plus an online and healthy daemon, `placementRequirements`, the effective policy, the providers of mandatory steps, free slots and requested resources |
 | true | true | Same as `requireCapabilities` alone |
 
 Allowing a location with `setProjectLocation` is permission, not enforcement. It has
@@ -278,6 +313,12 @@ Deploy the additive migration and server first. Existing projects have no declar
 repositories and no policy, and version 0 and 1 reports keep their replies. Clients
 can detect the GraphQL fields by introspection and must not present a policy as saved
 when they are missing.
+
+Policies saved while they were not enforced take effect with this server wherever
+`requireCapabilities` is already true. Before upgrading, check `effectivePlacementPolicy`
+there and that the machines send version 2 inventories and capability evidence. Afterwards
+`placementDecisions` shows what is missing. To stop enforcing a policy, clear it or turn
+`requireCapabilities` off.
 
 Inference evidence needs no migration or setting. It takes effect for each daemon once
 that daemon reports it. To roll back, run a daemon version that does not send it.

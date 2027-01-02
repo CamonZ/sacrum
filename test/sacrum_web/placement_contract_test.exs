@@ -335,27 +335,21 @@ defmodule SacrumWeb.PlacementContractTest do
     assert {:ok, _} = delete.(@gateway)
   end
 
-  test "a stored policy changes no admission decision under either flag", ctx do
+  test "a policy changes no decision while the project does not require capabilities", ctx do
     {:ok, task} = Accounts.Tasks.insert(ctx.user.id, ctx.project.id, %{title: "Build"})
     unmet = policy([@gateway], [[tool("missing")]], [{"cpu_cores", 999}])
 
-    for locations <- [false, true], capabilities <- [false, true] do
-      {:ok, project} =
-        ctx.user.id
-        |> Accounts.Projects.get_by(conditions: [id: ctx.project.id])
-        |> then(fn {:ok, project} ->
-          Accounts.Projects.update(project, %{
-            require_locations: locations,
-            require_capabilities: capabilities
-          })
-        end)
+    for locations <- [false, true] do
+      project = Repo.get!(Project, ctx.project.id)
+      {:ok, _} = Accounts.Projects.update(project, %{require_locations: locations})
 
       graphql(ctx.conn, @set_policy, %{id: project.id, policy: nil})
       before = decisions(ctx, task)
-      assert match?({{:ok, _}, _}, before) == (not locations and not capabilities)
+      assert match?({{:ok, _}, _}, before) == not locations
 
       graphql(ctx.conn, @set_policy, %{id: project.id, policy: unmet})
       assert decisions(ctx, task) == before
+      assert Placement.reservation(Repo.get!(Task, task.id)) == %{}
     end
   end
 

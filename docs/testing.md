@@ -658,6 +658,10 @@ checks merging and version order. `project_repositories_concurrency_test.exs`
 races deletion against a policy that requires the repository. Replay a property
 failure with the printed `--seed`.
 
+`policy_admission_test.exs` runs a full Mac and a partial Linux machine from preview to
+delivery and compares generated fleets with an oracle. Policy checks read snapshots and
+add no concurrent state, so they have no model.
+
 `execution_path_test.exs` compares the path rules with a walk over every simple path of
 small generated graphs. `execution_compatibility_test.exs` covers the provider and
 harness comparison from selection to delivery. The comparison reads a snapshot and adds

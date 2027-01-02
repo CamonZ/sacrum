@@ -64,6 +64,9 @@ defmodule Sacrum.Orchestrator.TaskRuns.Admission do
   defp diagnose({:missing_execution_profile = code, steps}, observed),
     do: struct(%TaskRunAdmission{code: code(code, observed), blocking_steps: steps}, observed)
 
+  defp diagnose({:placement_policy_unmet = code, unmet}, observed),
+    do: struct(%TaskRunAdmission{code: code(code, observed), unmet: unmet}, observed)
+
   defp diagnose(reason, observed),
     do: struct(%TaskRunAdmission{code: code(reason, observed)}, observed)
 
@@ -121,6 +124,7 @@ defmodule Sacrum.Orchestrator.TaskRuns.Admission do
         "expected_daemon=#{inspect(diagnosis.expected_daemon_id)} " <>
         "blockers=#{inspect(diagnosis.blocker_task_ids)} " <>
         "blocking_steps=#{inspect(Enum.map(diagnosis.blocking_steps, &{&1.step_id, &1.problem}))} " <>
+        "unmet=#{inspect(diagnosis.unmet)} " <>
         "next_action=#{inspect(AdmissionReason.next_action(diagnosis.code))}"
     )
   end

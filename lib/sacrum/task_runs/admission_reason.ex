@@ -34,6 +34,9 @@ defmodule Sacrum.TaskRuns.AdmissionReason do
     "missing_execution_profile" =>
       {:missing_evidence,
        "Make the provider, harness and model of each blocking step available on the location, or change the step"},
+    "placement_policy_unmet" =>
+      {:missing_evidence,
+       "Check out the repositories and provide the capabilities listed as unmet, or change the placement policy"},
     "daemon_unavailable" => {:health, "Connect a daemon that can take this task"},
     "location_offline" => {:health, "Reconnect the daemon and send a fresh report"},
     "location_draining" => {:health, "Stop draining the location before scheduling new work"},

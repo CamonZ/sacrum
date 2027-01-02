@@ -136,6 +136,19 @@ defmodule Sacrum.Repo.ProjectRepositories do
     end)
   end
 
+  @doc "The project's current defaults combined with the ticket's additions. Empty without either."
+  @spec effective_policy(Task.t()) :: PlacementPolicy.t()
+  def effective_policy(%Task{} = task) do
+    defaults =
+      Repo.one(
+        from p in Project,
+          where: p.id == ^task.project_id and p.user_id == ^task.user_id,
+          select: p.placement_policy
+      )
+
+    PlacementPolicy.merge(defaults, task.placement_additions) || %PlacementPolicy{}
+  end
+
   @spec put_policy(binary(), binary(), PlacementPolicy.t() | nil) ::
           {:ok, Project.t()} | {:error, rejection()}
   def put_policy(user_id, project_id, policy) do
