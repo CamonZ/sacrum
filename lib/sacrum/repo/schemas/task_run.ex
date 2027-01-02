@@ -40,6 +40,8 @@ defmodule Sacrum.Repo.Schemas.TaskRun do
     # enters with, naming the linked run that holds the conversation.
     field :entry_session, :map
 
+    embeds_one :admission_diagnosis, Sacrum.Repo.Schemas.TaskRunAdmission, on_replace: :delete
+
     belongs_to :task, Sacrum.Repo.Schemas.Task
     belongs_to :project, Sacrum.Repo.Schemas.Project
     belongs_to :user, Sacrum.Repo.Schemas.User
@@ -95,6 +97,10 @@ defmodule Sacrum.Repo.Schemas.TaskRun do
   @spec entry_session_changeset(t(), map() | nil) :: Ecto.Changeset.t()
   def entry_session_changeset(task_run, entry_session),
     do: change(task_run, entry_session: entry_session)
+
+  @spec admission_changeset(t(), Sacrum.Repo.Schemas.TaskRunAdmission.t()) :: Ecto.Changeset.t()
+  def admission_changeset(task_run, diagnosis),
+    do: task_run |> change() |> put_embed(:admission_diagnosis, diagnosis)
 
   @spec lineage_changeset(t(), map()) :: Ecto.Changeset.t()
   def lineage_changeset(task_run, attrs) do

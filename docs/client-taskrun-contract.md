@@ -1102,6 +1102,57 @@ location excluded by `requireLocations` alone is not listed. See
 `resources_unknown` (no report in 90 seconds) and `insufficient_resources`.
 `unmet` names the requirements or resources involved. The query reserves nothing.
 
+### Why a run has not started
+
+`admissionDiagnosis` on `TaskRun` and on history runs explains why an active run
+was not admitted at its last check. It is stored on the run, so it exists before
+the first step execution and survives a restart. It is null once placement
+succeeds and for finished runs. A run that was placed but waits for a slot in the
+execution pool has no diagnosis.
+
+```graphql
+{
+  activeRun(taskId: "...") {
+    admissionDiagnosis {
+      code category automaticRetry nextAction blockerTaskIds recordedAt
+      assignedDaemonId assignedLocationId
+      expectedDaemonId expectedLocationId pinnedLocationId
+    }
+  }
+}
+```
+
+| Category | Codes | Checked again |
+| --- | --- | --- |
+| `DEPENDENCY` | `blocked` | When the blockers complete |
+| `OWNER_CONFLICT` | `child_daemon_conflict`, `pinned_location_conflict`, `workspace_locked`, `workspace_required`, `daemon_not_enrolled`, `daemon_not_found` | When an assignment, pin or enrollment changes, or on `runWorkflow` |
+| `MISSING_EVIDENCE` | `checkout_not_ready`, `resources_unknown`, `missing_capability` | Every recovery scan |
+| `HEALTH` | `daemon_unavailable`, `location_offline`, `location_draining`, `location_degraded` | Every recovery scan |
+| `CAPACITY` | `location_saturated`, `insufficient_resources` | Every recovery scan |
+| `INTERNAL` | Anything else | Every recovery scan |
+
+Treat codes as open and use the category for control flow. `nextAction` is
+display text. The assigned location comes from the task's workspace and the
+expected one from the run's tree. A null expected daemon means any eligible
+location will do, limited to the pin when there is one. `DEPENDENCY` names the
+incomplete direct blockers and leaves the locations null, because placement has
+not been checked. Use `placementDecisions` for the requirements behind a
+`MISSING_EVIDENCE` or `CAPACITY` code.
+
+Repeating a check with the same result changes neither the run nor `recordedAt`
+and logs nothing. `runWorkflow` on the task checks an active run once more and
+returns the same run. It never creates a second execution. The check finishes
+after the mutation returns, so read the diagnosis again.
+
+An active run still locks its task's owner and pin. To resolve a conflict on a
+child, call `stopRun` on the child's run, change the workspace or pin if needed,
+then `runWorkflow` on the task. The waiting parent resumes when its children
+complete, whichever run completes them.
+
+Changes reach default clients as `task_run_updated` with a newer `updated_at`.
+The event format is unchanged, so refetch the field through GraphQL. Deploy the
+additive migration before the server. An older server ignores the column.
+
 ### Selection and rollback
 
 Automatic selection prefers fewer occupied slots, breaking ties by daemon ID.

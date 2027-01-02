@@ -10,7 +10,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
   alias Ecto.Multi
   alias Sacrum.Orchestrator.{EntrySession, FSMData, Scheduler, WorkflowGraph}
   alias Sacrum.Orchestrator.Routing.WaitChildren.{ChildRuns, Snapshot}
-  alias Sacrum.Orchestrator.TaskRuns.{Lookup, StateTransitions}
+  alias Sacrum.Orchestrator.TaskRuns.{Admission, Lookup, StateTransitions}
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, Task, TaskRun}
   alias Sacrum.Repo.{TaskDependencies, TaskHierarchy}
@@ -182,6 +182,9 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
       |> Multi.update(:run, StateTransitions.waiting_changeset(run, trigger_id))
       |> Multi.update(:task, Status.changeset(data.task))
       |> ChildRuns.append_plan(plan)
+      |> Multi.run(:blocked, fn _, changes ->
+        {:ok, record_blocked(children, loaded.blocked_ids, changes)}
+      end)
       |> Multi.run(:schedulable, fn _, changes ->
         {:ok,
          for(
@@ -193,6 +196,18 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren do
     else
       {:error, reason} -> Multi.error(Multi.new(), :reconciliation, reason)
     end
+  end
+
+  defp record_blocked(children, blocked_ids, changes) do
+    blockers =
+      children
+      |> Enum.map(& &1.id)
+      |> Enum.filter(&MapSet.member?(blocked_ids, &1))
+      |> TaskDependencies.incomplete_direct_blockers()
+
+    for {child_id, blocker_ids} <- blockers,
+        %{latest_step_execution_id: nil} = run <- [Map.fetch!(changes, {:child_run, child_id})],
+        do: Admission.record(run, {:blocked, blocker_ids})
   end
 
   # Completion can already own a child run while waiting for its task. Release the

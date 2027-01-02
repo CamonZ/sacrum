@@ -11,9 +11,20 @@ defmodule Sacrum.Orchestrator.TaskRuns.Root do
   alias Sacrum.TaskRuns.Status
   alias Sacrum.Tasks.Placement
 
-  @dialyzer {:no_opaque, get_or_create: 2}
+  @dialyzer {:no_opaque, assign_and_acquire: 2}
   @spec get_or_create(Task.t(), keyword()) :: {:ok, TaskRun.t()} | {:error, term()}
   def get_or_create(%Task{} = task, opts \\ []) when is_list(opts) do
+    case TaskRunsRepo.fetch_active(conditions: [user_id: task.user_id, task_id: task.id]) do
+      {:ok, %TaskRun{parent_task_run_id: parent_id} = run} when is_binary(parent_id) ->
+        # The tree chooses a child's daemon. Assigning one here could conflict with it.
+        with :ok <- validate_dependencies(run), do: Status.validate_dispatchable(run)
+
+      _ ->
+        assign_and_acquire(task, opts)
+    end
+  end
+
+  defp assign_and_acquire(task, opts) do
     multi =
       Multi.new()
       |> Multi.run(:dependencies, fn _, _ -> check_before_placement(task) end)

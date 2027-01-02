@@ -38,7 +38,8 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
          {:ok, root_task, task} <- lock_placement_tasks(task, root_run.task_id),
          {:ok, daemon} <- owner(root_run, root_task, task_run, task),
          {:ok, placed_task} <- place_on_daemon(task, daemon.id),
-         :ok <- record_location(task_run, daemon) do
+         :ok <- record_location(task_run, daemon),
+         :ok <- clear_diagnosis(task_run) do
       options = [daemon_id: daemon.id, daemon_max_concurrency: daemon.max_concurrency]
       {:ok, {placed_task, options ++ concurrency_scope(root_run)}}
     end
@@ -46,11 +47,25 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
 
   defp place(_task, _task_run), do: {:error, :root_task_run_not_found}
 
-  # Once admitted, recovery must not reselect based on mutable task levels or fleet load.
-  defp owner(%{distributed_tickets: true}, _, %{actual_daemon_id: id}, task) when is_binary(id),
-    do: Placement.execution_daemon(task, id)
+  defp owner(root_run, root_task, task_run, task) do
+    case expected_owner(root_run, root_task, task_run, task) do
+      {:ok, :any} -> Placement.select_connected_daemon(task)
+      {:ok, daemon_id} -> Placement.execution_daemon(task, daemon_id)
+      {:error, _} = error -> error
+    end
+  end
 
-  defp owner(%{distributed_tickets: true} = root, _, %{parent_task_run_id: parent_id}, task)
+  # Once admitted, recovery must not reselect based on mutable task levels or fleet load.
+  defp expected_owner(%{distributed_tickets: true}, _, %{actual_daemon_id: id}, _)
+       when is_binary(id),
+       do: {:ok, id}
+
+  defp expected_owner(
+         %{distributed_tickets: true} = root,
+         _,
+         %{parent_task_run_id: parent_id},
+         task
+       )
        when is_binary(parent_id) do
     parent =
       from r in TaskRun,
@@ -63,20 +78,72 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
         select: {t.level, r.actual_daemon_id}
 
     case Repo.one(parent) do
-      {"epic", _} when task.level == "ticket" -> ticket_owner(task)
-      {_, daemon_id} -> Placement.execution_daemon(task, daemon_id)
+      {"epic", _} when task.level == "ticket" -> {:ok, Task.workspace_daemon(task) || :any}
+      {_, daemon_id} -> {:ok, daemon_id}
       nil -> {:error, :root_task_run_not_found}
     end
   end
 
-  defp owner(_, root_task, _, task),
-    do: Placement.execution_daemon(task, Task.workspace_daemon(root_task))
+  defp expected_owner(_, root_task, _, _), do: {:ok, Task.workspace_daemon(root_task)}
 
-  defp ticket_owner(task) do
-    case Task.workspace_daemon(task) do
-      nil -> Placement.select_connected_daemon(task)
-      id -> Placement.execution_daemon(task, id)
+  @observed_fields ~w(
+    assigned_daemon_id assigned_location_id expected_daemon_id expected_location_id
+    expected_daemon_status pinned_location_id
+  )a
+
+  @type observation :: %{optional(atom()) => String.t() | nil}
+
+  @doc "The assignments that `observe/1` reads."
+  @spec observed_fields() :: [atom()]
+  def observed_fields, do: @observed_fields
+
+  @doc """
+  Reads the assignments that decide a run's owner, without locks or writes.
+
+  Two equal observations give the same owner conflict. Health, checkout reports
+  and capacity are not included. An unresolvable tree has only nil values.
+  """
+  @spec observe(TaskRun.t()) :: observation()
+  def observe(%TaskRun{} = run) do
+    with {:ok, root_run} <- root_run(run),
+         %Task{} = task <- Repo.get(Task, run.task_id),
+         %Task{} = root_task <- Repo.get(Task, root_run.task_id),
+         {:ok, expected} <- expected_owner(root_run, root_task, run, task) do
+      observation(task, expected)
+    else
+      _ -> Map.from_keys(@observed_fields, nil)
     end
+  end
+
+  defp observation(task, expected) do
+    assigned_id = Task.workspace_daemon(task)
+    expected_id = if expected != :any, do: expected
+    ids = Enum.reject([assigned_id, expected_id], &is_nil/1)
+
+    daemons =
+      Map.new(
+        Repo.all(from d in Daemon, where: d.id in ^ids and d.user_id == ^task.user_id),
+        &{&1.id, &1}
+      )
+
+    assigned = daemons[assigned_id]
+    owner = daemons[expected_id]
+
+    %{
+      assigned_daemon_id: assigned_id,
+      assigned_location_id: assigned && assigned.location_id,
+      expected_daemon_id: expected_id,
+      expected_location_id:
+        if(expected == :any, do: task.pinned_location_id, else: owner && owner.location_id),
+      expected_daemon_status: owner && owner.status,
+      pinned_location_id: task.pinned_location_id
+    }
+  end
+
+  defp clear_diagnosis(run) do
+    diagnosed = from r in TaskRun, where: r.id == ^run.id and not is_nil(r.admission_diagnosis)
+    Repo.update_all(diagnosed, set: [admission_diagnosis: nil, updated_at: DateTime.utc_now()])
+    :ok
   end
 
   defp record_location(%TaskRun{actual_daemon_id: id}, %Daemon{id: id}), do: :ok

@@ -17,8 +17,10 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
   alias Sacrum.Repo.Schemas.TaskRun
   alias Sacrum.Repo.Schemas.WorkflowStep
   alias Sacrum.Repo.Schemas.WorkflowStep.Config.HumanInput, as: HumanInputConfig
+  alias Sacrum.TaskRuns.AdmissionReason
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
   alias SacrumWeb.Graphql.{ChangesetErrors, HistoryErrors}
+  alias SacrumWeb.Graphql.Types.AdmissionTypes
 
   object :task_run do
     field :id, :id
@@ -55,6 +57,7 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
 
     field :actual_location_id, :uuid4
     field :actual_daemon_id, :uuid4
+    field :admission_diagnosis, :admission_diagnosis, resolve: &AdmissionTypes.diagnosis/3
 
     field :artifact_links, non_null(list_of(non_null(:run_artifact_link))) do
       resolve(fn run, _, %{context: %{current_user: user}} ->
@@ -367,6 +370,7 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
     description("Scalar run snapshot for project history; fields never fetch associations.")
     field :actual_location_id, :uuid4
     field :actual_daemon_id, :uuid4
+    field :admission_diagnosis, :admission_diagnosis, resolve: &AdmissionTypes.diagnosis/3
     field :id, :id
     field :task_id, :id
     field :project_id, :id
@@ -815,18 +819,13 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
       end
     end
 
-    @location_errors %{
-      checkout_not_ready: "Enable the project location and report a fresh, ready checkout",
-      location_offline: "Reconnect the daemon and send a fresh report",
-      location_draining: "Stop draining the location before scheduling new work",
-      location_saturated: "Wait for a free execution slot or increase the daemon limit",
-      location_degraded: "Report healthy capabilities before scheduling work",
-      resources_unknown: "Send a resource report from the daemon at least every 90 seconds",
-      insufficient_resources:
-        "Wait for reserved resources to be released or lower the task's resource requests",
-      missing_capability:
-        "Check the location OS, tools, harnesses and inference providers against the task requirements"
-    }
+    @location_errors Map.new(
+                       ~w(
+                         checkout_not_ready location_offline location_draining location_saturated
+                         location_degraded resources_unknown insufficient_resources missing_capability
+                       )a,
+                       &{&1, AdmissionReason.next_action(Atom.to_string(&1))}
+                     )
 
     defp schedule_task_error(_, _, reason) when is_map_key(@location_errors, reason),
       do: {:error, Map.fetch!(@location_errors, reason)}

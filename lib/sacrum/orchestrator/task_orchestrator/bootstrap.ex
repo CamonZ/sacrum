@@ -2,7 +2,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Bootstrap do
   @moduledoc "Restores the durable run, execution cursor and admission settings on startup."
   require Logger
   alias Sacrum.Orchestrator.{FSMData, TaskRunPlacement}
-  alias Sacrum.Orchestrator.TaskRuns.{Lookup, Root}
+  alias Sacrum.Orchestrator.TaskRuns.{Admission, Lookup, Root}
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, Task, TaskRun}
 
@@ -18,7 +18,7 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Bootstrap do
         with {:ok, task_run_id} <- ensure_task_run_id(task, task_run_id),
              {:ok, task_run} <- Lookup.fetch(task_run_id),
              {:ok, placed_task, placement_options} <-
-               TaskRunPlacement.resolve_admission_options(task, task_run) do
+               admit(task, task_run) do
           daemon_id = Keyword.fetch!(placement_options, :daemon_id)
           daemon_max_concurrency = Keyword.fetch!(placement_options, :daemon_max_concurrency)
           concurrency_scope = concurrency_scope(placement_options)
@@ -43,6 +43,9 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Bootstrap do
 
           {:ok, data}
         else
+          {:error, {:not_admitted, _reason}} = error ->
+            error
+
           {:error, reason} ->
             Logger.error(
               "[TaskOrchestrator:#{task_id}] Failed to initialize TaskRun: #{inspect(reason)}"
@@ -51,6 +54,14 @@ defmodule Sacrum.Orchestrator.TaskOrchestrator.Bootstrap do
             {:error, reason}
         end
     end
+  end
+
+  # Admission records and logs its own failures.
+  defp admit(task, task_run) do
+    check = fn -> TaskRunPlacement.resolve_admission_options(task, task_run) end
+
+    with {:error, reason} <- Admission.attempt(task_run, check),
+         do: {:error, {:not_admitted, reason}}
   end
 
   @spec ensure_task_run_id(Task.t(), binary() | nil) :: {:ok, binary()} | {:error, term()}
