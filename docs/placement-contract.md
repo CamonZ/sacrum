@@ -7,7 +7,8 @@ that expire, and no observation changes a policy.
 A project enforces its policy only while `requireCapabilities` is true. See
 [How a policy is enforced](#how-a-policy-is-enforced).
 [Inference evidence](#inference-evidence) does not depend on that flag: a daemon that
-reports it only receives steps it can launch.
+reports it only receives steps it can launch. [Dependency inputs](#dependency-inputs)
+do not depend on it either.
 
 | Value | Written by | Read from |
 | --- | --- | --- |
@@ -16,6 +17,9 @@ reports it only receives steps it can launch.
 | Ticket additions | Owner: `setTaskPlacementAdditions` | `task.placementAdditions`, `task.effectivePlacementPolicy` |
 | Repository observations | Daemon: `checkout_inventory` version 2 | `project.repositories.locations` |
 | Tool and service observations | Daemon: `evidence` in `report` or `heartbeat` | `daemon.capabilityEvidence` |
+| What a dependency needs | Owner: `setTaskDependencyInput` | `task.dependencyInputs` |
+| Published commits | Owner: `setTaskPublishedRevisions` | `task.publishedRevisions`, `project.requiredRevisions` |
+| Readable commits | Daemon: `revisions` in `report` or `heartbeat` | `placementDecisions`, `admissionDiagnosis` |
 | Launchable provider and harness pairs | Daemon: `inference` in `report` or `heartbeat` | `daemon.inferenceEvidence`, `blockingSteps` |
 
 Everything is scoped to the caller's account. Rows of another account look the
@@ -290,6 +294,95 @@ With it, the provider names configured on mandatory steps, now including later o
 must be true in `capabilities.providers`. Otherwise the reason is `missing_capability`.
 The name alone does not prove the harness or model, so a launch can still fail there.
 
+## Dependency inputs
+
+A dependency first waits until its blocker is complete. In a distributed tree the
+blocker's work can then be on another machine, so the dependent also needs its input.
+
+| `input` | The dependent can start on a machine when |
+| --- | --- |
+| `SOURCE` (default) | It can read every published commit of the blocker. Without published commits, it is the machine where the blocker's work was done |
+| `ARTIFACT` | An artifact with the logical name `artifactName` is attached to the blocker task. Sacrum stores artifacts, so every machine can read them |
+| `CONTROL` | Always. The dependency only orders the work and no files are needed |
+
+```graphql
+mutation {
+  setTaskDependencyInput(taskId: "...", dependsOnId: "...", input: ARTIFACT, artifactName: "report") { input }
+  setTaskPublishedRevisions(taskId: "...", revisions: ["0123456789abcdef0123456789abcdef01234567"]) { id }
+}
+```
+
+- Every dependency is checked on its own and one machine must satisfy all of them.
+- Dependencies of a ticket's ancestors count as well for `SOURCE`, because a ticket can be
+  placed away from its epic.
+- The work of a blocker includes that of its descendants. If it was done on several
+  machines, no machine has all of it until commits are published on the blocker.
+- A blocker on which no daemon ever worked and that published nothing has no recorded
+  work to protect, and its dependents start anywhere. Publish its commits to have them
+  checked.
+- `setTaskPublishedRevisions` replaces up to 32 full commit IDs. State only commits that
+  are on a remote and together contain the work. A new run of the task clears them.
+- Inputs are checked at admission, before an execution is created and before `run_step`
+  is sent or sent again. Once a daemon accepts work of the run, they are not checked again.
+
+Sacrum never asks a daemon to commit, push, fetch or move files, and `run_step` is
+unchanged. Whoever publishes the work does so explicitly.
+
+### Proving access to a commit
+
+Read `project.requiredRevisions` with the daemon's access token. It lists the published
+commits that unfinished dependents need, those of the latest completed blocker first. Look
+for each one in the project's own checkout and its declared repositories, and report the
+ones that can be read there.
+
+```json
+{
+  "version": 1,
+  "revisions": {
+    "version": 1,
+    "ttl_seconds": 90,
+    "entries": [
+      {"project_id": "417cc959-76bc-4918-b9e3-892530a4ecc5",
+       "revision": "0123456789abcdef0123456789abcdef01234567"}
+    ]
+  }
+}
+```
+
+List a commit only if the object itself is present, for example after
+`git cat-file -e <revision>^{commit}`. Expiry, replacement, disconnects and
+`unknown_project` work as for capability evidence. There are up to 128 entries. An
+accepted message is acknowledged with `"revisions_version": 1`. An older server ignores
+the object and omits that field.
+
+A daemon that does not send this report proves a commit only by having it checked out: the
+`revision` of its fresh, ready project checkout.
+
+### Waiting for an input
+
+The code is `dependency_inputs_unavailable` and the category `MISSING_EVIDENCE`. The run
+stays queued without an execution and is checked at every recovery scan. `unmet` says what
+was found:
+
+```text
+task:<id> unpublished work (on location <id>)
+task:<id> revision:<commit> (not reported)
+task:<id> artifact:<name> (missing)
+```
+
+For a revision, `not reported` means that the daemon sent no such report since it
+connected, `missing` that its report omits the commit and `stale` that the report expired.
+To continue, do one of the following:
+
+- Reconnect the machine with the work, or clear the dependent's pin or workspace that
+  excludes it.
+- Push the work, publish its commits and fetch them on the dependent's machine.
+- Attach the artifact.
+- Declare the dependency as `CONTROL`.
+
+A task without a run does not get one while its input is missing. `runWorkflow` returns the
+same text as an error. Tickets of a running epic already have a run.
+
 ## Enforcement flags
 
 Both flags are off by default and independent. Only `requireCapabilities` reads policies,
@@ -326,6 +419,12 @@ that daemon reports it. To roll back, run a daemon version that does not send it
 An older server ignores the stored values and keeps them. Reverting the migration
 deletes repositories, policies and observations.
 
+Dependency inputs need an additive migration. Existing dependencies become `SOURCE`, and
+only distributed trees check that input. To roll back, set `SACRUM_DISTRIBUTED_TICKETS=false`:
+new trees return to root affinity, and trees that already exist keep the check until they
+finish. See [Distributed tickets](client-taskrun-contract.md#distributed-tickets). Reverting
+the migration deletes the declarations and published commits.
+
 ## Fixtures
 
 These files in `test/support/fixtures/` are language-neutral and run against the
@@ -336,6 +435,7 @@ server in `placement_contract_test.exs`.
 | `placement_policies.json` | GraphQL `input` and the `stored` result, or the `error` field path |
 | `capability_evidence.json` | Daemon `report`, `age_seconds`, and the resulting `entries` or rejection `reason`. Null entries mean no evidence |
 | `inference_evidence.json` | The same for the `inference` object |
+| `revision_evidence.json` | Daemon `report`, `age_seconds`, and per commit the `problem` that the project ending in `9b01` has with it, or the rejection `reason`. Null means proven |
 | `repository_inventories.json` | Snapshots in order, with `accepted` repository IDs or a `reason`, and the resulting state per repository after `age_seconds`. Insert the `generation` from `inventory_open` |
 
 They assume a project that declares the repositories ending in `9a01`

@@ -1,6 +1,7 @@
 defmodule Sacrum.Accounts.ProjectLocations do
   @moduledoc "Owner management and strict checkout report protocol for authenticated daemons."
   alias Sacrum.Repo.ProjectLocations
+  alias Sacrum.RevisionEvidence
 
   defdelegate list(user_id, project_id), to: ProjectLocations
   defdelegate owned(user_id), to: ProjectLocations
@@ -40,8 +41,5 @@ defmodule Sacrum.Accounts.ProjectLocations do
   @spec valid_revision?(boolean() | nil, term()) :: boolean()
   def valid_revision?(ready, nil), do: ready != true
 
-  def valid_revision?(_, revision) when is_binary(revision),
-    do: Regex.match?(~r/\A[0-9a-f]{40}(?:[0-9a-f]{24})?\z/, revision)
-
-  def valid_revision?(_, _), do: false
+  def valid_revision?(_, revision), do: RevisionEvidence.revision?(revision)
 end

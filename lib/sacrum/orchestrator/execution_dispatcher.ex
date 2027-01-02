@@ -29,7 +29,11 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
   alias Sacrum.Tasks.{Placement, Status}
 
   # Evidence for these can return, so the run keeps its machine and waits.
-  @awaited_evidence [:missing_execution_profile, :placement_policy_unmet]
+  @awaited_evidence [
+    :missing_execution_profile,
+    :placement_policy_unmet,
+    :dependency_inputs_unavailable
+  ]
 
   @typep handoff :: map() | nil
   @doc """

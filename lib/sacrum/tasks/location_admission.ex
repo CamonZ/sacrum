@@ -3,8 +3,9 @@ defmodule Sacrum.Tasks.LocationAdmission do
   alias Sacrum.{DaemonConnectionRegistry, DaemonHealth}
   alias Sacrum.Orchestrator.ExecutionPool
   alias Sacrum.Repo
+  alias Sacrum.Repo.DependencyInputs
   alias Sacrum.Repo.Schemas.{BlockingStep, Daemon, Task}
-  alias Sacrum.Tasks.{ExecutionCompatibility, PolicyEvaluation, Resources}
+  alias Sacrum.Tasks.{DependencyAccess, ExecutionCompatibility, PolicyEvaluation, Resources}
 
   @type candidate :: {Daemon.t(), boolean(), boolean() | nil}
 
@@ -19,7 +20,7 @@ defmodule Sacrum.Tasks.LocationAdmission do
   @type rejection ::
           atom()
           | {:missing_execution_profile, [BlockingStep.t()]}
-          | {:placement_policy_unmet, [String.t()]}
+          | {:placement_policy_unmet | :dependency_inputs_unavailable, [String.t()]}
 
   @doc "Takes the first eligible location, or the best ranked location's rejection."
   @spec choose(
@@ -39,7 +40,11 @@ defmodule Sacrum.Tasks.LocationAdmission do
   end
 
   defp rejection(%{blocking_steps: [_ | _] = steps, reason: reason}), do: {reason, steps}
-  defp rejection(%{reason: :placement_policy_unmet = reason, unmet: unmet}), do: {reason, unmet}
+
+  defp rejection(%{reason: reason, unmet: unmet})
+       when reason in [:placement_policy_unmet, :dependency_inputs_unavailable],
+       do: {reason, unmet}
+
   defp rejection(%{reason: reason}), do: reason
 
   @doc "Every location in ranked order with the reason it cannot take the work."
@@ -52,13 +57,15 @@ defmodule Sacrum.Tasks.LocationAdmission do
     fits = fits(candidates, task, phase, launching, true)
     policy = PolicyEvaluation.load(task)
     pool = ExecutionPool.pool_status()
+    missing = missing_inputs(candidates, task)
 
     candidates
     |> Enum.sort_by(fn {daemon, _, ready} ->
-      {ready != true, fits[daemon.id].rank, slots(pool, daemon, phase), daemon.id}
+      {ready != true, missing[daemon.id] != [], fits[daemon.id].rank, slots(pool, daemon, phase),
+       daemon.id}
     end)
     |> Stream.map(fn {daemon, _, _} = candidate ->
-      check(candidate, fits[daemon.id], task, policy, pool, phase)
+      check(candidate, {fits[daemon.id], missing[daemon.id]}, task, policy, pool, phase)
     end)
     |> Stream.with_index()
   end
@@ -67,11 +74,21 @@ defmodule Sacrum.Tasks.LocationAdmission do
   # machines that fit equally well.
   defp rank(candidates, task, phase, launching) do
     fits = fits(candidates, task, phase, launching, false)
+    missing = missing_inputs(candidates, task)
 
     candidates
-    |> Enum.sort_by(fn {daemon, _, _} -> fits[daemon.id].rank end)
+    |> Enum.sort_by(fn {daemon, _, _} -> {missing[daemon.id] != [], fits[daemon.id].rank} end)
     |> Enum.with_index(fn {daemon, _, _}, index ->
-      {launch_decision(daemon, fits[daemon.id]), index}
+      {launch_decision(daemon, fits[daemon.id], missing[daemon.id]), index}
+    end)
+  end
+
+  defp missing_inputs(candidates, task) do
+    inputs = DependencyInputs.pending(task)
+    now = DateTime.utc_now()
+
+    Map.new(candidates, fn {daemon, _, _} ->
+      {daemon.id, DependencyAccess.missing(inputs, task.project_id, daemon, now)}
     end)
   end
 
@@ -81,9 +98,12 @@ defmodule Sacrum.Tasks.LocationAdmission do
     |> ExecutionCompatibility.assess(task, phase, launching, capabilities_required?)
   end
 
-  defp launch_decision(daemon, %{blocking: []}), do: decision(daemon, nil)
+  defp launch_decision(daemon, _fit, [_ | _] = missing),
+    do: decision(daemon, :dependency_inputs_unavailable, missing)
 
-  defp launch_decision(daemon, %{blocking: steps}) do
+  defp launch_decision(daemon, %{blocking: []}, []), do: decision(daemon, nil)
+
+  defp launch_decision(daemon, %{blocking: steps}, []) do
     unmet = steps |> Enum.map(&BlockingStep.requirement/1) |> Enum.uniq()
     %{decision(daemon, :missing_execution_profile, unmet) | blocking_steps: steps}
   end
@@ -92,7 +112,7 @@ defmodule Sacrum.Tasks.LocationAdmission do
   defp slots(_, _, :reserved), do: 0
   defp slots(pool, daemon, :admission), do: Map.get(pool.in_use_by_daemon, daemon.id, 0)
 
-  defp check({daemon, true, true}, fit, task, policy, pool, phase) do
+  defp check({daemon, true, true}, {fit, missing}, task, policy, pool, phase) do
     with [{_, %{user_id: owner, credential_id: credential, metrics: metrics}}]
          when owner == task.user_id <-
            DaemonConnectionRegistry.lookup(daemon.id),
@@ -102,7 +122,7 @@ defmodule Sacrum.Tasks.LocationAdmission do
            healthy(daemon, metrics, fit.providers ++ task.placement_requirements),
          [] <- PolicyEvaluation.unmet(policy, daemon, metrics, DateTime.utc_now()),
          request = Resources.larger(request, PolicyEvaluation.resources(policy)),
-         %{reason: nil} <- launch_decision(daemon, fit),
+         %{reason: nil} <- launch_decision(daemon, fit, missing),
          :ok <- slot_free(daemon, slots(pool, daemon, phase)),
          :ok <-
            resources_free(

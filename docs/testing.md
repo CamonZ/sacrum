@@ -838,6 +838,18 @@ It also replays a command after a daemon reconnect and worker restart, and keeps
 tree created with `false` on its root through an upgrade. Tests of root affinity
 set it explicitly.
 
+## Dependent ticket placement
+
+`dependent_ticket_placement_test.exs` is the release gate for distributed tickets. It runs
+A → B beside an independent C on two machines and covers unpublished work, published
+commits, artifacts, control-only dependencies, fan-in, disconnects, worker restarts, a
+daemon without revision reports and rollback. It also asserts that daemons receive nothing
+but `run_step`.
+
+`dependency_access_test.exs` compares generated sets of inputs with an oracle in preview,
+selection and admission, with and without `requireCapabilities`. The check reads snapshots
+and is repeated before each delivery, so it has no model.
+
 ## Upgrade and downgrade rehearsal
 
 Invariant: a downgrade proceeds only when no distributed tree is active, and an

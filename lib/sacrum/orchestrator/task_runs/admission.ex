@@ -64,8 +64,9 @@ defmodule Sacrum.Orchestrator.TaskRuns.Admission do
   defp diagnose({:missing_execution_profile = code, steps}, observed),
     do: struct(%TaskRunAdmission{code: code(code, observed), blocking_steps: steps}, observed)
 
-  defp diagnose({:placement_policy_unmet = code, unmet}, observed),
-    do: struct(%TaskRunAdmission{code: code(code, observed), unmet: unmet}, observed)
+  defp diagnose({code, unmet}, observed)
+       when code in [:placement_policy_unmet, :dependency_inputs_unavailable],
+       do: struct(%TaskRunAdmission{code: code(code, observed), unmet: unmet}, observed)
 
   defp diagnose(reason, observed),
     do: struct(%TaskRunAdmission{code: code(reason, observed)}, observed)

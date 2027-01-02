@@ -7,7 +7,7 @@ defmodule SacrumWeb.PlacementContractTest do
   import Ecto.Query
   import Phoenix.ChannelTest
   alias Phoenix.ChannelTest
-  alias Sacrum.{Accounts, DaemonConnectionRegistry, Repo}
+  alias Sacrum.{Accounts, DaemonConnectionRegistry, Repo, RevisionEvidence}
   alias Sacrum.Orchestrator.TaskRuns.Root
 
   alias Sacrum.Repo.Schemas.{
@@ -124,6 +124,30 @@ defmodule SacrumWeb.PlacementContractTest do
         assert Map.has_key?(reply, :inference_version) == (fixture["entries"] != nil)
         age_evidence(ctx, fixture["age_seconds"], :inference)
         assert read_inference(ctx) == fixture["entries"]
+      end
+    end
+  end
+
+  for fixture <-
+        @fixtures |> Path.join("revision_evidence.json") |> File.read!() |> Jason.decode!() do
+    test "revisions: #{fixture["name"]}", ctx do
+      fixture = unquote(Macro.escape(fixture))
+      ref = ChannelTest.push(ctx.channel, "report", fixture["report"])
+
+      if fixture["reason"] do
+        reason = fixture["reason"]
+        assert_reply ref, :error, %{reason: ^reason}
+        assert DaemonConnectionRegistry.metrics(ctx.daemon.id) == nil
+      else
+        assert_reply ref, :ok, reply
+        assert Map.has_key?(reply, :revisions_version) == is_map(fixture["report"]["revisions"])
+        age_evidence(ctx, fixture["age_seconds"], :revisions)
+        evidence = DaemonConnectionRegistry.metrics(ctx.daemon.id)[:revisions]
+
+        for {revision, problem} <- fixture["problems"] do
+          assert RevisionEvidence.problem(evidence, @project, revision, DateTime.utc_now()) ==
+                   problem
+        end
       end
     end
   end

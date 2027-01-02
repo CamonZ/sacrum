@@ -37,6 +37,9 @@ defmodule Sacrum.TaskRuns.AdmissionReason do
     "placement_policy_unmet" =>
       {:missing_evidence,
        "Check out the repositories and provide the capabilities listed as unmet, or change the placement policy"},
+    "dependency_inputs_unavailable" =>
+      {:missing_evidence,
+       "Run the task where its dependency's work is, publish that work and make the commit available on this location, attach the missing artifact, or mark the dependency as control only"},
     "daemon_unavailable" => {:health, "Connect a daemon that can take this task"},
     "location_offline" => {:health, "Reconnect the daemon and send a fresh report"},
     "location_draining" => {:health, "Stop draining the location before scheduling new work"},

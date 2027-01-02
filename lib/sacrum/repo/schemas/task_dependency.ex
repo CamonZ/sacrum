@@ -16,6 +16,10 @@ defmodule Sacrum.Repo.Schemas.TaskDependency do
     belongs_to :project, Sacrum.Repo.Schemas.Project
     belongs_to :user, Sacrum.Repo.Schemas.User
 
+    field :input, Ecto.Enum, values: [:source, :control, :artifact], default: :source
+    # Logical name of an artifact on the blocker. Set only for an artifact input.
+    field :artifact_name, :string
+
     timestamps(type: :utc_datetime_usec)
   end
 
@@ -37,5 +41,27 @@ defmodule Sacrum.Repo.Schemas.TaskDependency do
       message: @depends_on_scope_error
     )
     |> foreign_key_constraint(:project_id)
+  end
+
+  @spec input_changeset(t(), map()) :: Ecto.Changeset.t()
+  def input_changeset(dep, attrs) do
+    dep
+    |> change(artifact_name: nil)
+    |> cast(attrs, [:input, :artifact_name])
+    |> validate_required(:input)
+    |> validate_artifact_name()
+    |> check_constraint(:input, name: :input_is_complete)
+  end
+
+  defp validate_artifact_name(changeset) do
+    if get_field(changeset, :input) == :artifact do
+      changeset
+      |> validate_required(:artifact_name)
+      |> validate_length(:artifact_name, max: 255)
+    else
+      validate_change(changeset, :artifact_name, fn field, _ ->
+        [{field, "is only allowed for an artifact input"}]
+      end)
+    end
   end
 end

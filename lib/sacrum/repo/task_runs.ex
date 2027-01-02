@@ -161,7 +161,37 @@ defmodule Sacrum.Repo.TaskRuns do
         attrs
       )
 
-    Repo.insert(changeset)
+    with {:ok, task_run} <- Repo.insert(changeset) do
+      :ok = withdraw_publication(task_id)
+      {:ok, task_run}
+    end
+  end
+
+  @doc "Clears what earlier runs published, because a new run supersedes their work."
+  @spec withdraw_publication(String.t()) :: :ok
+  def withdraw_publication(task_id) do
+    published = from t in Task, where: t.id == ^task_id and t.published_revisions != ^[]
+    Repo.update_all(published, set: [published_revisions: [], updated_at: DateTime.utc_now()])
+    :ok
+  end
+
+  @doc """
+  The task's newest active run and whether its tree distributes tickets. Without a run,
+  the policy its next one would be created with.
+  """
+  @spec active_tree(Task.t()) :: {String.t() | nil, boolean()}
+  def active_tree(%Task{} = task) do
+    query =
+      from r in TaskRun,
+        join: root in TaskRun,
+        on: root.id == coalesce(r.root_task_run_id, r.id),
+        where: r.task_id == ^task.id and r.user_id == ^task.user_id,
+        where: r.status in ^TaskRunStatus.active_statuses(),
+        order_by: [desc: r.inserted_at],
+        limit: 1,
+        select: {r.id, root.distributed_tickets}
+
+    Repo.one(query) || {nil, distribute_new_trees?()}
   end
 
   @doc "The placement policy a root run created now would record."

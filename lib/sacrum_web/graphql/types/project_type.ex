@@ -80,6 +80,18 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
       end)
     end
 
+    @desc """
+    Published commits that unfinished dependents need. Daemons look for these in the
+    project's checkouts and report the ones they can read.
+    """
+    field :required_revisions, non_null(list_of(non_null(:string))) do
+      resolve(fn project, _, %{context: %{current_user: user}} ->
+        batch({Accounts.DependencyInputs, :required_revisions, user.id}, project.id, fn results ->
+          {:ok, Map.get(results, project.id, [])}
+        end)
+      end)
+    end
+
     @desc "Default needs of every ticket. Enforced while `requireCapabilities` is true."
     field :placement_policy, :placement_policy
 

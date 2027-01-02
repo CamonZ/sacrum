@@ -6,6 +6,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren.ChildRuns do
 
   alias Ecto.Multi
   alias Sacrum.Repo.Schemas.{Task, TaskRun}
+  alias Sacrum.Repo.TaskRuns
   alias Sacrum.TaskRuns.Status
 
   @type operation :: {:insert, map()} | {:update, Ecto.Changeset.t()} | {:keep, TaskRun.t()}
@@ -70,8 +71,7 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren.ChildRuns do
 
       case op do
         {:insert, attrs} ->
-          run = %TaskRun{user_id: child.user_id, project_id: child.project_id, task_id: child.id}
-          Multi.insert(acc, name, TaskRun.create_changeset(run, attrs))
+          append_insert(acc, name, child, attrs)
 
         {:update, changeset} ->
           Multi.update(acc, name, changeset)
@@ -79,6 +79,16 @@ defmodule Sacrum.Orchestrator.Routing.WaitChildren.ChildRuns do
         {:keep, run} ->
           Multi.put(acc, name, run)
       end
+    end)
+  end
+
+  defp append_insert(multi, name, child, attrs) do
+    run = %TaskRun{user_id: child.user_id, project_id: child.project_id, task_id: child.id}
+
+    multi
+    |> Multi.insert(name, TaskRun.create_changeset(run, attrs))
+    |> Multi.run({:publication, child.id}, fn _, _ ->
+      {:ok, TaskRuns.withdraw_publication(child.id)}
     end)
   end
 end
