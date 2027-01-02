@@ -320,6 +320,9 @@ mutation {
 - A blocker on which no daemon ever worked and that published nothing has no recorded
   work to protect, and its dependents start anywhere. Publish its commits to have them
   checked.
+- A command that no daemon accepted is not work. It neither moves the blocker's work to
+  another machine nor ends the input checks of its run. This covers commands still waiting
+  for a receipt and failed deliveries. Work that a daemon accepted and then failed counts.
 - `setTaskPublishedRevisions` replaces up to 32 full commit IDs. State only commits that
   are on a remote and together contain the work. A new run of the task clears them.
 - Inputs are checked at admission, before an execution is created and before `run_step`
@@ -424,6 +427,11 @@ only distributed trees check that input. To roll back, set `SACRUM_DISTRIBUTED_T
 new trees return to root affinity, and trees that already exist keep the check until they
 finish. See [Distributed tickets](client-taskrun-contract.md#distributed-tickets). Reverting
 the migration deletes the declarations and published commits.
+
+Failed deliveries are marked on the execution by another additive migration, which also
+marks earlier ones from the outcome of their run. A failed delivery without a run keeps
+counting as accepted work. So does one written by an older server after the migration, so
+stop older workers first.
 
 ## Fixtures
 

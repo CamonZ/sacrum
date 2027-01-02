@@ -330,10 +330,7 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
             |> Multi.update(:failed_run, Failure.changeset(run, {:dispatch_failed, reason}, %{}))
             |> Multi.update(
               :failed_execution,
-              StepExecution.update_changeset(
-                execution,
-                %{status: "failed", output: "dispatch failed: #{inspect(reason)}"}
-              )
+              StepExecution.delivery_failed_changeset(execution, reason)
             )
 
           _ ->

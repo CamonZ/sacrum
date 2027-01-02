@@ -6,6 +6,7 @@ defmodule Sacrum.Tasks.DependencyAccessTest do
   import Sacrum.OrchestratorFixtures
 
   alias Sacrum.{Accounts, Peers}
+  alias Sacrum.Orchestrator.ExecutionDispatcher
   alias Sacrum.Repo.ProjectLocations
   alias Sacrum.Repo.Schemas.TaskDependency
   alias Sacrum.Tasks.Placement
@@ -146,6 +147,54 @@ defmodule Sacrum.Tasks.DependencyAccessTest do
       assert id == second.id
     end
 
+    property "is on the machine of the last accepted attempt", ctx do
+      attempt =
+        {member_of([0, 1]), member_of([:undelivered, "started", "completed", "failed"])}
+
+      check all(attempts <- list_of(attempt, max_length: 4), max_runs: 40) do
+        done = task(ctx)
+        for {index, result} <- attempts, do: attempt(ctx, done, index, result)
+        finish(done)
+        dependent = task(ctx)
+        {:ok, _} = Accounts.Tasks.add_dependency(dependent, done)
+
+        accepted = for {index, result} <- attempts, result in ["completed", "failed"], do: index
+        producer = List.last(accepted)
+
+        for {machine, index} <- Enum.with_index(ctx.machines) do
+          allowed? = match?({:ok, _}, Placement.execution_daemon(dependent, machine.id))
+          assert allowed? == producer in [nil, index]
+        end
+      end
+    end
+
+    test "stays out of reach of a dependent whose command was not delivered", ctx do
+      [_, second] = ctx.machines
+      done = task(ctx)
+      attempt(ctx, done, 0, "completed")
+      finish(done)
+      dependent = task(ctx)
+      {:ok, _} = Accounts.Tasks.add_dependency(dependent, done)
+      assert %{delivery_failed: true} = undelivered = attempt(ctx, dependent, 1, :undelivered)
+
+      refused = {:error, {:dependency_inputs_unavailable, [unpublished(ctx, done)]}}
+      assert Placement.execution_daemon(dependent, second.id) == refused
+
+      # Even while the run that holds the attempt is active.
+      {:ok, run} =
+        Accounts.TaskRuns.insert(ctx.user.id, ctx.project.id, dependent.id, %{status: :executing})
+
+      Repo.update!(Ecto.Changeset.change(undelivered, task_run_id: run.id))
+      assert Placement.execution_daemon(dependent, second.id) == refused
+
+      create_step_execution(ctx.user, dependent, ctx.workflow, ctx.step, %{
+        "task_run_id" => run.id,
+        "status" => "failed"
+      })
+
+      assert {:ok, _} = Placement.execution_daemon(dependent, second.id)
+    end
+
     test "is unknown, not assumed, when a finished run recorded no machine", ctx do
       done = task(ctx)
       worked(ctx, done)
@@ -263,6 +312,41 @@ defmodule Sacrum.Tasks.DependencyAccessTest do
       "task_run_id" => run.id,
       "status" => status
     })
+  end
+
+  defp attempt(ctx, task, index, result) do
+    machine = Enum.at(ctx.machines, index)
+
+    {:ok, task} =
+      Accounts.Tasks.update(Repo.reload!(task), %{
+        workspace: %{daemon_id: machine.id, worktree_path: "/work"}
+      })
+
+    if result == :undelivered, do: undelivered(ctx, task), else: worked(ctx, task, result)
+  end
+
+  # Delivery fails because the workspace is gone once the command is sent.
+  defp undelivered(ctx, task) do
+    {:ok, run} =
+      Accounts.TaskRuns.insert(ctx.user.id, ctx.project.id, task.id, %{status: :executing})
+
+    execution =
+      create_step_execution(ctx.user, task, ctx.workflow, ctx.step, %{
+        "task_run_id" => run.id,
+        "status" => "started"
+      })
+
+    run = Repo.update!(Ecto.Changeset.change(run, latest_step_execution_id: execution.id))
+    task = %{task | workspace: nil}
+
+    assert {:failed_run, :workspace_required} =
+             ExecutionDispatcher.deliver(:dispatch, task, ctx.step, execution, run)
+
+    Repo.reload!(execution)
+  end
+
+  defp unpublished(ctx, task) do
+    "task:#{task.id} unpublished work (on location #{hd(ctx.machines).location_id})"
   end
 
   defp finish(task),

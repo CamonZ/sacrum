@@ -32,6 +32,10 @@ defmodule Sacrum.Repo.Schemas.StepExecution do
     # was dispatched. Set only by the dispatcher, nil when none was reported.
     field :source_revision, :string
 
+    # Delivery failed before any daemon accepted the command. Set only by the
+    # dispatcher, never cast from client attrs.
+    field :delivery_failed, :boolean, default: false
+
     field :rejected_output_digest, :binary
     field :output, :string
     field :transition_result, :string
@@ -99,6 +103,16 @@ defmodule Sacrum.Repo.Schemas.StepExecution do
   @doc "Records the rendered config an execution runs with."
   @spec put_config(Ecto.Changeset.t(), Config.t()) :: Ecto.Changeset.t()
   def put_config(changeset, config), do: put_change(changeset, :config, config)
+
+  @doc "Fails an execution whose command could not be delivered to a daemon."
+  @spec delivery_failed_changeset(t(), term()) :: Ecto.Changeset.t()
+  def delivery_failed_changeset(execution, reason) do
+    change(execution,
+      status: "failed",
+      delivery_failed: true,
+      output: "dispatch failed: #{inspect(reason)}"
+    )
+  end
 
   @doc "Replaces the human_input draft, stamping when it changed."
   @spec put_draft(Ecto.Changeset.t() | t(), map()) :: Ecto.Changeset.t()
