@@ -127,10 +127,13 @@ defmodule Sacrum.Repo.DependencyInputs do
   defp work_accepted?(run_id),
     do: Repo.exists?(from e in daemon_work(), where: e.task_run_id == ^run_id)
 
-  # A started execution was never accepted, so it has produced nothing.
+  # A daemon never accepted an execution that is still started or could not be
+  # delivered, so it has produced nothing.
   defp daemon_work do
     from e in StepExecution,
-      where: e.step_type in ^Evidence.daemon_types() and e.status != "started"
+      where:
+        e.step_type in ^Evidence.daemon_types() and e.status != "started" and
+          not e.delivery_failed
   end
 
   @doc "Published commits that unfinished dependents need, latest completed blocker first."

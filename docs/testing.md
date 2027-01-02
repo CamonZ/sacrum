@@ -847,7 +847,9 @@ daemon without revision reports and rollback. It also asserts that daemons recei
 but `run_step`.
 
 `dependency_access_test.exs` compares generated sets of inputs with an oracle in preview,
-selection and admission, with and without `requireCapabilities`. The check reads snapshots
+selection and admission, with and without `requireCapabilities`. It also replays generated
+attempts, including failed deliveries, and expects the last accepted one to locate the
+work. The check reads snapshots
 and is repeated before each delivery, so it has no model.
 
 ## Upgrade and downgrade rehearsal

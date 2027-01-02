@@ -1155,8 +1155,25 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcherTest do
       assert %{status: :failed, latest_step_execution_id: ^id, outcome_kind: "dispatch_failed"} =
                Sacrum.Repo.reload!(run)
 
-      assert %{status: "failed", output: "dispatch failed: :workspace_required"} =
-               Sacrum.Repo.get!(Sacrum.Repo.Schemas.StepExecution, id)
+      assert %{
+               status: "failed",
+               delivery_failed: true,
+               output: "dispatch failed: :workspace_required"
+             } = Sacrum.Repo.get!(Sacrum.Repo.Schemas.StepExecution, id)
+    end
+
+    test "a failure that a daemon reports is not a failed delivery", ctx do
+      step = create_step(ctx.user, ctx.workflow, %{})
+      task = assign_workflow(create_task(ctx.user, ctx.project), ctx.workflow)
+      run = create_task_run(ctx, task)
+      {:ok, execution} = ExecutionDispatcher.create_and_dispatch(task, step, run)
+
+      assert {:ok, %{status: "failed", delivery_failed: false}} =
+               Accounts.StepExecutions.update(execution, %{
+                 status: "failed",
+                 output: "dispatch failed: :workspace_required",
+                 delivery_failed: true
+               })
     end
 
     test "attaches execution to TaskRun and moves the run to executing", ctx do
