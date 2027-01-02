@@ -31,6 +31,9 @@ defmodule Sacrum.TaskRuns.AdmissionReason do
     "missing_capability" =>
       {:missing_evidence,
        "Check the location OS, tools, harnesses and inference providers against the task requirements"},
+    "missing_execution_profile" =>
+      {:missing_evidence,
+       "Make the provider, harness and model of each blocking step available on the location, or change the step"},
     "daemon_unavailable" => {:health, "Connect a daemon that can take this task"},
     "location_offline" => {:health, "Reconnect the daemon and send a fresh report"},
     "location_draining" => {:health, "Stop draining the location before scheduling new work"},

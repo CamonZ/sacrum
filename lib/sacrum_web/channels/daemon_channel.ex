@@ -19,7 +19,7 @@ defmodule SacrumWeb.DaemonChannel do
   use Phoenix.Channel
 
   alias Sacrum.Accounts.{CheckoutInventories, ProjectLocations, Projects, WorkspaceReads}
-  alias Sacrum.{CapabilityEvidence, DaemonHealth}
+  alias Sacrum.{CapabilityEvidence, DaemonHealth, InferenceEvidence}
   alias Sacrum.Orchestrator.ExecutionPool
   alias Sacrum.Realtime.CommandBroadcaster
   alias Sacrum.Repo.Daemons, as: DaemonsRepo
@@ -192,7 +192,8 @@ defmodule SacrumWeb.DaemonChannel do
     case Sacrum.DaemonConnectionRegistry.register(daemon.id, %{
            user_id: daemon.user_id,
            credential_id: credential_id,
-           metrics: nil
+           metrics: nil,
+           reports_inference: params["inference_version"] == InferenceEvidence.version()
          }) do
       :ok ->
         socket =
@@ -238,7 +239,7 @@ defmodule SacrumWeb.DaemonChannel do
   end
 
   defp recover_command(command, daemon_id) do
-    with {:ok, _} <- Placement.execution_daemon(command.task, daemon_id, :reserved) do
+    with {:ok, _} <- Placement.delivery_daemon(command, daemon_id) do
       CommandBroadcaster.broadcast_run_step(command, daemon_id)
     end
   end
@@ -324,8 +325,13 @@ defmodule SacrumWeb.DaemonChannel do
   defp acknowledgement(telemetry, payload) do
     reply = %{accepted: true, report_version: telemetry.report_version}
 
-    if payload["evidence"],
-      do: Map.put(reply, :evidence_version, CapabilityEvidence.version()),
+    reply =
+      if payload["evidence"],
+        do: Map.put(reply, :evidence_version, CapabilityEvidence.version()),
+        else: reply
+
+    if payload["inference"],
+      do: Map.put(reply, :inference_version, InferenceEvidence.version()),
       else: reply
   end
 

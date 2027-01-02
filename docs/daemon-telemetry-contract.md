@@ -85,6 +85,11 @@ service observations, described in the
 top-level fields, an unknown field inside it rejects the message. Evidence does
 not affect `health` and is not part of `daemon_metrics`.
 
+`inference` is optional and follows the same rules. It lists the provider and
+harness pairs the daemon can launch, described in the
+[placement contract](placement-contract.md#inference-evidence). Daemons that
+send it only receive inference steps it covers.
+
 The server rejects payloads over 32 KiB, payloads with more than 64 top-level
 keys, strings over 256 characters, and capability groups over 32 entries.
 Unknown top-level fields are ignored. Raw reports, credentials, token hashes,

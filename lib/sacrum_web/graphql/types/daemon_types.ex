@@ -3,7 +3,7 @@ defmodule SacrumWeb.Graphql.Types.DaemonTypes do
 
   use Absinthe.Schema.Notation
   alias Sacrum.Accounts.Daemons
-  alias Sacrum.CapabilityEvidence
+  alias Sacrum.{CapabilityEvidence, InferenceEvidence}
   alias Sacrum.Repo.Schemas.Daemon
 
   object :daemon do
@@ -26,6 +26,13 @@ defmodule SacrumWeb.Graphql.Types.DaemonTypes do
     field :capability_evidence, :capability_evidence do
       resolve(fn daemon, _, _ ->
         {:ok, CapabilityEvidence.at(daemon.evidence, DateTime.utc_now())}
+      end)
+    end
+
+    @desc "Provider and harness pairs it can launch. Null until this connection reports some."
+    field :inference_evidence, :inference_evidence do
+      resolve(fn daemon, _, _ ->
+        {:ok, InferenceEvidence.at(daemon.inference, DateTime.utc_now())}
       end)
     end
 

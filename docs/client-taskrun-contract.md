@@ -1043,8 +1043,10 @@ provided. Use an empty list to clear it. Matching is opt-in per project.
 ### Capability-aware admission
 
 Deploy the additive migration and Sacrum first. Existing projects default to
-`requireCapabilities: false`, preserving connected UUID order and the existing
-`requireLocations` policy. After upgrading peers and reconciling checkouts,
+`requireCapabilities: false`, preserving the existing `requireLocations` policy.
+They choose connected daemons in UUID order, after preferring those whose
+[inference evidence](placement-contract.md#inference-evidence) covers the work.
+After upgrading peers and reconciling checkouts,
 set `requireCapabilities: true` with `updateProject`. This requires enabled,
 fresh, ready membership even when `requireLocations` is false.
 
@@ -1086,6 +1088,8 @@ budget blocks new work but never revokes a held reservation. Dispatch checks
 again. If the reservations no longer fit, the run stays active without an
 execution and the recovery scan retries it. Once the execution is committed, a
 failed readiness check during delivery still fails the run, as for capabilities.
+The exception is `missing_execution_profile`, which keeps the execution `started`
+and sends it once the machine can launch it.
 
 Waiting requests are granted in order when they fit, so smaller requests can
 overtake a large one and there is no bound on its wait. Reservations live in
@@ -1094,7 +1098,12 @@ memory. After a server restart they return as runs reacquire their slots.
 Read `placementDecisions(taskId:)` to see where a task could go now.
 
 ```graphql
-{ placementDecisions(taskId: "...") { daemonId locationId reason unmet } }
+{
+  placementDecisions(taskId: "...") {
+    daemonId locationId reason unmet
+    blockingSteps { taskId workflowName stepName harness provider model problem }
+  }
+}
 ```
 
 Rows follow admission order and the first one with a null `reason` is chosen. An
@@ -1102,9 +1111,16 @@ assigned workspace owner is the only row, and a pin excludes other locations. A
 location excluded by `requireLocations` alone is not listed. See
 `Project.availability` for those. Reasons are `daemon_unavailable`,
 `checkout_not_ready`, `location_offline`, `location_draining`,
-`missing_capability`, `location_degraded`, `location_saturated`,
+`missing_capability`, `missing_execution_profile`, `location_degraded`,
+`location_saturated`,
 `resources_unknown` (no report in 90 seconds) and `insufficient_resources`.
 `unmet` names the requirements or resources involved. The query reserves nothing.
+
+`missing_execution_profile` means that the location reports which providers and
+harnesses it can launch and none of the task's paths fits. `blockingSteps` names the
+steps and is empty for every other reason. It can occur in every project, whatever
+its placement flags. See
+[Inference evidence](placement-contract.md#inference-evidence) for the rules.
 
 ### Why a run has not started
 
@@ -1121,6 +1137,7 @@ execution pool has no diagnosis.
       code category automaticRetry nextAction blockerTaskIds recordedAt
       assignedDaemonId assignedLocationId
       expectedDaemonId expectedLocationId pinnedLocationId
+      blockingSteps { taskId workflowName stepName harness provider model problem }
     }
   }
 }
@@ -1130,7 +1147,7 @@ execution pool has no diagnosis.
 | --- | --- | --- |
 | `DEPENDENCY` | `blocked` | When the blockers complete |
 | `OWNER_CONFLICT` | `child_daemon_conflict`, `pinned_location_conflict`, `workspace_locked`, `workspace_required`, `daemon_not_enrolled`, `daemon_not_found` | When an assignment, pin or enrollment changes, or on `runWorkflow` |
-| `MISSING_EVIDENCE` | `checkout_not_ready`, `resources_unknown`, `missing_capability` | Every recovery scan |
+| `MISSING_EVIDENCE` | `checkout_not_ready`, `resources_unknown`, `missing_capability`, `missing_execution_profile` | Every recovery scan |
 | `HEALTH` | `daemon_unavailable`, `location_offline`, `location_draining`, `location_degraded` | Every recovery scan |
 | `CAPACITY` | `location_saturated`, `insufficient_resources` | Every recovery scan |
 | `INTERNAL` | Anything else | Every recovery scan |
@@ -1159,7 +1176,8 @@ additive migration before the server. An older server ignores the column.
 
 ### Selection and rollback
 
-Automatic selection prefers fewer occupied slots, breaking ties by daemon ID.
+Automatic selection prefers locations that can launch more of the task's steps, then
+fewer occupied slots, breaking ties by daemon ID.
 The execution pool serializes concurrent grants. A queue assignment does
 not reserve capacity. Admission rechecks eligibility and delivery checks
 readiness again without charging the granted slot twice.

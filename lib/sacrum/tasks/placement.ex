@@ -12,16 +12,18 @@ defmodule Sacrum.Tasks.Placement do
   alias Sacrum.DaemonConnectionRegistry
   alias Sacrum.Repo
   alias Sacrum.Repo.ProjectLocations
-  alias Sacrum.Repo.Schemas.{Daemon, Project, Task, TaskRun, TaskWorkspace}
+  alias Sacrum.Repo.Schemas.{Daemon, Project, StepExecution, Task, TaskRun, TaskWorkspace}
+  alias Sacrum.Repo.Schemas.WorkflowStep
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
-  alias Sacrum.Tasks.{LocationAdmission, Resources}
+  alias Sacrum.Tasks.{ExecutionCompatibility, LocationAdmission, Resources}
 
   @type workspace_attrs :: map() | nil
   @type placement_update :: %{task: Task.t(), workspace: TaskWorkspace.t() | nil | :not_set}
   @active_statuses TaskRunStatus.active_statuses()
 
   @doc "Returns the locked, authorized workspace used by a dispatch entry point."
-  @spec resolve_for_dispatch(Task.t()) :: {:ok, Task.t()} | {:error, atom()}
+  @spec resolve_for_dispatch(Task.t()) ::
+          {:ok, Task.t()} | {:error, LocationAdmission.rejection()}
   def resolve_for_dispatch(%Task{} = task) do
     Repo.transaction(fn -> resolve_locked!(task) end)
   end
@@ -350,17 +352,21 @@ defmodule Sacrum.Tasks.Placement do
   end
 
   @doc "Rechecks the project policy for assigned workspaces, including legacy assignments."
-  @spec execution_daemon(Task.t(), binary() | nil, :admission | :reserved) ::
-          {:ok, Daemon.t()} | {:error, atom()}
-  def execution_daemon(task, daemon_id, phase \\ :admission)
-  def execution_daemon(_, nil, _), do: {:error, :workspace_required}
+  @spec execution_daemon(
+          Task.t(),
+          binary() | nil,
+          :admission | :reserved,
+          ExecutionCompatibility.launching()
+        ) :: {:ok, Daemon.t()} | {:error, LocationAdmission.rejection()}
+  def execution_daemon(task, daemon_id, phase \\ :admission, launching \\ nil)
+  def execution_daemon(_, nil, _, _), do: {:error, :workspace_required}
 
-  def execution_daemon(task, daemon_id, phase) do
+  def execution_daemon(task, daemon_id, phase, launching) do
     query = from d in Daemon, where: d.id == ^daemon_id and d.user_id == ^task.user_id
 
     case Repo.one(eligible(query, task)) do
       {%Daemon{status: "active"}, _, _} = candidate ->
-        LocationAdmission.choose([candidate], task, phase)
+        LocationAdmission.choose([candidate], task, phase, launching)
 
       {%Daemon{}, _, _} ->
         {:error, :daemon_not_enrolled}
@@ -369,6 +375,14 @@ defmodule Sacrum.Tasks.Placement do
         {:error, :daemon_not_found}
     end
   end
+
+  @doc "Rechecks the owner against the exact request that `run_step` would carry."
+  @spec delivery_daemon(
+          %{execution: StepExecution.t(), step: WorkflowStep.t(), task: Task.t()},
+          binary() | nil
+        ) :: {:ok, Daemon.t()} | {:error, LocationAdmission.rejection()}
+  def delivery_daemon(%{execution: execution, step: step, task: task}, daemon_id),
+    do: execution_daemon(task, daemon_id, :reserved, %{execution | harness: step.harness})
 
   defp eligible(query, task) do
     query = ProjectLocations.candidates(query, task.project_id)
@@ -418,12 +432,13 @@ defmodule Sacrum.Tasks.Placement do
     LocationAdmission.explain(reachable, task) ++
       for(
         {daemon, _, _} <- offline,
-        do: %{daemon: daemon, reason: :daemon_unavailable, unmet: []}
+        do: %{daemon: daemon, reason: :daemon_unavailable, unmet: [], blocking_steps: []}
       )
   end
 
   @doc "Selects an eligible owner for an unassigned task under its placement lock."
-  @spec select_connected_daemon(Task.t()) :: {:ok, Daemon.t()} | {:error, atom()}
+  @spec select_connected_daemon(Task.t()) ::
+          {:ok, Daemon.t()} | {:error, LocationAdmission.rejection()}
   def select_connected_daemon(%Task{user_id: user_id} = task) do
     connected_daemon_ids = DaemonConnectionRegistry.connected_daemon_ids()
 

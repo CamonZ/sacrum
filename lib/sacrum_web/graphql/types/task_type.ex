@@ -289,6 +289,9 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
 
     @desc "Requirements or resource names behind the reason, when it concerns specific ones."
     field :unmet, non_null(list_of(non_null(:string)))
+
+    @desc "Steps behind `missing_execution_profile`. Empty for every other reason."
+    field :blocking_steps, non_null(list_of(non_null(:blocking_step)))
   end
 
   object :task_mutations do

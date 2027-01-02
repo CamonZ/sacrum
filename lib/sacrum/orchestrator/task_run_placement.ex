@@ -78,9 +78,13 @@ defmodule Sacrum.Orchestrator.TaskRunPlacement do
         select: {t.level, r.actual_daemon_id}
 
     case Repo.one(parent) do
-      {"epic", _} when task.level == "ticket" -> {:ok, Task.workspace_daemon(task) || :any}
-      {_, daemon_id} -> {:ok, daemon_id}
-      nil -> {:error, :root_task_run_not_found}
+      nil ->
+        {:error, :root_task_run_not_found}
+
+      {level, daemon_id} ->
+        if Task.independent_ticket?(level, task.level),
+          do: {:ok, Task.workspace_daemon(task) || :any},
+          else: {:ok, daemon_id}
     end
   end
 

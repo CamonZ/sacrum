@@ -36,6 +36,9 @@ defmodule SacrumWeb.Graphql.Types.AdmissionTypes do
     @desc "Incomplete direct blockers. Empty unless the category is DEPENDENCY."
     field :blocker_task_ids, non_null(list_of(non_null(:uuid4)))
 
+    @desc "Steps the location cannot launch. Empty unless the code is missing_execution_profile."
+    field :blocking_steps, non_null(list_of(non_null(:blocking_step)))
+
     field :next_action, non_null(:string),
       resolve: fn row, _, _ -> {:ok, AdmissionReason.next_action(row.code)} end
 

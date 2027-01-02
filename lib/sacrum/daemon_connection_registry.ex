@@ -23,9 +23,10 @@ defmodule Sacrum.DaemonConnectionRegistry do
   @type metrics :: Sacrum.Repo.Schemas.DaemonReport.metrics()
 
   @type session :: %{
-          user_id: String.t(),
-          credential_id: String.t(),
-          metrics: metrics() | nil
+          required(:user_id) => String.t(),
+          required(:credential_id) => String.t(),
+          required(:metrics) => metrics() | nil,
+          optional(:reports_inference) => boolean()
         }
 
   @spec register(String.t(), session()) :: :ok | {:error, :already_connected}

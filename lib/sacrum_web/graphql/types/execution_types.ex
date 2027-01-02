@@ -13,6 +13,7 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
   alias Sacrum.Orchestrator.Routing.HumanInput.Draft
   alias Sacrum.Orchestrator.{Scheduler, TaskRunPlacement}
   alias Sacrum.Realtime.CommandBroadcaster
+  alias Sacrum.Repo.Schemas.BlockingStep
   alias Sacrum.Repo.Schemas.Task
   alias Sacrum.Repo.Schemas.TaskRun
   alias Sacrum.Repo.Schemas.WorkflowStep
@@ -829,6 +830,12 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
 
     defp schedule_task_error(_, _, reason) when is_map_key(@location_errors, reason),
       do: {:error, Map.fetch!(@location_errors, reason)}
+
+    defp schedule_task_error(_, _, {:missing_execution_profile, [step | _]}) do
+      {:error,
+       "No location can run step #{inspect(step.step_name)} of workflow " <>
+         "#{inspect(step.workflow_name)}: #{BlockingStep.requirement(step)} (#{step.problem})"}
+    end
 
     defp schedule_task_error(_operation, _task_id, :blocked),
       do: {:error, "Task has incomplete blockers"}

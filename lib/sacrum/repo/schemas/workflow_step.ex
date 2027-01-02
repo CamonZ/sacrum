@@ -96,6 +96,66 @@ defmodule Sacrum.Repo.Schemas.WorkflowStep do
 
   def normalize_provider(_provider), do: nil
 
+  @typedoc "What a daemon must be able to launch for an inference step."
+  @type execution_profile :: %{
+          operation: String.t(),
+          harness: String.t() | nil,
+          provider: String.t() | nil,
+          model: String.t() | nil,
+          configured?: boolean()
+        }
+
+  @doc """
+  The provider, harness and explicit model a step or execution launches with, or
+  nil when it runs no inference.
+
+  A step without a provider uses its harness's built-in one. A nil model leaves
+  the choice to the daemon's default for that provider. `configured?` tells
+  whether the step names the provider itself.
+  """
+  @spec execution_profile(t() | Sacrum.Repo.Schemas.StepExecution.t()) ::
+          execution_profile() | nil
+  def execution_profile(%{step_type: type, config: config} = source)
+      when type in [:llm_inference, :structured_inference] do
+    configured = configured_provider(source)
+    harness = source.harness || builtin_provider_harness(configured || "anthropic")
+
+    %{
+      operation: Atom.to_string(type),
+      harness: harness,
+      provider: configured || harness_provider(harness),
+      model: config_model(config),
+      configured?: configured != nil
+    }
+  end
+
+  def execution_profile(_source), do: nil
+
+  defp harness_provider("claude"), do: "anthropic"
+  defp harness_provider("codex"), do: "openai"
+  defp harness_provider(harness), do: harness
+
+  defp config_model(%Config.StructuredInference{model: model}), do: normalize_model(model)
+
+  # An upstream override takes model names that the built-in provider does not list.
+  defp config_model(%Config.LlmInference{agent_config: %{"codex_model_provider" => upstream}})
+       when is_binary(upstream),
+       do: nil
+
+  defp config_model(%Config.LlmInference{agent_config: %{"model" => model}}),
+    do: normalize_model(model)
+
+  defp config_model(_config), do: nil
+
+  defp normalize_model(model) when is_binary(model) do
+    case String.trim(model) do
+      "" -> nil
+      model -> model
+    end
+  end
+
+  defp normalize_model(_model), do: nil
+
   @doc """
   Checks whether a session turn from `{source_harness, source_provider}` can be
   resumed or forked by `{dest_harness, dest_provider}`.

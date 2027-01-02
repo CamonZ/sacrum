@@ -4,8 +4,10 @@ How a project says what its work needs, and how machines say what they have.
 The two never mix. Owners write policy over GraphQL. Daemons report observations
 that expire, and no observation changes a policy.
 
-This release stores and returns these values. **It does not enforce them.** See
-[Enforcement flags](#enforcement-flags).
+This release stores and returns policies, repositories and capability evidence.
+**It does not enforce them.** See [Enforcement flags](#enforcement-flags).
+[Inference evidence](#inference-evidence) is the exception: a daemon that reports
+it only receives steps it can launch.
 
 | Value | Written by | Read from |
 | --- | --- | --- |
@@ -14,6 +16,7 @@ This release stores and returns these values. **It does not enforce them.** See
 | Ticket additions | Owner: `setTaskPlacementAdditions` | `task.placementAdditions`, `task.effectivePlacementPolicy` |
 | Repository observations | Daemon: `checkout_inventory` version 2 | `project.repositories.locations` |
 | Tool and service observations | Daemon: `evidence` in `report` or `heartbeat` | `daemon.capabilityEvidence` |
+| Launchable provider and harness pairs | Daemon: `inference` in `report` or `heartbeat` | `daemon.inferenceEvidence`, `blockingSteps` |
 
 Everything is scoped to the caller's account. Rows of another account look the
 same as missing ones. As with every mutation, a daemon access token acts with the
@@ -159,16 +162,111 @@ Evidence does not affect `health`, so an unavailable service does not stop a mac
 from taking unrelated work. `capabilities` keeps its meaning and is still required for
 admission.
 
+## Inference evidence
+
+States which provider and harness pairs the daemon can launch right now.
+
+```json
+{
+  "version": 1,
+  "inference": {
+    "version": 1,
+    "ttl_seconds": 90,
+    "entries": [
+      {"provider": "anthropic", "harness": "claude", "status": "ready",
+       "operations": ["llm_inference", "structured_inference"]},
+      {"provider": "antigravity_wf", "harness": "acp", "status": "ready",
+       "operations": ["llm_inference"], "models": ["gemini-pro"]}
+    ]
+  }
+}
+```
+
+- `harness` is `claude`, `codex`, `acp` or `typesafe`, as on a workflow step. The
+  `claude_code` name of `capabilities.harnesses` is not accepted here.
+- `provider` is the built-in name (`anthropic`, `openai`, `typesafe`) or the name of a
+  local profile, trimmed and lowercased. Report every name under which a step may ask
+  for it. Sacrum matches names exactly and knows no aliases.
+- `ready` means that a launch through this pair would find its executable, profile and
+  credentials. Use the same resolution as the launch itself.
+- `operations` lists the step types it supports, at least one.
+- `models` lists the only models it accepts. Leave it out when the daemon does not
+  restrict them. An empty list, URLs, absolute paths and recognizable credentials are
+  rejected.
+- Expiry, replacement and disconnects work as for capability evidence. There are up to
+  64 entries, one per pair, with up to 64 models each. An empty list of entries means
+  that nothing can be launched.
+
+An accepted message with `inference` is acknowledged with `"inference_version": 1`. An
+older server ignores it and omits that field. Add `"inference_version": 1` to the join
+parameters of `daemon:<daemon_id>` as well. Otherwise the daemon counts as an
+older one between its join and its first report.
+
+### What a step needs
+
+| Part | Value |
+| --- | --- |
+| Harness | The step's harness |
+| Provider | The configured provider, or the harness's built-in one. ACP has none, so an ACP step without a provider fits no reporting daemon |
+| Model | The explicit model. Without one the daemon applies its default and no model is checked. A `codex_model_provider` override also skips the model check |
+
+Only `llm_inference` and `structured_inference` steps are compared.
+
+### Which steps are checked
+
+Before a machine is assigned, Sacrum follows the current workflow definitions from the
+task's current step to the end of the run, through routes, loops and transitions to
+other workflows. At a `wait_children` step it includes the incomplete descendants that
+share the workspace. Tickets that choose their own machine in a distributed tree are
+left out.
+
+- A machine fits when it can run at least one complete path. A step on every path is
+  mandatory, wherever it is. A branch that may never be taken excludes nobody.
+- Machines that cover every branch come first, then those that cover some, then older
+  daemons.
+- A loop without an exit must fit completely.
+- What lies behind a target that cannot be resolved is unknown. It is checked once the
+  run gets there.
+- A `stop` step ends the run. The next run is checked on its own.
+
+The comparison repeats with current evidence and definitions at each admission, before
+an execution is created and for the exact request before `run_step` is sent or sent
+again. Edits and lost credentials therefore take effect before the next launch.
+
+A mismatch never changes the provider, pin, session or owner. An assigned run waits on
+its machine with the code `missing_execution_profile` and continues when the evidence
+fits. Work that the daemon has already accepted is not interrupted.
+
+`blockingSteps` on `placementDecisions` and `admissionDiagnosis` names the workflow,
+step, combination and `problem`:
+
+| `problem` | Meaning |
+| --- | --- |
+| `missing` | The pair is not reported |
+| `unavailable`, `unknown` | The reported status |
+| `stale` | The evidence expired |
+| `operation_unsupported` | The pair does not support the step type |
+| `model_unsupported` | The explicit model is not in `models` |
+
+### Daemons without this report
+
+They keep their earlier treatment. Without `requireCapabilities` nothing is compared.
+With it, the provider names configured on mandatory steps, now including later ones,
+must be true in `capabilities.providers`. Otherwise the reason is `missing_capability`.
+The name alone does not prove the harness or model, so a launch can still fail there.
+
 ## Enforcement flags
 
-Both flags are off by default and independent. Neither reads the values on this page
-yet. Saving a policy changes no placement decision under any combination.
+Both flags are off by default and independent. Neither reads policies, repositories or
+capability evidence yet. Saving a policy changes no placement decision under any
+combination. Inference evidence applies under every combination, because it protects the
+launch itself and is not a project preference.
 
 | `requireLocations` | `requireCapabilities` | Admission today |
 | --- | --- | --- |
 | false | false | Any connected daemon, in ID order. Policy and readiness are informational |
 | true | false | The location must be allowed by the owner, freshly ready and not absent |
-| false | true | The same checkout rule, plus an online and healthy daemon, `placementRequirements`, the step's provider, free slots and requested resources |
+| false | true | The same checkout rule, plus an online and healthy daemon, `placementRequirements`, the providers of mandatory steps, free slots and requested resources |
 | true | true | Same as `requireCapabilities` alone |
 
 Allowing a location with `setProjectLocation` is permission, not enforcement. It has
@@ -180,6 +278,9 @@ Deploy the additive migration and server first. Existing projects have no declar
 repositories and no policy, and version 0 and 1 reports keep their replies. Clients
 can detect the GraphQL fields by introspection and must not present a policy as saved
 when they are missing.
+
+Inference evidence needs no migration or setting. It takes effect for each daemon once
+that daemon reports it. To roll back, run a daemon version that does not send it.
 
 An older server ignores the stored values and keeps them. Reverting the migration
 deletes repositories, policies and observations.
@@ -193,6 +294,7 @@ server in `placement_contract_test.exs`.
 | --- | --- |
 | `placement_policies.json` | GraphQL `input` and the `stored` result, or the `error` field path |
 | `capability_evidence.json` | Daemon `report`, `age_seconds`, and the resulting `entries` or rejection `reason`. Null entries mean no evidence |
+| `inference_evidence.json` | The same for the `inference` object |
 | `repository_inventories.json` | Snapshots in order, with `accepted` repository IDs or a `reason`, and the resulting state per repository after `age_seconds`. Insert the `generation` from `inventory_open` |
 
 They assume a project that declares the repositories ending in `9a01`
