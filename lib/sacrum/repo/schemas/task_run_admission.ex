@@ -20,6 +20,7 @@ defmodule Sacrum.Repo.Schemas.TaskRunAdmission do
     field :expected_daemon_status, :string
     field :pinned_location_id, :binary_id
     field :blocker_task_ids, {:array, :binary_id}, default: []
+    embeds_many :blocking_steps, Sacrum.Repo.Schemas.BlockingStep
     field :recorded_at, :utc_datetime_usec
   end
 end

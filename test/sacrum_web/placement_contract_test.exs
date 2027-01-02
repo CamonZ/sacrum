@@ -110,6 +110,25 @@ defmodule SacrumWeb.PlacementContractTest do
   end
 
   for fixture <-
+        @fixtures |> Path.join("inference_evidence.json") |> File.read!() |> Jason.decode!() do
+    test "inference: #{fixture["name"]}", ctx do
+      fixture = unquote(Macro.escape(fixture))
+      ref = ChannelTest.push(ctx.channel, "report", fixture["report"])
+
+      if fixture["reason"] do
+        reason = fixture["reason"]
+        assert_reply ref, :error, %{reason: ^reason}
+        assert read_inference(ctx) == nil
+      else
+        assert_reply ref, :ok, reply
+        assert Map.has_key?(reply, :inference_version) == (fixture["entries"] != nil)
+        age_evidence(ctx, fixture["age_seconds"], :inference)
+        assert read_inference(ctx) == fixture["entries"]
+      end
+    end
+  end
+
+  for fixture <-
         @fixtures |> Path.join("repository_inventories.json") |> File.read!() |> Jason.decode!() do
     test "inventory: #{fixture["name"]}", ctx do
       fixture = unquote(Macro.escape(fixture))
@@ -404,6 +423,18 @@ defmodule SacrumWeb.PlacementContractTest do
     ]
   end
 
+  defp read_inference(ctx) do
+    query = """
+    query($id: Uuid4!) { daemon(id: $id) {
+      inferenceEvidence { entries { provider harness status operations models } }
+    } }
+    """
+
+    graphql(ctx.conn, query, %{id: ctx.daemon.id})["data"]["daemon"]["inferenceEvidence"][
+      "entries"
+    ]
+  end
+
   defp read_repositories(ctx) do
     query = """
     query($id: Uuid4!) { project(id: $id) {
@@ -421,11 +452,12 @@ defmodule SacrumWeb.PlacementContractTest do
     end
   end
 
-  defp age_evidence(_, 0), do: :ok
+  defp age_evidence(ctx, seconds, field \\ :evidence)
+  defp age_evidence(_, 0, _), do: :ok
 
-  defp age_evidence(ctx, seconds) do
+  defp age_evidence(ctx, seconds, field) do
     metrics = DaemonConnectionRegistry.metrics(ctx.daemon.id)
-    aged = update_in(metrics.evidence.expires_at, &DateTime.add(&1, -seconds))
+    aged = update_in(metrics[field].expires_at, &DateTime.add(&1, -seconds))
 
     :sys.replace_state(ctx.channel.channel_pid, fn state ->
       DaemonConnectionRegistry.update_metrics(ctx.daemon.id, aged)

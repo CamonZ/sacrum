@@ -131,6 +131,46 @@ defmodule SacrumWeb.Graphql.Types.PlacementPolicyTypes do
     field :project_id, :uuid4
   end
 
+  object :inference_evidence do
+    field :reported_at, non_null(:datetime)
+    field :expires_at, non_null(:datetime)
+    field :entries, non_null(list_of(non_null(:inference_evidence_entry)))
+  end
+
+  object :inference_evidence_entry do
+    field :provider, non_null(:string)
+    field :harness, non_null(:string)
+    field :status, non_null(:evidence_status)
+
+    @desc "Inference step types the pair supports."
+    field :operations, non_null(list_of(non_null(:string)))
+
+    @desc "The only models it accepts. Null when the daemon states no restriction."
+    field :models, list_of(non_null(:string))
+  end
+
+  @desc "A workflow step that a location cannot launch."
+  object :blocking_step do
+    @desc "The task that runs the step: the placed task or a child that shares its location."
+    field :task_id, non_null(:uuid4)
+    field :workflow_id, non_null(:uuid4)
+    field :workflow_name, :string
+    field :step_id, non_null(:uuid4)
+    field :step_name, :string
+    field :operation, non_null(:string)
+    field :harness, :string
+    field :provider, :string
+
+    @desc "Null when the step leaves the model to the daemon."
+    field :model, :string
+
+    @desc """
+    `missing`, `unavailable`, `unknown`, `stale`, `operation_unsupported` or
+    `model_unsupported`.
+    """
+    field :problem, non_null(:string)
+  end
+
   object :placement_policy_mutations do
     field :create_project_repository, :project_repository do
       arg(:project_id, non_null(:uuid4))

@@ -61,6 +61,9 @@ defmodule Sacrum.Orchestrator.TaskRuns.Admission do
   defp diagnose({:blocked, ids}, _observed),
     do: %TaskRunAdmission{code: "blocked", blocker_task_ids: ids}
 
+  defp diagnose({:missing_execution_profile = code, steps}, observed),
+    do: struct(%TaskRunAdmission{code: code(code, observed), blocking_steps: steps}, observed)
+
   defp diagnose(reason, observed),
     do: struct(%TaskRunAdmission{code: code(reason, observed)}, observed)
 
@@ -117,6 +120,7 @@ defmodule Sacrum.Orchestrator.TaskRuns.Admission do
         "assigned_daemon=#{inspect(diagnosis.assigned_daemon_id)} " <>
         "expected_daemon=#{inspect(diagnosis.expected_daemon_id)} " <>
         "blockers=#{inspect(diagnosis.blocker_task_ids)} " <>
+        "blocking_steps=#{inspect(Enum.map(diagnosis.blocking_steps, &{&1.step_id, &1.problem}))} " <>
         "next_action=#{inspect(AdmissionReason.next_action(diagnosis.code))}"
     )
   end

@@ -47,6 +47,7 @@ defmodule Sacrum.Repo.Schemas.Daemon do
     field :report_version, :integer, virtual: true
     field :capabilities, :map, virtual: true
     field :evidence, :map, virtual: true
+    field :inference, :map, virtual: true
     field :connection_status, :string, virtual: true
     field :health, :string, virtual: true
     field :health_reason, :string, virtual: true

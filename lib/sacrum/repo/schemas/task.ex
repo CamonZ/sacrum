@@ -227,6 +227,10 @@ defmodule Sacrum.Repo.Schemas.Task do
     end
   end
 
+  @doc "In a distributed tree a ticket under an epic owns its workspace. Other children inherit one."
+  @spec independent_ticket?(String.t() | nil, String.t() | nil) :: boolean()
+  def independent_ticket?(parent_level, level), do: parent_level == "epic" and level == "ticket"
+
   @doc "Returns the durable daemon id for a task or task-like row."
   @spec workspace_daemon(t() | map() | nil) :: Ecto.UUID.t() | nil
   def workspace_daemon(nil), do: nil

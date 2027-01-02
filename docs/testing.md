@@ -658,6 +658,11 @@ checks merging and version order. `project_repositories_concurrency_test.exs`
 races deletion against a policy that requires the repository. Replay a property
 failure with the printed `--seed`.
 
+`execution_path_test.exs` compares the path rules with a walk over every simple path of
+small generated graphs. `execution_compatibility_test.exs` covers the provider and
+harness comparison from selection to delivery. The comparison reads a snapshot and adds
+no concurrent state, so it has no model.
+
 ## Project location batch verification
 
 `Project.locations` returns exactly the caller's memberships of that project,

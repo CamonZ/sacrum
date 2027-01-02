@@ -18,7 +18,7 @@ Prefix every commit message with a ticket reference:
 | [Frontend Guidelines](docs/frontend-guidelines.md) | LiveView, HEEx, Tailwind, CSS (for future UI) |
 | [Domain Model](docs/domain-model.md) | Workflow engine, task management, API surface |
 | [Daemon Lifecycle](docs/daemon-lifecycle.md) | Client handoff: enrollment, owner-scoped deletion and rotation |
-| [Placement Contract](docs/placement-contract.md) | Declared repositories, placement policy, repository inventories, capability evidence and both enforcement flags |
+| [Placement Contract](docs/placement-contract.md) | Declared repositories, placement policy, repository inventories, capability and inference evidence and both enforcement flags |
 | [GUI/CLI TaskRun Contract](docs/client-taskrun-contract.md) | Client-facing TaskRun state, GraphQL, WebSocket, and migration guidance |
 | [LLM MCP Config](docs/llm-mcp-config.md) | `agent_config.mcp_config`/`strict_mcp_config`: inline or daemon-path MCP JSON, validation, credential rules, daemon enforcement boundary |
 | [Notifications](docs/notifications.md) | Durable Markdown notifications: publish and mark-read mutations, link URIs, realtime, history, retention |

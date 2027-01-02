@@ -1,0 +1,146 @@
+[
+  {
+    "name": "built-in and custom profiles",
+    "report": {
+      "version": 1,
+      "inference": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {"provider": "anthropic", "harness": "claude", "status": "ready", "operations": ["llm_inference", "structured_inference"]},
+          {"provider": "openai", "harness": "codex", "status": "unavailable", "operations": ["llm_inference", "structured_inference"]},
+          {"provider": "typesafe", "harness": "typesafe", "status": "ready", "operations": ["structured_inference"], "models": ["jev-latest"]},
+          {"provider": " Antigravity_WF ", "harness": "acp", "status": "ready", "operations": ["llm_inference"]},
+          {"provider": "vibe", "harness": "acp", "status": "unknown", "operations": ["llm_inference"], "models": ["first", "vendor/second:beta"]}
+        ]
+      }
+    },
+    "age_seconds": 0,
+    "entries": [
+      {"provider": "anthropic", "harness": "claude", "status": "READY", "operations": ["llm_inference", "structured_inference"], "models": null},
+      {"provider": "openai", "harness": "codex", "status": "UNAVAILABLE", "operations": ["llm_inference", "structured_inference"], "models": null},
+      {"provider": "typesafe", "harness": "typesafe", "status": "READY", "operations": ["structured_inference"], "models": ["jev-latest"]},
+      {"provider": "antigravity_wf", "harness": "acp", "status": "READY", "operations": ["llm_inference"], "models": null},
+      {"provider": "vibe", "harness": "acp", "status": "UNKNOWN", "operations": ["llm_inference"], "models": ["first", "vendor/second:beta"]}
+    ]
+  },
+  {
+    "name": "expired",
+    "report": {
+      "version": 1,
+      "inference": {
+        "version": 1,
+        "ttl_seconds": 30,
+        "entries": [
+          {"provider": "openai", "harness": "codex", "status": "ready", "operations": ["llm_inference"]}
+        ]
+      }
+    },
+    "age_seconds": 30,
+    "entries": [
+      {"provider": "openai", "harness": "codex", "status": "STALE", "operations": ["llm_inference"], "models": null}
+    ]
+  },
+  {
+    "name": "nothing can run",
+    "report": {"version": 1, "inference": {"version": 1, "ttl_seconds": 90, "entries": []}},
+    "age_seconds": 0,
+    "entries": []
+  },
+  {
+    "name": "older daemon",
+    "report": {"version": 1, "capabilities": {"providers": {"openai": true}}},
+    "age_seconds": 0,
+    "entries": null
+  },
+  {
+    "name": "endpoint in a model",
+    "report": {
+      "version": 1,
+      "inference": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {"provider": "local", "harness": "codex", "status": "ready", "operations": ["llm_inference"], "models": ["https://host.example/v1"]}
+        ]
+      }
+    },
+    "reason": "invalid_report"
+  },
+  {
+    "name": "path in a model",
+    "report": {
+      "version": 1,
+      "inference": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {"provider": "local", "harness": "codex", "status": "ready", "operations": ["llm_inference"], "models": ["/home/me/model"]}
+        ]
+      }
+    },
+    "reason": "invalid_report"
+  },
+  {
+    "name": "unknown field",
+    "report": {
+      "version": 1,
+      "inference": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {"provider": "local", "harness": "codex", "status": "ready", "operations": ["llm_inference"], "base_url": "x"}
+        ]
+      }
+    },
+    "reason": "invalid_report"
+  },
+  {
+    "name": "harness that no step can select",
+    "report": {
+      "version": 1,
+      "inference": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {"provider": "anthropic", "harness": "claude_code", "status": "ready", "operations": ["llm_inference"]}
+        ]
+      }
+    },
+    "reason": "invalid_report"
+  },
+  {
+    "name": "repeated pair",
+    "report": {
+      "version": 1,
+      "inference": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {"provider": "vibe", "harness": "acp", "status": "ready", "operations": ["llm_inference"]},
+          {"provider": "VIBE", "harness": "acp", "status": "unavailable", "operations": ["llm_inference"]}
+        ]
+      }
+    },
+    "reason": "invalid_report"
+  },
+  {
+    "name": "empty model list",
+    "report": {
+      "version": 1,
+      "inference": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {"provider": "vibe", "harness": "acp", "status": "ready", "operations": ["llm_inference"], "models": []}
+        ]
+      }
+    },
+    "reason": "invalid_report"
+  },
+  {
+    "name": "lifetime over the limit",
+    "report": {"version": 1, "inference": {"version": 1, "ttl_seconds": 301, "entries": []}},
+    "reason": "invalid_report"
+  }
+]

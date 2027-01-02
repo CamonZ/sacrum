@@ -112,7 +112,8 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
            Placement.execution_daemon(
              current_task,
              Task.workspace_daemon(current_task),
-             if(opts[:slot_id], do: :reserved, else: :admission)
+             if(opts[:slot_id], do: :reserved, else: :admission),
+             step
            ) do
       commit_dispatch(
         current_task,
@@ -123,6 +124,9 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
     else
       # The run stays active. Recovery admits it again once the condition clears.
       {:error, reason} when reason in [:blocked, :resources_unknown, :insufficient_resources] ->
+        Multi.error(Multi.new(), :execution, :stale_dispatch)
+
+      {:error, {:missing_execution_profile, _steps}} ->
         Multi.error(Multi.new(), :execution, :stale_dispatch)
 
       {:error, reason} ->
@@ -298,8 +302,11 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
       do: {:ok, execution}
 
   def deliver(action, task, step, execution, run) when action in [:dispatch, :replay] do
-    with {:error, reason} <- broadcast_dispatch(task, step, execution, run) do
-      fail_delivery(run.id, execution.id, reason)
+    case broadcast_dispatch(task, step, execution, run) do
+      # Nothing was sent. The attempt stays started and recovery replays it.
+      {:error, {:missing_execution_profile, _steps}} -> {:error, :stale_dispatch}
+      {:error, reason} -> fail_delivery(run.id, execution.id, reason)
+      delivered -> delivered
     end
   end
 
@@ -375,13 +382,12 @@ defmodule Sacrum.Orchestrator.ExecutionDispatcher do
         "task=#{task.id} task_run=#{task_run.id} step_type=#{step.step_type}"
     )
 
+    command = %{execution: execution, step: step, task: task}
+    daemon_id = Task.workspace_daemon(task)
+
     with :ok <- validate_owner(task, task_run),
-         {:ok, _} <- Placement.execution_daemon(task, Task.workspace_daemon(task), :reserved),
-         :ok <-
-           CommandBroadcaster.broadcast_run_step(
-             %{execution: execution, step: step, task: task},
-             Task.workspace_daemon(task)
-           ) do
+         {:ok, _} <- Placement.delivery_daemon(command, daemon_id),
+         :ok <- CommandBroadcaster.broadcast_run_step(command, daemon_id) do
       {:ok, execution}
     end
   end
