@@ -287,7 +287,7 @@ verbatim. The daemon owns enforcement. See [LLM MCP Config](llm-mcp-config.md).
 | `createTask` | `project_id!`, `title!`, `description`, `level`, `priority`, `tags`, `parent_id`, `sections` | `:task` |
 | `updateTask` | `id!`, `title`, `description`, `level`, `priority`, `tags`, `rejection_reason`, `started_at`, `completed_at`, `parent_id`, `depends_on_ids`, `sections` | `:task` |
 | `deleteTask` | `id!`, `cascade` (default: true) | `:task` |
-| `createTaskDependency` | `task_id!`, `depends_on_id!` | `:task` |
+| `createTaskDependency` | `task_id!`, `depends_on_id!` | `:task` (see [Dependencies between projects](#dependencies-between-projects)) |
 | `setTaskDependencyInput` | `task_id!`, `depends_on_id!`, `input!`, `artifact_name` | `:task_dependency_input` (see [Dependency inputs](placement-contract.md#dependency-inputs)) |
 | `setTaskPublishedRevisions` | `task_id!`, `revisions!` | `:task` |
 | `deleteTaskDependency` | `task_id!`, `depends_on_id!` | `:task` |
@@ -297,6 +297,69 @@ verbatim. The daemon owns enforcement. See [LLM MCP Config](llm-mcp-config.md).
 | `startStep` | `task_id!` | `:task` |
 | `completeStep` | `task_id!` | `:task` |
 | `rejectStep` | `task_id!`, `target_step_id!`, `feedback` | `:task` |
+
+### Dependencies between projects
+
+Epics, tickets and tasks can depend on any item of the same account, also in another
+project. Parents stay within one project. Use the full UUIDs, because short IDs and keys
+such as `VTB-12` are resolved within one project.
+
+```graphql
+mutation { createTaskDependency(taskId: "<vertebrae epic>", dependsOnId: "<sacrum epic>") { id } }
+
+query {
+  task(id: "<vertebrae epic>") {
+    projectId
+    blockers { id key projectId project { id name } completedAt }
+    dependents { id projectId }
+    dependencyInputs { dependsOnId dependsOnProjectId input artifactName }
+  }
+}
+
+mutation { deleteTaskDependency(taskId: "<vertebrae epic>", dependsOnId: "<sacrum epic>") { id } }
+```
+
+`updateTask(dependsOnIds:)` and `syncTaskDependencies` replace the whole set and accept the
+same IDs. Include blockers of other projects that should stay.
+
+- **Access:** both items must belong to the caller. An item of another account gives the
+  same error as a missing one.
+- **Cycles:** a self-link or a cycle through any number of projects is rejected. Additions
+  of one account run one at a time, so concurrent requests cannot form a cycle.
+- **Admission:** the blocker must be complete before the dependent's first step. Until then
+  `runControls`, `listReady` and `admissionDiagnosis.blockerTaskIds` report it as blocked.
+- **Wake-up:** when the last blocker completes, a run of the dependent that is already queued
+  starts, with its own workflow and placement. If that signal is lost, the recovery scan
+  starts it. A dependent in another project without a run stays idle until somebody runs
+  it. Within one project it is started, as before.
+- **Inputs:** a new dependency between projects is `CONTROL`, so it only orders the work.
+  Declare `SOURCE` or `ARTIFACT` when the dependent needs the blocker's work. See
+  [Dependency inputs](placement-contract.md#dependency-inputs).
+
+| Blocker | Effect on dependents in any project |
+|---------|--------|
+| Archived | None. An incomplete one still blocks and a completed one does not |
+| Deleted, or its project is deleted | The dependency is removed. A queued run starts at the next recovery scan if nothing else blocks it. Idle items stay idle |
+| Reopened (`completedAt: null`) | Blocks dependents that have not started their first step. Started runs continue |
+
+Deleting or archiving the dependent does not change the blocker.
+
+#### Compatibility
+
+Existing dependencies and their inputs are unchanged. `dependsOnProjectId` and the event
+field `depends_on_project_id` are additive. Clients must no longer assume that a blocker is
+in the current project: a blocker missing from a project's task list can be loaded with
+`task(id:)`. The error for blockers in another project no longer occurs.
+
+The migration adds `depends_on_project_id` and fills it from the dependent's project. Releases
+without the column can keep writing during the upgrade. Use dependencies between projects
+only once every worker is upgraded, because an older worker starts idle dependents in other
+projects and looks for declared inputs in the wrong one. To roll back, first remove all
+dependencies between projects. The migration refuses to revert while one exists:
+
+```sql
+SELECT task_id, depends_on_id FROM task_dependencies WHERE project_id <> depends_on_project_id;
+```
 
 ### Task deletion and history ownership
 
@@ -1090,7 +1153,7 @@ do not receive those imperative work commands. See
 |-------|---------|-------------|
 | `task_created` / `task_updated` / `task_deleted` | Task fields (including `schema_version` and `archived`; delete includes before-image position fields) | Task lifecycle changes |
 | `task_parent_changed` | `{schema_version, task_id, project_id, from_parent_id, to_parent_id, level}` | Explicit task hierarchy move for tree UIs |
-| `task_dependency_created` / `task_dependency_deleted` | Dependency edge fields: `id`, `task_id`, `depends_on_id`, `project_id`, timestamps | Blocker/dependency relation changes |
+| `task_dependency_created` / `task_dependency_deleted` | Dependency edge fields: `id`, `task_id`, `depends_on_id`, `project_id` (of the dependent), `depends_on_project_id`, timestamps | Blocker/dependency relation changes. Sent to the channels of both projects and once to `accounts:me` |
 | `workflow_created` / `workflow_updated` / `workflow_deleted` | Workflow fields | Workflow lifecycle |
 | `step_created` / `step_updated` / `step_deleted` | Step fields including `harness`, `step_type`, and the lossless `config` document | WorkflowStep lifecycle |
 | `step_transition_created` / `step_transition_updated` / `step_transition_deleted` | Transition fields, including `label` and `session` | Step-to-step edges; `updated` reports in-place label or session directive changes |

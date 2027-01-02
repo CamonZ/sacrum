@@ -90,6 +90,31 @@ defmodule SacrumWeb.AccountProjectDeliveryTest do
     assert seen == MapSet.new(Contract.regular_event_names())
   end
 
+  test "an edge between projects reaches both projects once and the account once" do
+    {user, project, task} = fixture()
+    {:ok, blocker_project} = Projects.insert(user, %{name: "Blocker project"})
+    dependents = client(user, "project:#{project.id}")
+    blockers = client(user, "project:#{blocker_project.id}")
+    account = client(user, "accounts:me")
+
+    for operation <- [:insert, :delete] do
+      event =
+        row_event("task_dependencies", Schemas.TaskDependency, operation, user, project, task)
+
+      image = if operation == :insert, do: :new_record, else: :old_record
+      event = put_in(event, [Access.key(image), :depends_on_project_id], blocker_project.id)
+
+      assert {:ok, [_]} = Projector.project_events(event)
+      flush_channels([dependents, blockers, account])
+
+      assert [message] = ChannelCollector.take(dependents.collector)
+      assert message.payload.project_id == project.id
+      assert message.payload.depends_on_project_id == blocker_project.id
+      assert wire(ChannelCollector.take(blockers.collector)) == wire([message])
+      assert wire(ChannelCollector.take(account.collector)) == wire([message])
+    end
+  end
+
   test "generated ownership fixtures deliver once to every owner subscriber and no foreign client" do
     owners = for _ <- 1..4, do: fixture()
 
@@ -261,6 +286,7 @@ defmodule SacrumWeb.AccountProjectDeliveryTest do
       origin_kind: "local",
       user_id: user.id,
       project_id: project.id,
+      depends_on_project_id: project.id,
       task_id: task && task.id,
       inserted_at: now,
       updated_at: now,

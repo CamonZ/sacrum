@@ -160,7 +160,7 @@ defmodule Sacrum.Repo.ErrorHandlingTest do
       assert {:error, :self_dependency} = TaskDependencies.add_dependency(task, task)
     end
 
-    test "TaskDependencies.add_dependency/2 returns :different_projects" do
+    test "TaskDependencies.add_dependency/2 returns :not_found for another user's task" do
       {:ok, user1} = Users.insert(@valid_user_attrs)
 
       {:ok, user2} =
@@ -175,7 +175,7 @@ defmodule Sacrum.Repo.ErrorHandlingTest do
       {:ok, task1} = Tasks.insert(project1, %{title: "Task 1"})
       {:ok, task2} = Tasks.insert(project2, %{title: "Task 2"})
 
-      assert {:error, :different_projects} = TaskDependencies.add_dependency(task1, task2)
+      assert {:error, :not_found} = TaskDependencies.add_dependency(task1, task2)
     end
 
     test "TaskDependencies.add_dependency/2 returns :circular_dependency" do

@@ -17,23 +17,29 @@ defmodule Sacrum.TicketFleet do
 
   def fleet do
     user = create_user()
+    on_exit(fn -> stop_orchestrators(user) end)
+
+    in_new_project(%{
+      user: user,
+      mac: Peers.online(Peers.enroll(user.id)),
+      omarchy: Peers.online(Peers.enroll(user.id))
+    })
+  end
+
+  @doc "The same account and machines with another project and its workflows."
+  def in_new_project(%{user: user} = ctx) do
     project = create_project(user)
     wait = %{"step_type" => "wait_children"}
     finish = %{"step_type" => "finish"}
     {parent, _} = linear_workflow_fixture(user, project, [wait, finish])
     {work, _} = linear_workflow_fixture(user, project, [%{"name" => "Work"}, finish])
 
-    on_exit(fn -> stop_orchestrators(user) end)
-
-    %{
-      user: user,
+    Map.merge(ctx, %{
       project: project,
       parent: parent,
       work: work,
-      observer: Peers.observer(user, project.id),
-      mac: Peers.online(Peers.enroll(user.id)),
-      omarchy: Peers.online(Peers.enroll(user.id))
-    }
+      observer: Peers.observer(user, project.id)
+    })
   end
 
   def unset, do: Application.delete_env(:sacrum, :distributed_tickets)

@@ -16,6 +16,9 @@ vtb blockers <id> --all           # Include completed blockers
 vtb path <from> <to>              # Shortest path between tasks
 ```
 
+Both items can be in different projects of the same account. Use full UUIDs then. See
+[Dependencies between projects](../domain-model.md#dependencies-between-projects).
+
 ## Code References
 
 ```bash

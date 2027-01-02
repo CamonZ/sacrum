@@ -1461,6 +1461,31 @@ defmodule Sacrum.Realtime.Cdc.WalExIntegrationTest do
     end)
   end
 
+  test "committed edges between projects are projected to the blocker's project" do
+    with_project(fn user, project ->
+      {:ok, blocker_project} = Projects.insert(user, %{name: "CDC blocker project"})
+      task = create_task(project, "CDC dependent", %{})
+      blocker = create_task(blocker_project, "CDC blocker", %{})
+      :ok = subscribe_project(blocker_project.id)
+
+      {:ok, dependency} = TaskDependencies.add_dependency(task, blocker)
+
+      edge = %{
+        id: dependency.id,
+        task_id: task.id,
+        depends_on_id: blocker.id,
+        project_id: project.id,
+        depends_on_project_id: blocker_project.id
+      }
+
+      assert_project_broadcast("task_dependency_created", edge, 1_000)
+
+      # The tombstone still names both projects after its blocker is gone.
+      {:ok, _} = Repo.delete(blocker)
+      assert_project_broadcast("task_dependency_deleted", edge, 1_000)
+    end)
+  end
+
   test "committed task section inserts and updates are projected" do
     with_project(fn user, project ->
       {workflow, _first_step, _second_step} = create_workflow_with_steps(user, project)

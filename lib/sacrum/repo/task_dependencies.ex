@@ -2,16 +2,18 @@ defmodule Sacrum.Repo.TaskDependencies do
   @moduledoc """
   Functions for managing task dependencies with cycle detection.
 
+  A task can depend on any task of the same user, also in another project.
+
   ## Error Contract
 
-  - `add_dependency/2` returns `{:ok, dependency}` or `{:error, atom}`
+  - `add_dependency/2` returns `{:ok, dependency}` or `{:error, atom | changeset}`
   - `remove_dependency/2` returns `{:ok, dependency}` or `{:error, :not_found}`
   - `find_path/2` returns `{:ok, [task_ids]}` (empty list if no path exists)
 
   ## Domain-Specific Errors
 
   `add_dependency/2` may return `{:error, atom}` for:
-  - `:different_projects` - when tasks belong to different projects
+  - `:not_found` - when tasks belong to different users
   - `:self_dependency` - when task depends on itself
   - `:circular_dependency` - when adding the dependency would create a cycle
 
@@ -25,30 +27,56 @@ defmodule Sacrum.Repo.TaskDependencies do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.Task
   alias Sacrum.Repo.Schemas.TaskDependency
+  alias Sacrum.Repo.Schemas.TaskRun
 
+  @doc """
+  Adds a dependency after checking for cycles under the user's dependency lock.
+
+  Within a project it needs the blocker's source. Across projects it only orders
+  the work until `Sacrum.Repo.DependencyInputs.put_input/4` declares more.
+  """
   @spec add_dependency(Task.t(), Task.t()) ::
           {:ok, TaskDependency.t()} | {:error, Ecto.Changeset.t()} | {:error, atom()}
+  def add_dependency(%Task{user_id: user_id}, %Task{user_id: other}) when user_id != other,
+    do: {:error, :not_found}
+
+  def add_dependency(%Task{id: id}, %Task{id: id}), do: {:error, :self_dependency}
+
   def add_dependency(%Task{} = task, %Task{} = depends_on) do
-    cond do
-      task.project_id != depends_on.project_id ->
-        {:error, :different_projects}
+    Repo.transact(fn ->
+      :ok = lock_dependencies(task.user_id)
 
-      task.id == depends_on.id ->
-        {:error, :self_dependency}
+      if blocked_by?(depends_on, task),
+        do: {:error, :circular_dependency},
+        else: insert_dependency(task, depends_on)
+    end)
+  end
 
-      would_create_cycle?(task.id, depends_on.id) ->
-        {:error, :circular_dependency}
+  @doc """
+  Serializes dependency additions of one user until the current transaction ends.
 
-      true ->
-        %TaskDependency{
-          task_id: task.id,
-          depends_on_id: depends_on.id,
-          project_id: task.project_id,
-          user_id: task.user_id
-        }
-        |> TaskDependency.changeset()
-        |> Repo.insert()
-    end
+  Callers that also lock task rows take this lock first.
+  """
+  @spec lock_dependencies(Ecto.UUID.t()) :: :ok
+  def lock_dependencies(user_id) do
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      "task-dependencies:" <> Ecto.UUID.cast!(user_id)
+    ])
+
+    :ok
+  end
+
+  defp insert_dependency(task, depends_on) do
+    %TaskDependency{
+      task_id: task.id,
+      depends_on_id: depends_on.id,
+      project_id: task.project_id,
+      depends_on_project_id: depends_on.project_id,
+      user_id: task.user_id,
+      input: if(task.project_id == depends_on.project_id, do: :source, else: :control)
+    }
+    |> TaskDependency.changeset()
+    |> Repo.insert()
   end
 
   @spec remove_dependency(Task.t(), Task.t()) ::
@@ -105,35 +133,45 @@ defmodule Sacrum.Repo.TaskDependencies do
 
   @spec get_blockers(Task.t()) :: [Task.t()]
   def get_blockers(%Task{} = task) do
-    # Build the recursive CTE query for transitive blockers
-    base_query =
-      from(d in TaskDependency,
-        where: d.task_id == ^task.id,
-        select: %{id: d.depends_on_id}
-      )
+    Repo.all(
+      from t in Task,
+        join: b in subquery(blocker_ids_query(task.id)),
+        on: t.id == b.id,
+        order_by: [asc: t.inserted_at]
+    )
+  end
 
-    recursive_query =
-      from(d in TaskDependency,
+  defp blocked_by?(task, blocker) do
+    task.id
+    |> blocker_ids_query()
+    |> where([b], b.id == type(^blocker.id, :binary_id))
+    |> Repo.exists?()
+  end
+
+  # UNION visits a blocker that several paths share once.
+  defp blocker_ids_query(task_id) do
+    direct =
+      from d in TaskDependency, where: d.task_id == ^task_id, select: %{id: d.depends_on_id}
+
+    transitive =
+      from d in TaskDependency,
         join: b in fragment("blockers"),
         on: d.task_id == b.id,
         select: %{id: d.depends_on_id}
-      )
 
-    blocker_cte = union_all(base_query, ^recursive_query)
-
-    # Main query using the CTE
-    Task
-    |> with_cte("blockers", as: ^blocker_cte)
+    "blockers"
+    |> select([b], %{id: type(b.id, :binary_id)})
+    |> with_cte("blockers", as: ^union(direct, ^transitive))
     |> recursive_ctes(true)
-    |> join(:inner, [t], b in fragment("blockers"), on: t.id == b.id)
-    |> select([t], t)
-    |> order_by([t], asc: t.inserted_at)
-    |> distinct(true)
-    |> Repo.all()
   end
 
-  @doc "Workflow-assigned, unfinished dependents whose direct blockers have all completed."
-  @spec list_unblocked_dependents(Task.t()) :: [Task.t()]
+  @doc """
+  Workflow-assigned, unfinished dependents whose direct blockers have all completed.
+
+  A dependent in another project is listed only with the queued run to wake. The run
+  ID is nil for dependents in the task's own project, which can also start idle.
+  """
+  @spec list_unblocked_dependents(Task.t()) :: [{Task.t(), run_id :: String.t() | nil}]
   def list_unblocked_dependents(%Task{id: task_id}) do
     incomplete_blockers =
       from d in TaskDependency,
@@ -148,10 +186,15 @@ defmodule Sacrum.Repo.TaskDependencies do
         join: dependent in Task,
         as: :dependent,
         on: dependent.id == d.task_id,
+        left_join: run in TaskRun,
+        on:
+          run.task_id == dependent.id and run.status == :queued and
+            d.project_id != d.depends_on_project_id,
         where: is_nil(dependent.completed_at) and not is_nil(dependent.workflow_id),
+        where: d.project_id == d.depends_on_project_id or not is_nil(run.id),
         where: not exists(subquery(incomplete_blockers)),
         order_by: dependent.inserted_at,
-        select: dependent
+        select: {dependent, run.id}
     )
   end
 
@@ -205,27 +248,6 @@ defmodule Sacrum.Repo.TaskDependencies do
     case SQL.query(Repo, sql, [from_bin, to_bin]) do
       {:ok, %{rows: [[path]]}} -> {:ok, Enum.map(path, &Ecto.UUID.cast!/1)}
       {:ok, %{rows: []}} -> {:ok, []}
-    end
-  end
-
-  defp would_create_cycle?(task_id, depends_on_id) do
-    # Check if depends_on can reach task_id through existing dependencies
-    # (i.e., task_id is already a transitive blocker of depends_on)
-    reachable_from?(depends_on_id, task_id, MapSet.new())
-  end
-
-  defp reachable_from?(target, target, _visited), do: true
-
-  defp reachable_from?(current, target, visited) do
-    if MapSet.member?(visited, current) do
-      false
-    else
-      visited = MapSet.put(visited, current)
-
-      deps =
-        Repo.all(from(d in TaskDependency, where: d.task_id == ^current, select: d.depends_on_id))
-
-      Enum.any?(deps, fn dep_id -> reachable_from?(dep_id, target, visited) end)
     end
   end
 end

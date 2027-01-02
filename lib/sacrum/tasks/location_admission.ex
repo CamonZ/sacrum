@@ -88,7 +88,7 @@ defmodule Sacrum.Tasks.LocationAdmission do
     now = DateTime.utc_now()
 
     Map.new(candidates, fn {daemon, _, _} ->
-      {daemon.id, DependencyAccess.missing(inputs, task.project_id, daemon, now)}
+      {daemon.id, DependencyAccess.missing(inputs, daemon, now)}
     end)
   end
 

@@ -8,12 +8,14 @@ defmodule Sacrum.Repo.Schemas.TaskDependency do
   @task_scope_constraint "task_dependencies_task_scope_fkey"
   @depends_on_scope_constraint "task_dependencies_depends_on_scope_fkey"
   @task_scope_error "task must belong to the same project and user"
-  @depends_on_scope_error "dependency task must belong to the same project and user"
+  @depends_on_scope_error "dependency task must belong to the same user"
 
   schema "task_dependencies" do
     belongs_to :task, Sacrum.Repo.Schemas.Task
     belongs_to :depends_on, Sacrum.Repo.Schemas.Task
+    # Project of `task`. The blocker can belong to another project of the same user.
     belongs_to :project, Sacrum.Repo.Schemas.Project
+    belongs_to :depends_on_project, Sacrum.Repo.Schemas.Project
     belongs_to :user, Sacrum.Repo.Schemas.User
 
     field :input, Ecto.Enum, values: [:source, :control, :artifact], default: :source

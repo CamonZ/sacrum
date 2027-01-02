@@ -149,22 +149,23 @@ defmodule SacrumWeb.ProjectChannel do
 
   @spec broadcast_task_dependency_created(String.t(), map()) :: :ok | {:error, term()}
   def broadcast_task_dependency_created(project_id, dependency) do
-    broadcast_project(
-      project_id,
-      "task_dependency_created",
-      task_dependency_payload(dependency),
-      dependency
-    )
+    broadcast_task_dependency(project_id, "task_dependency_created", dependency)
   end
 
   @spec broadcast_task_dependency_deleted(String.t(), map()) :: :ok | {:error, term()}
   def broadcast_task_dependency_deleted(project_id, dependency) do
-    broadcast_project(
-      project_id,
-      "task_dependency_deleted",
-      task_dependency_payload(dependency),
-      dependency
-    )
+    broadcast_task_dependency(project_id, "task_dependency_deleted", dependency)
+  end
+
+  # The blocker's project shows the edge too. Account clients already get it once.
+  defp broadcast_task_dependency(project_id, event, dependency) do
+    payload = task_dependency_payload(dependency)
+    blocker_project_id = dependency.depends_on_project_id
+
+    if blocker_project_id != project_id,
+      do: SacrumWeb.Endpoint.broadcast("project:#{blocker_project_id}", event, payload)
+
+    broadcast_project(project_id, event, payload, dependency)
   end
 
   # Workflow broadcasts
@@ -667,6 +668,7 @@ defmodule SacrumWeb.ProjectChannel do
       task_id: dependency.task_id,
       depends_on_id: dependency.depends_on_id,
       project_id: dependency.project_id,
+      depends_on_project_id: dependency.depends_on_project_id,
       inserted_at: dependency.inserted_at,
       updated_at: dependency.updated_at
     })

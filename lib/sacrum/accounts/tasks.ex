@@ -136,7 +136,7 @@ defmodule Sacrum.Accounts.Tasks do
   end
 
   @doc """
-  Adds a direct blocker dependency for a task.
+  Adds a direct blocker, which can be in another project of the same user.
   """
   @spec add_dependency(Task.t(), Task.t()) ::
           {:ok, Sacrum.Repo.Schemas.TaskDependency.t()}
@@ -158,7 +158,7 @@ defmodule Sacrum.Accounts.Tasks do
   end
 
   @doc """
-  Replaces the direct blocker dependency set for a task atomically.
+  Replaces the direct blocker set atomically. Kept blockers keep their input.
   """
   @spec sync_dependencies(Task.t(), [String.t()]) ::
           {:ok, Task.t()}
@@ -228,6 +228,7 @@ defmodule Sacrum.Accounts.Tasks do
 
     Ecto.Multi.new()
     |> lock_parent_assignments(task, attrs)
+    |> lock_dependencies(task, attrs)
     |> Placement.append_update(:placement, task, attrs)
     |> Ecto.Multi.run(:prepare_task, &prepare_task_update_step(&1, &2, task, attrs))
     |> Ecto.Multi.update(:task, &task_update_changeset/1)
@@ -261,6 +262,16 @@ defmodule Sacrum.Accounts.Tasks do
         end)
     end
   end
+
+  # Acquired before the task row, in the same order as every dependency addition.
+  @dialyzer {:no_opaque, lock_dependencies: 3}
+  defp lock_dependencies(multi, task, attrs) when is_map_key(attrs, :depends_on_ids) do
+    Ecto.Multi.run(multi, :lock_dependencies, fn _repo, _changes ->
+      {:ok, TaskDependencies.lock_dependencies(task.user_id)}
+    end)
+  end
+
+  defp lock_dependencies(multi, _task, _attrs), do: multi
 
   defp prepare_task_update_step(_repo, %{placement: placement}, _task, attrs) do
     %{task: task_for_update, workspace: workspace} = placement
@@ -335,16 +346,41 @@ defmodule Sacrum.Accounts.Tasks do
   end
 
   defp do_reconcile_dependencies(task, ids) do
+    :ok = TaskDependencies.lock_dependencies(task.user_id)
     lock_task(task)
 
-    current = TaskDependencies.get_direct_blockers(task)
-    current_ids = MapSet.new(Enum.map(current, & &1.id))
-    desired_ids = MapSet.new(ids)
+    with {:ok, desired} <- fetch_blockers(task.user_id, Enum.uniq(ids)) do
+      current = TaskDependencies.get_direct_blockers(task)
 
-    case remove_stale_dependencies(task, MapSet.difference(current_ids, desired_ids)) do
-      :ok -> add_new_dependencies(MapSet.difference(desired_ids, current_ids), task)
-      error -> error
+      with :ok <- each_ok(reject_ids(current, desired), &drop_dependency(task, &1)),
+           do: each_ok(reject_ids(desired, current), &add_dependency(task, &1))
     end
+  end
+
+  # Tasks of other users look the same as missing ones.
+  defp fetch_blockers(user_id, ids) do
+    blockers = Repo.all(from t in Task, where: t.user_id == ^user_id and t.id in ^ids)
+
+    if length(blockers) == length(ids), do: {:ok, blockers}, else: {:error, :not_found}
+  end
+
+  # Another request can have removed it since it was read.
+  defp drop_dependency(task, blocker) do
+    with {:error, :not_found} <- remove_dependency(task, blocker), do: {:ok, :removed}
+  end
+
+  defp reject_ids(tasks, excluded) do
+    excluded_ids = MapSet.new(excluded, & &1.id)
+    Enum.reject(tasks, &(&1.id in excluded_ids))
+  end
+
+  defp each_ok(tasks, change) do
+    Enum.reduce_while(tasks, :ok, fn task, :ok ->
+      case change.(task) do
+        {:ok, _dependency} -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
   end
 
   defp lock_task(task) do
@@ -371,9 +407,6 @@ defmodule Sacrum.Accounts.Tasks do
           {:error, changeset}
         end
 
-      {:error, :different_projects} ->
-        {:error, "one or more dependencies not found"}
-
       {:error, :self_dependency} ->
         {:error, "a task cannot depend on itself"}
 
@@ -397,47 +430,6 @@ defmodule Sacrum.Accounts.Tasks do
       _error ->
         false
     end)
-  end
-
-  defp remove_stale_dependencies(task, to_remove) do
-    Enum.reduce_while(to_remove, :ok, fn id, :ok ->
-      case remove_dependency_by_id(task, id) do
-        :ok -> {:cont, :ok}
-        error -> {:halt, error}
-      end
-    end)
-  end
-
-  defp add_new_dependencies(to_add, task) do
-    Enum.reduce_while(to_add, :ok, fn id, :ok ->
-      case add_dependency_by_id(task, id) do
-        :ok -> {:cont, :ok}
-        error -> {:halt, error}
-      end
-    end)
-  end
-
-  defp remove_dependency_by_id(task, id) do
-    remove_existing_dependency(task, dependency_reference(task, id))
-  end
-
-  defp remove_existing_dependency(task, dep) do
-    case TaskDependencies.remove_dependency(task, dep) do
-      {:ok, _dependency} -> :ok
-      {:error, :not_found} -> :ok
-      error -> error
-    end
-  end
-
-  defp add_dependency_by_id(task, id) do
-    add_existing_dependency(task, dependency_reference(task, id))
-  end
-
-  defp add_existing_dependency(task, dep) do
-    case TaskDependencies.add_dependency(task, dep) do
-      {:ok, _dependency} -> :ok
-      error -> error
-    end
   end
 
   defp validate_section_changes(%Task{} = task, attrs) do
@@ -494,9 +486,5 @@ defmodule Sacrum.Accounts.Tasks do
         error -> {:halt, error}
       end
     end)
-  end
-
-  defp dependency_reference(%Task{} = task, id) do
-    %Task{id: id, project_id: task.project_id, user_id: task.user_id}
   end
 end

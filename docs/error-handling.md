@@ -36,10 +36,9 @@ Business rule violations return `{:error, atom}`:
 
 | Error Atom | Source | Meaning |
 |------------|--------|---------|
-| `:not_found` | `GenericRepo.get/1` | Record doesn't exist |
+| `:not_found` | `GenericRepo.get/1`, `TaskDependencies.add_dependency/2` | Record doesn't exist, or the tasks belong to different users |
 | `:self_dependency` | `TaskDependencies.add_dependency/2` | Task depends on itself |
 | `:circular_dependency` | `TaskDependencies.add_dependency/2` | Would create a cycle in the DAG |
-| `:different_projects` | `TaskDependencies.add_dependency/2` | Tasks belong to different projects |
 | `:different_workflows` | `StepTransitions.insert/2` | Steps belong to different workflows |
 | `:no_workflow` | `TaskWorkflows.move_to_step/2` | Task has no workflow assigned |
 | `:no_current_step` | `TaskWorkflows.move_to_step/2` | Task has no current step |

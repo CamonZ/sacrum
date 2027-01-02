@@ -231,6 +231,7 @@ defmodule Sacrum.Realtime.ProjectChannelCdcContractTest do
       :task_id,
       :depends_on_id,
       :project_id,
+      :depends_on_project_id,
       :inserted_at,
       :updated_at
     ])
@@ -241,6 +242,7 @@ defmodule Sacrum.Realtime.ProjectChannelCdcContractTest do
       :task_id,
       :depends_on_id,
       :project_id,
+      :depends_on_project_id,
       :inserted_at,
       :updated_at
     ])

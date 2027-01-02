@@ -3,7 +3,8 @@ defmodule Sacrum.Orchestrator.Scheduler do
   Coordinates task scheduling and dependency unblocking.
 
   - `schedule_task/1` starts a TaskOrchestrator for a task
-  - `notify_task_completed/2` unblocks dependent tasks and starts their orchestrators
+  - `notify_task_completed/2` unblocks dependent tasks and starts their orchestrators.
+    In other projects it only wakes runs that are already queued
   """
 
   use GenServer
@@ -200,7 +201,7 @@ defmodule Sacrum.Orchestrator.Scheduler do
     with {:ok, task} <- fetch_task(task_id) do
       task
       |> TaskDependencies.list_unblocked_dependents()
-      |> Enum.each(&start_orchestrator_if_not_running/1)
+      |> Enum.each(&start_dependent/1)
 
       try_wake_parent(task)
       :ok
@@ -239,11 +240,13 @@ defmodule Sacrum.Orchestrator.Scheduler do
     end
   end
 
-  @spec start_orchestrator_if_not_running(Task.t()) :: :ok | {:error, term()}
-  defp start_orchestrator_if_not_running(task) do
-    if fsm_running?(task.id),
-      do: :ok,
-      else: start_orchestrator(task.id, task.user_id, nil)
+  @spec start_dependent({Task.t(), binary() | nil}) :: :ok | {:error, term()}
+  defp start_dependent({task, queued_run_id}) do
+    cond do
+      fsm_running?(task.id) -> :ok
+      queued_run_id -> schedule_task_run(task.id, queued_run_id)
+      true -> start_orchestrator(task.id, task.user_id, nil)
+    end
   end
 
   @spec fsm_running?(binary()) :: boolean()

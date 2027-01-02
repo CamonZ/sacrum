@@ -2004,14 +2004,17 @@ defmodule SacrumWeb.Graphql.SchemaTest do
       user: user,
       project: project
     } do
-      {:ok, other_project} = Accounts.Projects.insert(user.id, %{name: "Other Project"})
+      other_user =
+        create_user(%{email: "other@example.com", username: "other", password: "password123"})
+
+      {:ok, other_project} = Accounts.Projects.insert(other_user.id, %{name: "Other Project"})
       {:ok, task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Task"})
       {:ok, old_blocker} = Accounts.Tasks.insert(user.id, project.id, %{title: "Old Blocker"})
       {:ok, kept_blocker} = Accounts.Tasks.insert(user.id, project.id, %{title: "Kept Blocker"})
       {:ok, new_blocker} = Accounts.Tasks.insert(user.id, project.id, %{title: "New Blocker"})
 
       {:ok, foreign_blocker} =
-        Accounts.Tasks.insert(user.id, other_project.id, %{title: "Foreign"})
+        Accounts.Tasks.insert(other_user.id, other_project.id, %{title: "Foreign"})
 
       {:ok, _} = Accounts.Tasks.add_dependency(task, old_blocker)
       {:ok, _} = Accounts.Tasks.add_dependency(task, kept_blocker)
@@ -2047,11 +2050,14 @@ defmodule SacrumWeb.Graphql.SchemaTest do
       user: user,
       project: project
     } do
-      {:ok, other_project} = Accounts.Projects.insert(user.id, %{name: "Other Project"})
+      other_user =
+        create_user(%{email: "other@example.com", username: "other", password: "password123"})
+
+      {:ok, other_project} = Accounts.Projects.insert(other_user.id, %{name: "Other Project"})
       {:ok, task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Original"})
 
       {:ok, foreign_blocker} =
-        Accounts.Tasks.insert(user.id, other_project.id, %{title: "Foreign"})
+        Accounts.Tasks.insert(other_user.id, other_project.id, %{title: "Foreign"})
 
       result =
         conn
@@ -2076,16 +2082,19 @@ defmodule SacrumWeb.Graphql.SchemaTest do
       assert found_task.title == "Original"
     end
 
-    test "does not reveal cross-project dependency task existence", %{
+    test "does not reveal another account's dependency task existence", %{
       conn: conn,
       user: user,
       project: project
     } do
-      {:ok, other_project} = Accounts.Projects.insert(user.id, %{name: "Other Project"})
+      other_user =
+        create_user(%{email: "other@example.com", username: "other", password: "password123"})
+
+      {:ok, other_project} = Accounts.Projects.insert(other_user.id, %{name: "Other Project"})
       {:ok, task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Task"})
 
       {:ok, foreign_blocker} =
-        Accounts.Tasks.insert(user.id, other_project.id, %{title: "Foreign"})
+        Accounts.Tasks.insert(other_user.id, other_project.id, %{title: "Foreign"})
 
       result =
         conn
@@ -6158,26 +6167,104 @@ defmodule SacrumWeb.Graphql.SchemaTest do
       assert result["errors"] != nil
     end
 
-    test "returns error for tasks in different projects", %{
-      conn: conn,
-      user: user,
-      project: project
-    } do
-      {:ok, project2} = Accounts.Projects.insert(user.id, %{name: "Other Project"})
-      {:ok, task1} = Accounts.Tasks.insert(user.id, project.id, %{title: "Task 1"})
-      {:ok, task2} = Accounts.Tasks.insert(user.id, project2.id, %{title: "Task 2"})
+    test "adds, inspects and removes a blocker in another project", ctx do
+      %{conn: conn, user: user, project: project} = ctx
+      {:ok, other_project} = Accounts.Projects.insert(user.id, %{name: "Other Project"})
+      {:ok, task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Task", level: "epic"})
 
-      result =
-        conn
-        |> authenticate(user)
-        |> graphql("""
-          mutation {
-            createTaskDependency(taskId: "#{task1.id}", dependsOnId: "#{task2.id}") { id }
-          }
-        """)
-        |> json_response(200)
+      {:ok, blocker} =
+        Accounts.Tasks.insert(user.id, other_project.id, %{title: "Blocker", level: "epic"})
 
-      assert result["errors"] != nil
+      request = fn document ->
+        conn |> authenticate(user) |> graphql(document) |> json_response(200)
+      end
+
+      arguments = ~s|taskId: "#{task.id}", dependsOnId: "#{blocker.id}"|
+
+      inspect_both = """
+      {
+        task(id: "#{task.id}") {
+          projectId
+          blockers { id projectId project { id name } }
+          dependencyInputs { dependsOnId dependsOnProjectId input }
+        }
+        blocker: task(id: "#{blocker.id}") { dependents { id projectId project { id } } }
+      }
+      """
+
+      assert %{"data" => %{"createTaskDependency" => %{"id" => _}}} =
+               request.("mutation { createTaskDependency(#{arguments}) { id } }")
+
+      assert request.(inspect_both)["data"] == %{
+               "task" => %{
+                 "projectId" => project.id,
+                 "blockers" => [
+                   %{
+                     "id" => blocker.id,
+                     "projectId" => other_project.id,
+                     "project" => %{"id" => other_project.id, "name" => "Other Project"}
+                   }
+                 ],
+                 "dependencyInputs" => [
+                   %{
+                     "dependsOnId" => blocker.id,
+                     "dependsOnProjectId" => other_project.id,
+                     "input" => "CONTROL"
+                   }
+                 ]
+               },
+               "blocker" => %{
+                 "dependents" => [
+                   %{
+                     "id" => task.id,
+                     "projectId" => project.id,
+                     "project" => %{"id" => project.id}
+                   }
+                 ]
+               }
+             }
+
+      assert %{"data" => %{"deleteTaskDependency" => %{"id" => _}}} =
+               request.("mutation { deleteTaskDependency(#{arguments}) { id } }")
+
+      assert %{"task" => %{"blockers" => []}, "blocker" => %{"dependents" => []}} =
+               request.(inspect_both)["data"]
+    end
+
+    test "answers the same for another account's task as for a missing one", ctx do
+      %{conn: conn, user: user, project: project} = ctx
+
+      other =
+        create_user(%{email: "other@example.com", username: "other", password: "password123"})
+
+      {:ok, other_project} = Accounts.Projects.insert(other.id, %{name: "Other Project"})
+      {:ok, task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Task"})
+      {:ok, foreign} = Accounts.Tasks.insert(other.id, other_project.id, %{title: "Secret"})
+
+      for field <- ["createTaskDependency", "deleteTaskDependency"] do
+        [foreign_blocker, foreign_task, missing] =
+          for {dependent, blocker} <- [
+                {task.id, foreign.id},
+                {foreign.id, task.id},
+                {task.id, Ecto.UUID.generate()}
+              ] do
+            arguments = ~s|taskId: "#{dependent}", dependsOnId: "#{blocker}"|
+
+            response =
+              conn
+              |> authenticate(user)
+              |> graphql("mutation { #{field}(#{arguments}) { id } }")
+              |> json_response(200)
+
+            assert response["data"][field] == nil
+            response["errors"]
+          end
+
+        assert foreign_blocker == missing
+        assert foreign_task == missing
+      end
+
+      assert Sacrum.Repo.all(Sacrum.Repo.Schemas.TaskDependency) == []
     end
   end
 
@@ -6280,13 +6367,16 @@ defmodule SacrumWeb.Graphql.SchemaTest do
       user: user,
       project: project
     } do
-      {:ok, other_project} = Accounts.Projects.insert(user.id, %{name: "Other Project"})
+      other_user =
+        create_user(%{email: "other@example.com", username: "other", password: "password123"})
+
+      {:ok, other_project} = Accounts.Projects.insert(other_user.id, %{name: "Other Project"})
       {:ok, task} = Accounts.Tasks.insert(user.id, project.id, %{title: "Task"})
       {:ok, old_blocker} = Accounts.Tasks.insert(user.id, project.id, %{title: "Old Blocker"})
       {:ok, new_blocker} = Accounts.Tasks.insert(user.id, project.id, %{title: "New Blocker"})
 
       {:ok, foreign_blocker} =
-        Accounts.Tasks.insert(user.id, other_project.id, %{title: "Foreign"})
+        Accounts.Tasks.insert(other_user.id, other_project.id, %{title: "Foreign"})
 
       {:ok, _} = Accounts.Tasks.add_dependency(task, old_blocker)
 
