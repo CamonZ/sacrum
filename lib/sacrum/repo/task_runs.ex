@@ -149,11 +149,7 @@ defmodule Sacrum.Repo.TaskRuns do
       else
         identity = workspace_identity(user_id, project_id, task_id) || %{}
 
-        Map.put(
-          identity,
-          :distributed_tickets,
-          Application.get_env(:sacrum, :distributed_tickets, false)
-        )
+        Map.put(identity, :distributed_tickets, distribute_new_trees?())
       end
 
     changeset =
@@ -168,6 +164,10 @@ defmodule Sacrum.Repo.TaskRuns do
     Repo.insert(changeset)
   end
 
+  @doc "The placement policy a root run created now would record."
+  @spec distribute_new_trees?() :: boolean()
+  def distribute_new_trees?, do: Application.get_env(:sacrum, :distributed_tickets, true)
+
   @doc "Check after disabling admissions on all nodes, before deploying a root-only worker."
   @spec check_placement_downgrade() :: :ok | {:error, atom()}
   def check_placement_downgrade do
@@ -180,7 +180,7 @@ defmodule Sacrum.Repo.TaskRuns do
         where: root.distributed_tickets and r.status in ^active
 
     cond do
-      Application.get_env(:sacrum, :distributed_tickets, false) ->
+      distribute_new_trees?() ->
         {:error, :distributed_admissions_enabled}
 
       Repo.exists?(distributed) ->

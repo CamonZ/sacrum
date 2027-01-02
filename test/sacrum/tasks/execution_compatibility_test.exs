@@ -149,16 +149,16 @@ defmodule Sacrum.Tasks.ExecutionCompatibilityTest do
       leaf = task(ctx, workflow(ctx, [acp()]), %{level: "task", parent_id: ticket.id})
       online(ctx, ctx.first, [@codex])
 
-      assert [%{task_id: id}] = blocking(epic, ctx.first)
-      assert id == leaf.id
-
-      distributed(fn ->
-        assert blocking(epic, ctx.first) == []
-        assert [%{task_id: ^id}] = blocking(ticket, ctx.first)
-      end)
-
-      Repo.update!(Ecto.Changeset.change(leaf, completed_at: DateTime.utc_now()))
+      id = leaf.id
       assert blocking(epic, ctx.first) == []
+      assert [%{task_id: ^id}] = blocking(ticket, ctx.first)
+
+      with_root_affinity(fn ->
+        assert [%{task_id: ^id}] = blocking(epic, ctx.first)
+
+        Repo.update!(Ecto.Changeset.change(leaf, completed_at: DateTime.utc_now()))
+        assert blocking(epic, ctx.first) == []
+      end)
     end
 
     test "a pin is never replaced by a machine that fits", ctx do
@@ -528,9 +528,9 @@ defmodule Sacrum.Tasks.ExecutionCompatibilityTest do
     )
   end
 
-  defp distributed(fun) do
+  defp with_root_affinity(fun) do
     previous = Application.fetch_env!(:sacrum, :distributed_tickets)
-    Application.put_env(:sacrum, :distributed_tickets, true)
+    Application.put_env(:sacrum, :distributed_tickets, false)
 
     try do
       fun.()

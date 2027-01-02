@@ -9,7 +9,7 @@ defmodule Sacrum.Repo.ExecutionPaths do
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{StepExecution, StepTransition, Task, TaskRun, Workflow}
   alias Sacrum.Repo.Schemas.{WorkflowStep, WorkflowTransition}
-  alias Sacrum.Repo.TaskHierarchy
+  alias Sacrum.Repo.{TaskHierarchy, TaskRuns}
   alias Sacrum.Routing.RouteMode
   alias Sacrum.TaskRuns.Status
   alias Sacrum.Tasks.ExecutionPath
@@ -203,6 +203,6 @@ defmodule Sacrum.Repo.ExecutionPaths do
         where: r.task_id == ^task.id and r.user_id == ^task.user_id and r.status in ^active,
         select: {root.distributed_tickets, e}
 
-    Repo.one(query) || {Application.get_env(:sacrum, :distributed_tickets, false), nil}
+    Repo.one(query) || {TaskRuns.distribute_new_trees?(), nil}
   end
 end

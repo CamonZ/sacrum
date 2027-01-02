@@ -1262,20 +1262,38 @@ the option was sent. No data migration or local checkout is required.
 ### Distributed tickets
 
 Deploy the additive migration and compatible Sacrum workers everywhere before
-upgrading Vertebrae. Leave `SACRUM_DISTRIBUTED_TICKETS` unset for root affinity.
-Set it to `true` and restart workers to opt new execution trees in. Each root
-records the setting at creation. Recovered trees and later children of those
-trees keep that policy across configuration changes.
+upgrading Vertebrae. `SACRUM_DISTRIBUTED_TICKETS` is read when a worker starts
+and decides the policy of execution trees created from then on.
 
-In an opted-in tree, a ticket directly under an epic uses its assigned workspace
+| Value | New trees |
+| --- | --- |
+| unset or `true` | Distributed tickets |
+| `false` or anything else, including an empty string | Root affinity |
+
+Each root records the setting at creation. Recovered trees and later children of
+those trees keep that policy and their recorded daemons across upgrades and
+configuration changes.
+
+In a distributed tree, a ticket directly under an epic uses its assigned workspace
 or the existing pin and automatic selection rules. Other children inherit their
 parent run's daemon. A conflicting assignment fails admission. No path is
 copied from another task. The root limit spans locations and each daemon's
 budget applies only to its own work. Command and cancellation payloads are
 unchanged.
 
-Before downgrade, unset the flag and restart all workers on compatible code.
-Allow in-flight admissions to finish. Run the following on each running release
+Releases before this default treated an unset variable as root affinity. Before
+upgrading from one,
+
+1. Keep `SACRUM_DISTRIBUTED_TICKETS=false` on every worker while any worker runs
+   a release without tree policy. Such a worker cannot own a ticket placed away
+   from its root.
+2. Keep it while a ticket needs unpublished local work from a sibling. Independent
+   tickets can run on different machines and no files are copied between them.
+3. Check that the migration is installed, then remove the variable or set it to
+   `true` and restart all workers. Trees that already exist stay where they are.
+
+Before downgrade, set `SACRUM_DISTRIBUTED_TICKETS=false` and restart all workers
+on compatible code. Removing the variable leaves distributed admissions on. Allow in-flight admissions to finish. Run the following on each running release
 against the shared database.
 
 ```sh
@@ -1298,11 +1316,12 @@ separate, lossy operation that a downgrade never needs. With all workers
 stopped,
 
 ```sh
-bin/sacrum eval 'Sacrum.Release.rollback(Sacrum.Repo, 20261230190053)'
+SACRUM_DISTRIBUTED_TICKETS=false bin/sacrum eval 'Sacrum.Release.rollback(Sacrum.Repo, 20261230190053)'
 ```
 
 raises and changes nothing while the check above fails, for that version and
-any earlier one. The check covers only the environment of the process running
+any earlier one. Without the variable the command itself is refused with
+`distributed_admissions_enabled`. The check covers only the environment of the process running
 it and cannot see a worker that is still admitting. `mix ecto.rollback` has no
 such guard and is for development. Once drained, rolling back past the location
 migrations keeps every older column but permanently discards

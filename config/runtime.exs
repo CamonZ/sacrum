@@ -1,6 +1,8 @@
 import Config
 
-config :sacrum, :distributed_tickets, System.get_env("SACRUM_DISTRIBUTED_TICKETS") == "true"
+config :sacrum,
+       :distributed_tickets,
+       System.get_env("SACRUM_DISTRIBUTED_TICKETS", "true") == "true"
 
 # config/runtime.exs is executed for all environments, including
 # during releases. It is executed after compilation and before the

@@ -826,6 +826,14 @@ the GUI are not exercised here. If an owner process dies, its slot is released
 while the daemon keeps working, so the location can briefly exceed its limit.
 The scenario kills an owner only when no other ticket waits for its slot.
 
+## Default ticket placement
+
+`default_ticket_placement_test.exs` removes the setting and runs a Mac epic with
+a ticket pinned to Omarchy, its nested child and two Mac siblings under one limit.
+It also replays a command after a daemon reconnect and worker restart, and keeps a
+tree created with `false` on its root through an upgrade. Tests of root affinity
+set it explicitly.
+
 ## Upgrade and downgrade rehearsal
 
 Invariant: a downgrade proceeds only when no distributed tree is active, and an
