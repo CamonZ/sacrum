@@ -492,23 +492,18 @@ It compares existing DB records against incoming maps, determines inserts/update
 Task dependencies use recursive CTEs for blocker resolution and path finding:
 
 ```elixir
-# Blocker tree
-def get_blockers(%Task{} = task) do
-  base_query = from(d in TaskDependency,
-    where: d.task_id == ^task.id,
-    select: %{id: d.depends_on_id}
-  )
+# IDs of all transitive blockers. UNION visits shared blockers once.
+defp blocker_ids_query(task_id) do
+  direct = from d in TaskDependency, where: d.task_id == ^task_id, select: %{id: d.depends_on_id}
 
-  recursive_query = from(d in TaskDependency,
+  transitive = from d in TaskDependency,
     join: b in fragment("blockers"), on: d.task_id == b.id,
     select: %{id: d.depends_on_id}
-  )
 
-  from(t in Task)
-  |> with_cte("blockers", as: ^union_all(base_query, ^recursive_query))
+  "blockers"
+  |> select([b], %{id: type(b.id, :binary_id)})
+  |> with_cte("blockers", as: ^union(direct, ^transitive))
   |> recursive_ctes(true)
-  |> join(:inner, [t], b in fragment("blockers"), on: t.id == b.id)
-  |> Repo.all()
 end
 ```
 

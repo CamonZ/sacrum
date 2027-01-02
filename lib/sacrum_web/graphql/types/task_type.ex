@@ -304,6 +304,9 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
 
   object :task_dependency_input do
     field :depends_on_id, non_null(:uuid4)
+
+    @desc "Project of the blocker. It can differ from the dependent's project."
+    field :depends_on_project_id, non_null(:uuid4)
     field :input, non_null(:dependency_input)
 
     @desc "Logical name of the artifact. Null for other inputs."
@@ -386,6 +389,7 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
       end)
     end
 
+    @desc "Blocks a task until another one completes, also one in another project of the account."
     field :create_task_dependency, :task do
       arg(:task_id, non_null(:uuid4))
       arg(:depends_on_id, non_null(:uuid4))
@@ -410,7 +414,10 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
       end)
     end
 
-    @desc "Changes what an existing dependency needs. New dependencies need the source."
+    @desc """
+    Changes what an existing dependency needs. New dependencies need the source within
+    a project and nothing (`CONTROL`) across projects.
+    """
     field :set_task_dependency_input, :task_dependency_input do
       arg(:task_id, non_null(:uuid4))
       arg(:depends_on_id, non_null(:uuid4))

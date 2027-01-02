@@ -4,7 +4,8 @@ defmodule Sacrum.Repo.DependencyInputs do
 
   A `source` dependency needs the blocker's commits or the machine that holds
   them, an `artifact` dependency needs a named artifact, and a `control`
-  dependency needs neither.
+  dependency needs neither. Commits and artifacts are looked up in the blocker's
+  project, which can differ from the dependent's.
   """
   import Ecto.Query
   alias Sacrum.Repo
@@ -16,7 +17,8 @@ defmodule Sacrum.Repo.DependencyInputs do
   @type producer :: %{daemon_id: binary() | nil, location_id: binary() | nil}
 
   @type input ::
-          {:published, blocker_id :: binary(), revisions :: [String.t(), ...]}
+          {:published, blocker_id :: binary(), project_id :: binary(),
+           revisions :: [String.t(), ...]}
           | {:local, blocker_id :: binary(), [producer(), ...]}
           | {:missing_artifact, blocker_id :: binary(), name :: String.t()}
 
@@ -44,7 +46,7 @@ defmodule Sacrum.Repo.DependencyInputs do
       from d in declared(task),
         where: d.task_id == ^task.id and d.input == :artifact,
         order_by: [d.inserted_at, d.id],
-        select: {d.depends_on_id, d.artifact_name}
+        select: {d.depends_on_id, d.depends_on_project_id, d.artifact_name}
     )
   end
 
@@ -60,7 +62,7 @@ defmodule Sacrum.Repo.DependencyInputs do
         where: d.input == :source and not is_nil(blocker.completed_at),
         group_by: blocker.id,
         order_by: [blocker.inserted_at, blocker.id],
-        select: {blocker.id, blocker.published_revisions}
+        select: {blocker.id, blocker.project_id, blocker.published_revisions}
     )
   end
 
@@ -70,11 +72,11 @@ defmodule Sacrum.Repo.DependencyInputs do
   end
 
   defp missing_artifacts(dependencies, task) do
-    for {blocker_id, name} <- dependencies,
+    for {blocker_id, project_id, name} <- dependencies,
         {:error, :not_found} <- [
           Artifacts.get_for_subject_by_logical_name(
             task.user_id,
-            task.project_id,
+            project_id,
             "task",
             blocker_id,
             name
@@ -83,9 +85,10 @@ defmodule Sacrum.Repo.DependencyInputs do
         do: {:missing_artifact, blocker_id, name}
   end
 
-  defp source({blocker_id, [_ | _] = revisions}), do: [{:published, blocker_id, revisions}]
+  defp source({blocker_id, project_id, [_ | _] = revisions}),
+    do: [{:published, blocker_id, project_id, revisions}]
 
-  defp source({blocker_id, []}) do
+  defp source({blocker_id, _project_id, []}) do
     case producers(blocker_id) do
       [] -> []
       producers -> [{:local, blocker_id, producers}]
@@ -133,7 +136,10 @@ defmodule Sacrum.Repo.DependencyInputs do
       where: e.step_type in ^Evidence.daemon_types() and e.status != "started"
   end
 
-  @doc "Published commits that unfinished dependents need, latest completed blocker first."
+  @doc """
+  Published commits of each project that unfinished dependents in any project need,
+  latest completed blocker first.
+  """
   @spec required_revisions(binary(), [binary()]) :: %{binary() => [String.t()]}
   def required_revisions(user_id, project_ids) do
     query =
@@ -142,11 +148,12 @@ defmodule Sacrum.Repo.DependencyInputs do
         on: blocker.id == d.depends_on_id,
         join: dependent in Task,
         on: dependent.id == d.task_id,
-        where: d.user_id == ^user_id and d.project_id in ^project_ids and d.input == :source,
+        where: d.user_id == ^user_id and d.input == :source,
+        where: d.depends_on_project_id in ^project_ids,
         where: not is_nil(blocker.completed_at) and is_nil(dependent.completed_at),
         where: blocker.published_revisions != ^[],
         order_by: [desc: blocker.completed_at, asc: blocker.id],
-        select: {d.project_id, blocker.published_revisions}
+        select: {d.depends_on_project_id, blocker.published_revisions}
 
     query
     |> Repo.all()

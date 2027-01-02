@@ -56,7 +56,7 @@ defmodule Sacrum.Realtime.ProjectChannelCdcContract do
   )a
 
   @task_dependency_payload_keys ~w(
-    id task_id depends_on_id project_id inserted_at updated_at
+    id task_id depends_on_id project_id depends_on_project_id inserted_at updated_at
   )a
 
   @task_dependency_event_payload_keys [:schema_version | @task_dependency_payload_keys]
@@ -313,7 +313,7 @@ defmodule Sacrum.Realtime.ProjectChannelCdcContract do
       payload_keys: @task_dependency_event_payload_keys,
       schema_version: @schema_version,
       completeness:
-        "Complete dependency edge projection for blocker/dependency views; clients add the edge without refetching."
+        "Complete dependency edge projection for blocker/dependency views; clients add the edge without refetching. An edge between projects is sent to both project channels."
     },
     %{
       event: "task_dependency_deleted",

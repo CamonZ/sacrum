@@ -237,11 +237,11 @@ describe "add_dependency/2" do
     assert {:error, :circular_dependency} = TaskDependencies.add_dependency(task_b, task_a)
   end
 
-  test "rejects cross-project dependency" do
-    task_1 = create_task(project_1, "Task 1")
-    task_2 = create_task(project_2, "Task 2")
+  test "does not find another user's task" do
+    task = create_task(project, "Task")
+    foreign_task = create_task(foreign_project, "Foreign")
 
-    assert {:error, :different_projects} = TaskDependencies.add_dependency(task_1, task_2)
+    assert {:error, :not_found} = TaskDependencies.add_dependency(task, foreign_task)
   end
 end
 ```
@@ -849,6 +849,17 @@ but `run_step`.
 `dependency_access_test.exs` compares generated sets of inputs with an oracle in preview,
 selection and admission, with and without `requireCapabilities`. The check reads snapshots
 and is repeated before each delivery, so it has no model.
+
+## Dependencies between projects
+
+`cross_project_dependencies_test.exs` runs a ticket whose blockers are in another project:
+fan-in, a lost completion signal, idle dependents, archived, deleted and reopened blockers,
+and declared inputs. `task_dependencies_test.exs` compares generated edges over three
+projects with `:digraph`. `task_dependency_concurrency_test.exs` closes a cycle through
+each entry point while the first edge is uncommitted and observes the contender waiting.
+`formal/Admission.tla` has no projects. Its guard reads blockers by task, so it covers these
+edges, but its `Notify` action also starts idle dependents, which only happens within one
+project.
 
 ## Upgrade and downgrade rehearsal
 

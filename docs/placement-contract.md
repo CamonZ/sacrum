@@ -301,9 +301,9 @@ blocker's work can then be on another machine, so the dependent also needs its i
 
 | `input` | The dependent can start on a machine when |
 | --- | --- |
-| `SOURCE` (default) | It can read every published commit of the blocker. Without published commits, it is the machine where the blocker's work was done |
+| `SOURCE` (default within a project) | It can read every published commit of the blocker. Without published commits, it is the machine where the blocker's work was done |
 | `ARTIFACT` | An artifact with the logical name `artifactName` is attached to the blocker task. Sacrum stores artifacts, so every machine can read them |
-| `CONTROL` | Always. The dependency only orders the work and no files are needed |
+| `CONTROL` (default across projects) | Always. The dependency only orders the work and no files are needed |
 
 ```graphql
 mutation {
@@ -312,6 +312,8 @@ mutation {
 }
 ```
 
+- A blocker can be in [another project](domain-model.md#dependencies-between-projects). Its
+  commits must then be readable in the blocker's project, and its artifact is looked up there.
 - Every dependency is checked on its own and one machine must satisfy all of them.
 - Dependencies of a ticket's ancestors count as well for `SOURCE`, because a ticket can be
   placed away from its epic.
@@ -331,9 +333,9 @@ unchanged. Whoever publishes the work does so explicitly.
 ### Proving access to a commit
 
 Read `project.requiredRevisions` with the daemon's access token. It lists the published
-commits that unfinished dependents need, those of the latest completed blocker first. Look
-for each one in the project's own checkout and its declared repositories, and report the
-ones that can be read there.
+commits of this project that unfinished dependents in any project need, those of the
+latest completed blocker first. Look for each one in the project's own checkout and its
+declared repositories, and report the ones that can be read there.
 
 ```json
 {

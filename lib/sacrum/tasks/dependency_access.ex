@@ -9,14 +9,13 @@ defmodule Sacrum.Tasks.DependencyAccess do
   alias Sacrum.Repo.{DependencyInputs, ProjectLocations}
   alias Sacrum.Repo.Schemas.Daemon
 
-  @spec missing([DependencyInputs.input()], binary(), Daemon.t(), DateTime.t()) :: [String.t()]
-  def missing(inputs, project_id, daemon, now),
-    do: Enum.flat_map(inputs, &describe(&1, project_id, daemon, now))
+  @spec missing([DependencyInputs.input()], Daemon.t(), DateTime.t()) :: [String.t()]
+  def missing(inputs, daemon, now), do: Enum.flat_map(inputs, &describe(&1, daemon, now))
 
-  defp describe({:missing_artifact, blocker_id, name}, _project_id, _daemon, _now),
+  defp describe({:missing_artifact, blocker_id, name}, _daemon, _now),
     do: ["task:#{blocker_id} artifact:#{name} (missing)"]
 
-  defp describe({:local, blocker_id, producers}, _project_id, daemon, _now) do
+  defp describe({:local, blocker_id, producers}, daemon, _now) do
     if Enum.all?(producers, &at?(&1, daemon)) do
       []
     else
@@ -25,7 +24,7 @@ defmodule Sacrum.Tasks.DependencyAccess do
     end
   end
 
-  defp describe({:published, blocker_id, revisions}, project_id, daemon, now) do
+  defp describe({:published, blocker_id, project_id, revisions}, daemon, now) do
     evidence = (DaemonConnectionRegistry.metrics(daemon.id) || %{})[:revisions]
 
     # Daemons that cannot report commits still prove the one they have checked out.
