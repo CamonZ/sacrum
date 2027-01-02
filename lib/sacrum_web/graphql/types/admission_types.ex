@@ -39,7 +39,10 @@ defmodule SacrumWeb.Graphql.Types.AdmissionTypes do
     @desc "Steps the location cannot launch. Empty unless the code is missing_execution_profile."
     field :blocking_steps, non_null(list_of(non_null(:blocking_step)))
 
-    @desc "Repositories and capabilities the location lacks. Empty unless the code is placement_policy_unmet."
+    @desc """
+    Repositories and capabilities the location lacks, or dependency inputs it cannot access.
+    Empty unless the code is placement_policy_unmet or dependency_inputs_unavailable.
+    """
     field :unmet, non_null(list_of(non_null(:string)))
 
     field :next_action, non_null(:string),

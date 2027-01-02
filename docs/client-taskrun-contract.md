@@ -1088,8 +1088,8 @@ budget blocks new work but never revokes a held reservation. Dispatch checks
 again. If the reservations no longer fit, the run stays active without an
 execution and the recovery scan retries it. Once the execution is committed, a
 failed readiness check during delivery still fails the run, as for capabilities.
-The exceptions are `missing_execution_profile` and `placement_policy_unmet`, which
-keep the execution `started` and send it once the machine qualifies.
+The exceptions are `missing_execution_profile`, `placement_policy_unmet` and
+`dependency_inputs_unavailable`, which keep the execution `started` and send it once the machine qualifies.
 
 Waiting requests are granted in order when they fit, so smaller requests can
 overtake a large one and there is no bound on its wait. Reservations live in
@@ -1111,7 +1111,8 @@ assigned workspace owner is the only row, and a pin excludes other locations. A
 location excluded by `requireLocations` alone is not listed. See
 `Project.availability` for those. Reasons are `daemon_unavailable`,
 `checkout_not_ready`, `location_offline`, `location_draining`,
-`missing_capability`, `placement_policy_unmet`, `missing_execution_profile`, `location_degraded`,
+`missing_capability`, `placement_policy_unmet`, `dependency_inputs_unavailable`,
+`missing_execution_profile`, `location_degraded`,
 `location_saturated`,
 `resources_unknown` (no report in 90 seconds) and `insufficient_resources`.
 `unmet` names the requirements or resources involved. The query reserves nothing.
@@ -1148,7 +1149,7 @@ execution pool has no diagnosis.
 | --- | --- | --- |
 | `DEPENDENCY` | `blocked` | When the blockers complete |
 | `OWNER_CONFLICT` | `child_daemon_conflict`, `pinned_location_conflict`, `workspace_locked`, `workspace_required`, `daemon_not_enrolled`, `daemon_not_found` | When an assignment, pin or enrollment changes, or on `runWorkflow` |
-| `MISSING_EVIDENCE` | `checkout_not_ready`, `resources_unknown`, `missing_capability`, `placement_policy_unmet`, `missing_execution_profile` | Every recovery scan |
+| `MISSING_EVIDENCE` | `checkout_not_ready`, `resources_unknown`, `missing_capability`, `placement_policy_unmet`, `dependency_inputs_unavailable`, `missing_execution_profile` | Every recovery scan |
 | `HEALTH` | `daemon_unavailable`, `location_offline`, `location_draining`, `location_degraded` | Every recovery scan |
 | `CAPACITY` | `location_saturated`, `insufficient_resources` | Every recovery scan |
 | `INTERNAL` | Anything else | Every recovery scan |
@@ -1158,8 +1159,8 @@ display text. The assigned location comes from the task's workspace and the
 expected one from the run's tree. A null expected daemon means any eligible
 location will do, limited to the pin when there is one. `DEPENDENCY` names the
 incomplete direct blockers and leaves the locations null, because placement has
-not been checked. `unmet` lists what
-`placement_policy_unmet` found missing. For the other `MISSING_EVIDENCE` and
+not been checked. `unmet` lists what `placement_policy_unmet` or
+[`dependency_inputs_unavailable`](placement-contract.md#dependency-inputs) found missing. For the other `MISSING_EVIDENCE` and
 `CAPACITY` codes, read `placementDecisions`.
 
 Repeating a check with the same result changes neither the run nor `recordedAt`
@@ -1283,15 +1284,24 @@ copied from another task. The root limit spans locations and each daemon's
 budget applies only to its own work. Command and cancellation payloads are
 unchanged.
 
+A ticket that depends on another one starts only where it can access that work. Without
+published commits this is the machine that did it. See
+[Dependency inputs](placement-contract.md#dependency-inputs).
+
 Releases before this default treated an unset variable as root affinity. Before
 upgrading from one,
 
 1. Keep `SACRUM_DISTRIBUTED_TICKETS=false` on every worker while any worker runs
    a release without tree policy. Such a worker cannot own a ticket placed away
    from its root.
-2. Keep it while a ticket needs unpublished local work from a sibling. Independent
-   tickets can run on different machines and no files are copied between them.
-3. Check that the migration is installed, then remove the variable or set it to
+2. Keep it until every worker runs a release with dependency inputs. An earlier one
+   starts a dependent on any machine, without the unpublished work it needs.
+3. Run `dependent_ticket_placement_test.exs`, `default_ticket_placement_test.exs` and
+   `scripts/rehearse` on the release, and the Vertebrae fleet validation with the clients
+   you deploy. Do not enable the default if any of them fails.
+4. Review tickets that depend on each other across machines. Declare dependencies that
+   only order work as `CONTROL`. Older daemons prove only the commit they have checked out.
+5. Check that the migration is installed, then remove the variable or set it to
    `true` and restart all workers. Trees that already exist stay where they are.
 
 Before downgrade, set `SACRUM_DISTRIBUTED_TICKETS=false` and restart all workers

@@ -54,10 +54,19 @@ defmodule Sacrum.Repo.TaskHierarchy do
 
   defp would_create_cycle?(task_id, parent_id, project_id) do
     # Walk from the proposed parent toward the root, looking for the task.
+    parent_id
+    |> ancestor_ids_query(project_id)
+    |> where([a], a.id == type(^task_id, :binary_id))
+    |> Repo.exists?()
+  end
+
+  @doc "Selects the IDs of a task and its ancestors."
+  @spec ancestor_ids_query(Ecto.UUID.t(), Ecto.UUID.t()) :: Ecto.Query.t()
+  def ancestor_ids_query(task_id, project_id) do
     # UNION deduplicates visited rows, so even an existing cycle terminates.
     base =
       from(t in Task,
-        where: t.id == ^parent_id and t.project_id == ^project_id,
+        where: t.id == ^task_id and t.project_id == ^project_id,
         select: %{id: t.id, parent_id: t.parent_id}
       )
 
@@ -70,12 +79,11 @@ defmodule Sacrum.Repo.TaskHierarchy do
       )
 
     ancestors = union(base, ^recurse)
-    query = from(a in "task_ancestors", where: a.id == type(^task_id, :binary_id))
 
-    query
+    "task_ancestors"
+    |> select([a], %{id: type(a.id, :binary_id)})
     |> with_cte("task_ancestors", as: ^ancestors)
     |> recursive_ctes(true)
-    |> Repo.exists?()
   end
 
   @spec get_parent(Task.t()) :: {:ok, Task.t()} | {:error, :not_found}

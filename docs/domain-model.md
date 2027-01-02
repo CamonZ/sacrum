@@ -288,6 +288,8 @@ verbatim. The daemon owns enforcement. See [LLM MCP Config](llm-mcp-config.md).
 | `updateTask` | `id!`, `title`, `description`, `level`, `priority`, `tags`, `rejection_reason`, `started_at`, `completed_at`, `parent_id`, `depends_on_ids`, `sections` | `:task` |
 | `deleteTask` | `id!`, `cascade` (default: true) | `:task` |
 | `createTaskDependency` | `task_id!`, `depends_on_id!` | `:task` |
+| `setTaskDependencyInput` | `task_id!`, `depends_on_id!`, `input!`, `artifact_name` | `:task_dependency_input` (see [Dependency inputs](placement-contract.md#dependency-inputs)) |
+| `setTaskPublishedRevisions` | `task_id!`, `revisions!` | `:task` |
 | `deleteTaskDependency` | `task_id!`, `depends_on_id!` | `:task` |
 | `assignWorkflow` | `task_id!`, `workflow_id!` | `:task` |
 | `unassignWorkflow` | `task_id!` | `:task` |

@@ -72,6 +72,17 @@ defmodule Sacrum.Peers do
     %{peer | channel: channel, sequence: sequence}
   end
 
+  @doc "Reports the commits a daemon can read in a project's checkouts."
+  @spec report_revisions(%Daemon{}, binary(), [String.t()], pos_integer()) :: %Daemon{}
+  def report_revisions(%Daemon{} = peer, project_id, revisions, ttl \\ 90) do
+    entries = for revision <- revisions, do: %{"project_id" => project_id, "revision" => revision}
+    evidence = %{"version" => 1, "ttl_seconds" => ttl, "entries" => entries}
+
+    assert_reply push(peer.channel, "heartbeat", %{"revisions" => evidence}), :ok, reply
+    assert reply.revisions_version == 1
+    peer
+  end
+
   @doc "Creates an account client for a project without joining its channel."
   @spec observer(map(), binary()) :: %Observer{}
   def observer(user, project_id) do

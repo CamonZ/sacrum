@@ -840,6 +840,12 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
     defp schedule_task_error(_, _, {:placement_policy_unmet, unmet}),
       do: {:error, "No location meets the placement policy: #{Enum.join(unmet, ", ")}"}
 
+    defp schedule_task_error(_, _, {:dependency_inputs_unavailable, missing}) do
+      {:error,
+       "Work of a dependency is not available: #{Enum.join(missing, ", ")}. " <>
+         AdmissionReason.next_action("dependency_inputs_unavailable")}
+    end
+
     defp schedule_task_error(_operation, _task_id, :blocked),
       do: {:error, "Task has incomplete blockers"}
 

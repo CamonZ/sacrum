@@ -90,6 +90,10 @@ harness pairs the daemon can launch, described in the
 [placement contract](placement-contract.md#inference-evidence). Daemons that
 send it only receive inference steps it covers.
 
+`revisions` is optional and follows the same rules. It lists commits the daemon can
+read in a project's checkouts. See the
+[placement contract](placement-contract.md#proving-access-to-a-commit).
+
 The server rejects payloads over 32 KiB, payloads with more than 64 top-level
 keys, strings over 256 characters, and capability groups over 32 entries.
 Unknown top-level fields are ignored. Raw reports, credentials, token hashes,

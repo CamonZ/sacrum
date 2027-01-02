@@ -47,6 +47,10 @@ defmodule Sacrum.TaskRuns.Evidence do
           artifacts: field([ArtifactRevision.t()])
         }
 
+  @doc "Step types that a daemon runs."
+  @spec daemon_types() :: [atom()]
+  def daemon_types, do: @daemon_types
+
   @spec build(StepExecution.t(), [ArtifactRevision.t()]) :: t()
   def build(%StepExecution{step_type: type} = execution, artifacts) do
     {config, config_redacted?} = execution.config |> json() |> Redaction.redact()

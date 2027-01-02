@@ -6,6 +6,7 @@ defmodule Sacrum.Repo.Schemas.Task do
   alias Sacrum.Repo.Schemas.TaskDependency
   alias Sacrum.Repo.Schemas.TaskSection
   alias Sacrum.Repo.Schemas.TaskWorkspace
+  alias Sacrum.RevisionEvidence
   alias Sacrum.Tasks.Resources
 
   @type t :: %__MODULE__{}
@@ -14,6 +15,7 @@ defmodule Sacrum.Repo.Schemas.Task do
 
   @valid_levels ["epic", "ticket", "task"]
   @valid_priorities ["low", "medium", "high", "critical"]
+  @max_published_revisions 32
   @project_scope_constraint "tasks_project_scope_fkey"
   @parent_scope_constraint "tasks_parent_scope_fkey"
   @parent_scope_error "parent task must belong to the same project and user"
@@ -63,6 +65,7 @@ defmodule Sacrum.Repo.Schemas.Task do
     field :pinned_location_id, :binary_id
     field :placement_requirements, {:array, :string}, default: []
     embeds_one :placement_additions, PlacementPolicy, on_replace: :delete
+    field :published_revisions, {:array, :string}, default: []
     field :workspace_daemon_id, :binary_id, read_after_writes: true
     embeds_one :workspace, TaskWorkspace, on_replace: :delete
     field :archived, :boolean, default: false
@@ -155,6 +158,19 @@ defmodule Sacrum.Repo.Schemas.Task do
       name: @parent_scope_constraint,
       message: @parent_scope_error
     )
+  end
+
+  @doc "Replaces the commits that other machines can obtain the task's work from."
+  @spec publication_changeset(t(), [String.t()]) :: Ecto.Changeset.t()
+  def publication_changeset(task, revisions) do
+    task
+    |> change(published_revisions: Enum.uniq(revisions))
+    |> validate_length(:published_revisions, max: @max_published_revisions)
+    |> validate_change(:published_revisions, fn field, revisions ->
+      if Enum.all?(revisions, &RevisionEvidence.revision?/1),
+        do: [],
+        else: [{field, "must contain full lowercase commit IDs"}]
+    end)
   end
 
   @spec assign_workflow_changeset(t(), Ecto.UUID.t() | nil, Ecto.UUID.t() | nil) ::

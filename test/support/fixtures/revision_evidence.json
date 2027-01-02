@@ -1,0 +1,214 @@
+[
+  {
+    "name": "commits readable in a project",
+    "report": {
+      "version": 1,
+      "revisions": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {
+            "project_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9b01",
+            "revision": "0123456789abcdef0123456789abcdef01234567"
+          },
+          {
+            "project_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9b01",
+            "revision": "abababababababababababababababababababababababababababababababab"
+          }
+        ]
+      }
+    },
+    "age_seconds": 0,
+    "problems": {
+      "0123456789abcdef0123456789abcdef01234567": null,
+      "abababababababababababababababababababababababababababababababab": null,
+      "ffffffffffffffffffffffffffffffffffffffff": "missing"
+    }
+  },
+  {
+    "name": "expired",
+    "report": {
+      "version": 1,
+      "revisions": {
+        "version": 1,
+        "ttl_seconds": 30,
+        "entries": [
+          {
+            "project_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9b01",
+            "revision": "0123456789abcdef0123456789abcdef01234567"
+          }
+        ]
+      }
+    },
+    "age_seconds": 30,
+    "problems": {
+      "0123456789abcdef0123456789abcdef01234567": "stale"
+    }
+  },
+  {
+    "name": "nothing readable",
+    "report": {
+      "version": 1,
+      "revisions": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": []
+      }
+    },
+    "age_seconds": 0,
+    "problems": {
+      "0123456789abcdef0123456789abcdef01234567": "missing"
+    }
+  },
+  {
+    "name": "daemon without this report",
+    "report": {
+      "version": 1,
+      "os": "linux"
+    },
+    "age_seconds": 0,
+    "problems": {
+      "0123456789abcdef0123456789abcdef01234567": "not reported"
+    }
+  },
+  {
+    "name": "unknown project",
+    "report": {
+      "version": 1,
+      "revisions": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {
+            "project_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9aff",
+            "revision": "0123456789abcdef0123456789abcdef01234567"
+          }
+        ]
+      }
+    },
+    "reason": "unknown_project"
+  },
+  {
+    "name": "abbreviated commit",
+    "report": {
+      "version": 1,
+      "revisions": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {
+            "project_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9b01",
+            "revision": "0123456789ab"
+          }
+        ]
+      }
+    },
+    "reason": "invalid_report"
+  },
+  {
+    "name": "branch name",
+    "report": {
+      "version": 1,
+      "revisions": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {
+            "project_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9b01",
+            "revision": "main"
+          }
+        ]
+      }
+    },
+    "reason": "invalid_report"
+  },
+  {
+    "name": "missing project",
+    "report": {
+      "version": 1,
+      "revisions": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {
+            "revision": "0123456789abcdef0123456789abcdef01234567"
+          }
+        ]
+      }
+    },
+    "reason": "invalid_report"
+  },
+  {
+    "name": "local path",
+    "report": {
+      "version": 1,
+      "revisions": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {
+            "project_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9b01",
+            "revision": "0123456789abcdef0123456789abcdef01234567",
+            "path": "/Users/me/code"
+          }
+        ]
+      }
+    },
+    "reason": "invalid_report"
+  },
+  {
+    "name": "repeated entry",
+    "report": {
+      "version": 1,
+      "revisions": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {
+            "project_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9b01",
+            "revision": "0123456789abcdef0123456789abcdef01234567"
+          },
+          {
+            "project_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9b01",
+            "revision": "0123456789abcdef0123456789abcdef01234567"
+          }
+        ]
+      }
+    },
+    "reason": "invalid_report"
+  },
+  {
+    "name": "unsupported version",
+    "report": {
+      "version": 1,
+      "revisions": {
+        "version": 2,
+        "ttl_seconds": 90,
+        "entries": [
+          {
+            "project_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9b01",
+            "revision": "0123456789abcdef0123456789abcdef01234567"
+          }
+        ]
+      }
+    },
+    "reason": "invalid_report"
+  },
+  {
+    "name": "lifetime too long",
+    "report": {
+      "version": 1,
+      "revisions": {
+        "version": 1,
+        "ttl_seconds": 301,
+        "entries": [
+          {
+            "project_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9b01",
+            "revision": "0123456789abcdef0123456789abcdef01234567"
+          }
+        ]
+      }
+    },
+    "reason": "invalid_report"
+  }
+]

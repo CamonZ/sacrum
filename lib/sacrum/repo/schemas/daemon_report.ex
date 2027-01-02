@@ -10,7 +10,7 @@ defmodule Sacrum.Repo.Schemas.DaemonReport do
   use Ecto.Schema
 
   import Ecto.Changeset
-  alias Sacrum.{CapabilityEvidence, InferenceEvidence}
+  alias Sacrum.{CapabilityEvidence, InferenceEvidence, RevisionEvidence}
 
   @max_payload_bytes 32_768
   @max_string_length 256
@@ -19,7 +19,7 @@ defmodule Sacrum.Repo.Schemas.DaemonReport do
   @supported_versions [0, 1]
   @resources_version 1
   @max_amount 9_007_199_254_740_991
-  @fields ~w(version daemon_id daemon_version os architecture host started_at capabilities resources evidence inference)a
+  @fields ~w(version daemon_id daemon_version os architecture host started_at capabilities resources evidence inference revisions)a
   @string_fields ~w(daemon_version os architecture host)a
 
   defguardp is_amount(value) when is_integer(value) and value in 0..@max_amount
@@ -38,6 +38,7 @@ defmodule Sacrum.Repo.Schemas.DaemonReport do
     field :resources, :map
     field :evidence, :map
     field :inference, :map
+    field :revisions, :map
   end
 
   @type t :: %__MODULE__{}
@@ -53,6 +54,7 @@ defmodule Sacrum.Repo.Schemas.DaemonReport do
           required(:capabilities) => map() | nil,
           optional(:evidence) => CapabilityEvidence.t(),
           optional(:inference) => InferenceEvidence.t(),
+          optional(:revisions) => RevisionEvidence.t(),
           optional(:connection_status) => String.t(),
           optional(:health) => String.t(),
           optional(:health_reason) => String.t() | nil
@@ -84,6 +86,7 @@ defmodule Sacrum.Repo.Schemas.DaemonReport do
     |> normalize_with(:resources, &normalize_resources/1)
     |> normalize_with(:evidence, &CapabilityEvidence.parse/1)
     |> normalize_with(:inference, &InferenceEvidence.parse/1)
+    |> normalize_with(:revisions, &RevisionEvidence.parse/1)
   end
 
   @doc "Merges a report into the previous live metrics without retaining raw input."
@@ -110,6 +113,11 @@ defmodule Sacrum.Repo.Schemas.DaemonReport do
     fields =
       if report.inference,
         do: Map.put(fields, :inference, InferenceEvidence.receive(report.inference, now)),
+        else: fields
+
+    fields =
+      if report.revisions,
+        do: Map.put(fields, :revisions, RevisionEvidence.receive(report.revisions, now)),
         else: fields
 
     metrics

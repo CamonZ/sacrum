@@ -9,6 +9,7 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
   require Logger
 
   alias Sacrum.Accounts
+  alias Sacrum.Accounts.DependencyInputs
   alias Sacrum.Orchestrator.TaskRegistry
   alias Sacrum.Repo.Schemas.PlacementPolicy
   alias Sacrum.Repo.Schemas.Project
@@ -76,6 +77,18 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
           end
         )
       )
+    end
+
+    @desc "Commits that other machines can obtain this task's work from. A new run clears them."
+    field :published_revisions, non_null(list_of(non_null(:string)))
+
+    @desc "What this task needs from each of its direct blockers."
+    field :dependency_inputs, non_null(list_of(non_null(:task_dependency_input))) do
+      resolve(fn task, _, %{context: %{current_user: user}} ->
+        batch({DependencyInputs, :by_task, user.id}, task.id, fn results ->
+          {:ok, Map.get(results, task.id, [])}
+        end)
+      end)
     end
 
     field :workspace, :task_workspace do
@@ -280,6 +293,23 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
     end
   end
 
+  enum :dependency_input do
+    value(:source,
+      description: "The blocker's commits, or the machine that holds its unpublished work."
+    )
+
+    value(:control, description: "Nothing. The dependency only orders the work.")
+    value(:artifact, description: "A named artifact attached to the blocker.")
+  end
+
+  object :task_dependency_input do
+    field :depends_on_id, non_null(:uuid4)
+    field :input, non_null(:dependency_input)
+
+    @desc "Logical name of the artifact. Null for other inputs."
+    field :artifact_name, :string
+  end
+
   object :placement_decision do
     field :daemon_id, non_null(:uuid4), resolve: fn row, _, _ -> {:ok, row.daemon.id} end
     field :location_id, :uuid4, resolve: fn row, _, _ -> {:ok, row.daemon.location_id} end
@@ -377,6 +407,32 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
              {:ok, dep_task} <- Accounts.Tasks.find(user.id, dep_id) do
           TaskDependencies.remove_dependency(task, dep_task)
         end
+      end)
+    end
+
+    @desc "Changes what an existing dependency needs. New dependencies need the source."
+    field :set_task_dependency_input, :task_dependency_input do
+      arg(:task_id, non_null(:uuid4))
+      arg(:depends_on_id, non_null(:uuid4))
+      arg(:input, non_null(:dependency_input))
+      arg(:artifact_name, :string)
+
+      resolve(fn args, %{context: %{current_user: user}} ->
+        attrs = Map.take(args, [:input, :artifact_name])
+        DependencyInputs.put_input(user.id, args.task_id, args.depends_on_id, attrs)
+      end)
+    end
+
+    @desc """
+    Replaces the commits that contain the task's work and can be fetched from its
+    repositories. An empty list withdraws them. Nothing is pushed.
+    """
+    field :set_task_published_revisions, :task do
+      arg(:task_id, non_null(:uuid4))
+      arg(:revisions, non_null(list_of(non_null(:string))))
+
+      resolve(fn args, %{context: %{current_user: user}} ->
+        DependencyInputs.publish(user.id, args.task_id, args.revisions)
       end)
     end
 

@@ -19,7 +19,7 @@ defmodule SacrumWeb.DaemonChannel do
   use Phoenix.Channel
 
   alias Sacrum.Accounts.{CheckoutInventories, ProjectLocations, Projects, WorkspaceReads}
-  alias Sacrum.{CapabilityEvidence, DaemonHealth, InferenceEvidence}
+  alias Sacrum.{CapabilityEvidence, DaemonHealth, InferenceEvidence, RevisionEvidence}
   alias Sacrum.Orchestrator.ExecutionPool
   alias Sacrum.Realtime.CommandBroadcaster
   alias Sacrum.Repo.Daemons, as: DaemonsRepo
@@ -330,13 +330,21 @@ defmodule SacrumWeb.DaemonChannel do
         do: Map.put(reply, :evidence_version, CapabilityEvidence.version()),
         else: reply
 
-    if payload["inference"],
-      do: Map.put(reply, :inference_version, InferenceEvidence.version()),
+    reply =
+      if payload["inference"],
+        do: Map.put(reply, :inference_version, InferenceEvidence.version()),
+        else: reply
+
+    if payload["revisions"],
+      do: Map.put(reply, :revisions_version, RevisionEvidence.version()),
       else: reply
   end
 
   defp owned_evidence(report, user_id) do
-    case Projects.unknown_ids(user_id, CapabilityEvidence.project_ids(report.evidence)) do
+    project_ids =
+      Enum.flat_map([report.evidence, report.revisions], &CapabilityEvidence.project_ids/1)
+
+    case Projects.unknown_ids(user_id, Enum.uniq(project_ids)) do
       [] -> :ok
       ids -> {:error, {:unknown_projects, ids}}
     end
