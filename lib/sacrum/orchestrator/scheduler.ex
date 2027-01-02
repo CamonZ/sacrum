@@ -14,7 +14,7 @@ defmodule Sacrum.Orchestrator.Scheduler do
 
   alias Sacrum.Orchestrator.Routing.WaitChildren
   alias Sacrum.Orchestrator.{TaskOrchestrator, TaskRegistry}
-  alias Sacrum.Orchestrator.TaskRuns.{Lookup, Root}
+  alias Sacrum.Orchestrator.TaskRuns.{Admission, Lookup, Root}
   alias Sacrum.Repo
   alias Sacrum.Repo.Schemas.{Task, TaskRun}
   alias Sacrum.Repo.{TaskDependencies, TaskHierarchy}
@@ -48,16 +48,13 @@ defmodule Sacrum.Orchestrator.Scheduler do
         from r in TaskRun,
           left_join: e in assoc(r, :latest_step_execution),
           where: r.status in [:queued, :executing],
-          select: {map(r, [:id, :task_id, :latest_step_execution_id, :status]), e.id, e.status}
+          select: {r, e.id, e.status}
 
       orphaned = active |> Repo.all() |> Enum.flat_map(&reconcile_owner/1)
 
       first_visits = for r <- orphaned, is_nil(r.latest_step_execution_id), do: r.task_id
-      blocked = MapSet.new(TaskDependencies.incomplete_direct_blocker_task_ids(first_visits))
-
-      for run <- orphaned, not MapSet.member?(blocked, run.task_id) do
-        schedule_task_run(run.task_id, run.id)
-      end
+      blockers = TaskDependencies.incomplete_direct_blockers(first_visits)
+      Enum.each(orphaned, &recover_run(&1, blockers[&1.task_id]))
     end
 
     if Application.get_env(:sacrum, :scheduler_recovery_enabled, true) do
@@ -71,6 +68,12 @@ defmodule Sacrum.Orchestrator.Scheduler do
     Logger.warning("[Scheduler] Unexpected message #{inspect(message)}")
     {:noreply, state}
   end
+
+  defp recover_run(run, nil) do
+    if Admission.recheck?(run), do: schedule_task_run(run.task_id, run.id)
+  end
+
+  defp recover_run(run, blocker_ids), do: Admission.record(run, {:blocked, blocker_ids})
 
   # A result can commit and lose its PubSub signal while the FSM is still
   # alive. The same execution-ID check handles a delayed or repeated signal.
@@ -120,8 +123,7 @@ defmodule Sacrum.Orchestrator.Scheduler do
          :ok <- validate_no_active_fsm(task_id),
          {:ok, task_run} <- Lookup.fetch(task_run_id),
          :ok <- Lookup.validate_task(task_run, task_record),
-         :ok <- Root.validate_dependencies(task_run),
-         :ok <- validate_existing_run_placement(task_record, task_run),
+         :ok <- validate_admission(task_record, task_run),
          {:ok, task_run} <- TaskRunStatus.validate_dispatchable(task_run) do
       Logger.info(
         "[Scheduler] Starting existing TaskRun task_id=#{task_id}, task_run_id=#{task_run.id}"
@@ -129,10 +131,24 @@ defmodule Sacrum.Orchestrator.Scheduler do
 
       start_orchestrator(task_id, task_record.user_id, task_run.id)
     else
+      {:error, {:not_admitted, reason}} ->
+        {:error, reason}
+
       {:error, reason} = err ->
         Logger.error("[Scheduler] schedule_task_run failed: #{inspect(reason)}")
         err
     end
+  end
+
+  # Admission records and logs its own failures.
+  defp validate_admission(task, task_run) do
+    check = fn ->
+      with :ok <- Root.validate_dependencies(task_run),
+           do: validate_existing_run_placement(task, task_run)
+    end
+
+    with {:error, reason} <- Admission.attempt(task_run, check),
+         do: {:error, {:not_admitted, reason}}
   end
 
   @spec validate_existing_run_placement(Task.t(), TaskRun.t()) :: :ok | {:error, term()}

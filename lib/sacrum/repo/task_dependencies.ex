@@ -79,20 +79,28 @@ defmodule Sacrum.Repo.TaskDependencies do
   end
 
   @spec incomplete_direct_blocker_task_ids([String.t()]) :: [String.t()]
-  def incomplete_direct_blocker_task_ids([]), do: []
+  def incomplete_direct_blocker_task_ids(task_ids) when is_list(task_ids),
+    do: task_ids |> incomplete_direct_blockers() |> Map.keys()
 
-  def incomplete_direct_blocker_task_ids(task_ids) when is_list(task_ids) do
+  @doc "Maps each blocked task to its incomplete direct blockers, oldest first."
+  @spec incomplete_direct_blockers([String.t()]) :: %{String.t() => [String.t()]}
+  def incomplete_direct_blockers([]), do: %{}
+
+  def incomplete_direct_blockers(task_ids) when is_list(task_ids) do
     task_ids = Enum.uniq(task_ids)
 
-    Repo.all(
-      from(d in TaskDependency,
-        join: dep in Task,
-        on: dep.id == d.depends_on_id,
-        where: d.task_id in ^task_ids and is_nil(dep.completed_at),
-        select: d.task_id,
-        distinct: true
+    blockers =
+      Repo.all(
+        from(d in TaskDependency,
+          join: dep in Task,
+          on: dep.id == d.depends_on_id,
+          where: d.task_id in ^task_ids and is_nil(dep.completed_at),
+          order_by: [dep.inserted_at, dep.id],
+          select: {d.task_id, dep.id}
+        )
       )
-    )
+
+    Enum.group_by(blockers, &elem(&1, 0), &elem(&1, 1))
   end
 
   @spec get_blockers(Task.t()) :: [Task.t()]
