@@ -1,0 +1,709 @@
+[
+  {
+    "name": "nothing reported",
+    "steps": [],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "version 1 says nothing about repositories",
+    "steps": [
+      {
+        "snapshot": {"version": 1, "sequence": 1, "complete": true, "checkouts": []},
+        "accepted": null,
+        "reason": null
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "complete checkout",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            },
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02",
+              "origin": "https://example.com/team/trade_gateway",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": ["0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01", "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02"],
+        "reason": null
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "PRESENT", "readiness": "READY", "revision": "0123456789abcdef0123456789abcdef01234567"},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "PRESENT", "readiness": "READY", "revision": "0123456789abcdef0123456789abcdef01234567"}
+    }
+  },
+  {
+    "name": "complete inventory proves a missing sibling",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": ["0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01"],
+        "reason": null
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "PRESENT", "readiness": "READY", "revision": "0123456789abcdef0123456789abcdef01234567"},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "ABSENT", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "partial inventory leaves the sibling unknown",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": false,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": ["0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01"],
+        "reason": null
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "PRESENT", "readiness": "READY", "revision": "0123456789abcdef0123456789abcdef01234567"},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "partial inventory adds to a complete one",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": ["0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01"],
+        "reason": null
+      },
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 2,
+          "complete": false,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02",
+              "origin": "https://example.com/team/trade_gateway",
+              "ready": false,
+              "revision": null
+            }
+          ]
+        },
+        "accepted": ["0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01", "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02"],
+        "reason": null
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "PRESENT", "readiness": "READY", "revision": "0123456789abcdef0123456789abcdef01234567"},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "PRESENT", "readiness": "NOT_READY", "revision": null}
+    }
+  },
+  {
+    "name": "complete inventory removes a checkout",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            },
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02",
+              "origin": "https://example.com/team/trade_gateway",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": ["0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01", "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02"],
+        "reason": null
+      },
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 2,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": ["0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01"],
+        "reason": null
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "PRESENT", "readiness": "READY", "revision": "0123456789abcdef0123456789abcdef01234567"},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "ABSENT", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "undecided checkout",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": false,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": null,
+              "revision": null
+            }
+          ]
+        },
+        "accepted": ["0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01"],
+        "reason": null
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "PRESENT", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "expired readiness is stale and expired absence is unknown",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 60,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": ["0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01"],
+        "reason": null
+      }
+    ],
+    "age_seconds": 60,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "PRESENT", "readiness": "STALE", "revision": "0123456789abcdef0123456789abcdef01234567"},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "replay does not extend freshness",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": ["0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01"],
+        "reason": null
+      },
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": ["0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01"],
+        "reason": null
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "PRESENT", "readiness": "READY", "revision": "0123456789abcdef0123456789abcdef01234567"},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "ABSENT", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "delayed snapshot",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 2,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": ["0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01"],
+        "reason": null
+      },
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02",
+              "origin": "https://example.com/team/trade_gateway",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": null,
+        "reason": "stale_report"
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "PRESENT", "readiness": "READY", "revision": "0123456789abcdef0123456789abcdef01234567"},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "ABSENT", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "wrong origin",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "https://example.com/team/trade_gateway",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": null,
+        "reason": "unknown_repository"
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "undeclared or foreign repository",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            },
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9aff",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": null,
+        "reason": "unknown_repository"
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "credential in an origin",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "https://user:hunter2@example.com/team/market_processor",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": null,
+        "reason": "invalid_origin"
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "absolute path as an origin",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "/Users/me/market_processor",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            }
+          ]
+        },
+        "accepted": null,
+        "reason": "invalid_origin"
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "local path field",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567",
+              "path": "/Users/me/market_processor"
+            }
+          ]
+        },
+        "accepted": null,
+        "reason": "invalid_report"
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "probe command field",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [],
+          "command": "git status"
+        },
+        "accepted": null,
+        "reason": "invalid_report"
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "same repository twice",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456789abcdef0123456789abcdef01234567"
+            },
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": false,
+              "revision": null
+            }
+          ]
+        },
+        "accepted": null,
+        "reason": "invalid_report"
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "ready without a revision",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": null
+            }
+          ]
+        },
+        "accepted": null,
+        "reason": "invalid_report"
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "abbreviated revision",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": [
+            {
+              "repository_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01",
+              "origin": "git@example.com:team/market_processor.git",
+              "ready": true,
+              "revision": "0123456"
+            }
+          ]
+        },
+        "accepted": null,
+        "reason": "invalid_report"
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "expiry beyond five minutes",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 2,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 301,
+          "checkouts": [],
+          "repositories": []
+        },
+        "accepted": null,
+        "reason": "invalid_report"
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "version 1 with version 2 fields",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 1,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": []
+        },
+        "accepted": null,
+        "reason": "invalid_report"
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  },
+  {
+    "name": "unsupported version",
+    "steps": [
+      {
+        "snapshot": {
+          "version": 3,
+          "sequence": 1,
+          "complete": true,
+          "ttl_seconds": 300,
+          "checkouts": [],
+          "repositories": []
+        },
+        "accepted": null,
+        "reason": "invalid_report"
+      }
+    ],
+    "age_seconds": 0,
+    "repositories": {
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a01": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null},
+      "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9a02": {"discovery": "UNKNOWN", "readiness": "UNKNOWN", "revision": null}
+    }
+  }
+]

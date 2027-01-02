@@ -351,10 +351,12 @@ Discovery alone never permits execution, and rediscovery never changes a denial.
 An undecided project appears in `availability` but not in `locations`.
 
 1. After each join, send `inventory_open` with `{}` on `daemon:<daemon_id>`. The
-   reply is `{"version": 1, "generation": "<uuid>", "sequence": 0}`. The server
+   reply is `{"version": 1, "versions": [1, 2], "generation": "<uuid>", "sequence": 0}`. The server
    issues the generation, and every snapshot from an earlier one becomes stale.
    This inventory generation is unrelated to the policy generation returned by
-   `project_locations`.
+   `project_locations`. `versions` lists the snapshot versions this server accepts.
+   Without it, send version 1. Version 2 adds
+   [declared repositories](placement-contract.md#repository-inventory).
 2. Send `checkout_inventory` with exactly these fields. Start at sequence 1 and
    increase it for every new observation, up to 2147483647.
 

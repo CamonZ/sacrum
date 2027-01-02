@@ -1,0 +1,320 @@
+[
+  {
+    "name": "version 0 report",
+    "report": {"version": 0, "daemon_version": "0.9.0"},
+    "age_seconds": 0,
+    "reason": null,
+    "entries": null
+  },
+  {
+    "name": "version 1 report without evidence",
+    "report": {"version": 1, "os": "linux", "capabilities": {"tools": {"git": true}}},
+    "age_seconds": 0,
+    "reason": null,
+    "entries": null
+  },
+  {
+    "name": "no observations",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {"version": 1, "ttl_seconds": 90, "entries": []}
+    },
+    "age_seconds": 0,
+    "reason": null,
+    "entries": []
+  },
+  {
+    "name": "denied Docker socket beside a working Podman",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {"kind": "tool", "name": "docker", "status": "ready", "version": "27.3.1", "project_id": null},
+          {"kind": "service", "name": "docker", "status": "unavailable", "version": null, "project_id": null},
+          {"kind": "service", "name": "podman", "status": "ready", "version": "5.2", "project_id": null}
+        ]
+      }
+    },
+    "age_seconds": 0,
+    "reason": null,
+    "entries": [
+      {"kind": "TOOL", "name": "docker", "status": "READY", "version": "27.3.1", "projectId": null},
+      {"kind": "SERVICE", "name": "docker", "status": "UNAVAILABLE", "version": null, "projectId": null},
+      {"kind": "SERVICE", "name": "podman", "status": "READY", "version": "5.2", "projectId": null}
+    ]
+  },
+  {
+    "name": "toolchain override inside one project",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {"kind": "tool", "name": "rust", "status": "ready", "version": "1.85.0", "project_id": null},
+          {
+            "kind": "tool",
+            "name": "rust",
+            "status": "ready",
+            "version": "1.79.0",
+            "project_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9b01"
+          }
+        ]
+      }
+    },
+    "age_seconds": 0,
+    "reason": null,
+    "entries": [
+      {"kind": "TOOL", "name": "rust", "status": "READY", "version": "1.85.0", "projectId": null},
+      {
+        "kind": "TOOL",
+        "name": "rust",
+        "status": "READY",
+        "version": "1.79.0",
+        "projectId": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9b01"
+      }
+    ]
+  },
+  {
+    "name": "timed out probe is unknown",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {"version": 1, "ttl_seconds": 90, "entries": [{"kind": "service", "name": "NATS", "status": "unknown"}]}
+    },
+    "age_seconds": 0,
+    "reason": null,
+    "entries": [{"kind": "SERVICE", "name": "nats", "status": "UNKNOWN", "version": null, "projectId": null}]
+  },
+  {
+    "name": "expired evidence is stale",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {
+        "version": 1,
+        "ttl_seconds": 60,
+        "entries": [{"kind": "service", "name": "postgresql", "status": "ready", "version": "16.4", "project_id": null}]
+      }
+    },
+    "age_seconds": 60,
+    "reason": null,
+    "entries": [{"kind": "SERVICE", "name": "postgresql", "status": "STALE", "version": "16.4", "projectId": null}]
+  },
+  {
+    "name": "project of another account",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {
+            "kind": "tool",
+            "name": "rust",
+            "status": "ready",
+            "version": null,
+            "project_id": "0f4dbf4e-6a5e-4a53-9d0c-0a4f1c7f9aff"
+          }
+        ]
+      }
+    },
+    "age_seconds": 0,
+    "reason": "unknown_project",
+    "entries": null
+  },
+  {
+    "name": "unsupported evidence version",
+    "report": {"version": 1, "evidence": {"version": 2, "ttl_seconds": 90, "entries": []}},
+    "age_seconds": 0,
+    "reason": "invalid_report",
+    "entries": null
+  },
+  {
+    "name": "missing expiry",
+    "report": {"version": 1, "evidence": {"version": 1, "entries": []}},
+    "age_seconds": 0,
+    "reason": "invalid_report",
+    "entries": null
+  },
+  {
+    "name": "expiry beyond five minutes",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {"version": 1, "ttl_seconds": 301, "entries": []}
+    },
+    "age_seconds": 0,
+    "reason": "invalid_report",
+    "entries": null
+  },
+  {
+    "name": "zero expiry",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {"version": 1, "ttl_seconds": 0, "entries": []}
+    },
+    "age_seconds": 0,
+    "reason": "invalid_report",
+    "entries": null
+  },
+  {
+    "name": "probe command",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {
+            "kind": "service",
+            "name": "nats",
+            "status": "ready",
+            "version": null,
+            "project_id": null,
+            "command": "nats rtt"
+          }
+        ]
+      }
+    },
+    "age_seconds": 0,
+    "reason": "invalid_report",
+    "entries": null
+  },
+  {
+    "name": "raw probe output",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {"version": 1, "ttl_seconds": 90, "entries": [], "output": "NATS_TOKEN=abc"}
+    },
+    "age_seconds": 0,
+    "reason": "invalid_report",
+    "entries": null
+  },
+  {
+    "name": "absolute path",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {
+            "kind": "tool",
+            "name": "/opt/homebrew/bin/forge",
+            "status": "ready",
+            "version": null,
+            "project_id": null
+          }
+        ]
+      }
+    },
+    "age_seconds": 0,
+    "reason": "invalid_report",
+    "entries": null
+  },
+  {
+    "name": "credential as a name",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {
+            "kind": "service",
+            "name": "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "status": "ready",
+            "version": null,
+            "project_id": null
+          }
+        ]
+      }
+    },
+    "age_seconds": 0,
+    "reason": "invalid_report",
+    "entries": null
+  },
+  {
+    "name": "version with other text",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {
+            "kind": "service",
+            "name": "postgresql",
+            "status": "ready",
+            "version": "16.4 password=x",
+            "project_id": null
+          }
+        ]
+      }
+    },
+    "age_seconds": 0,
+    "reason": "invalid_report",
+    "entries": null
+  },
+  {
+    "name": "status outside the contract",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [{"kind": "tool", "name": "git", "status": "installed", "version": null, "project_id": null}]
+      }
+    },
+    "age_seconds": 0,
+    "reason": "invalid_report",
+    "entries": null
+  },
+  {
+    "name": "conflicting observations",
+    "report": {
+      "version": 1,
+      "os": "linux",
+      "capabilities": {"tools": {"git": true}},
+      "evidence": {
+        "version": 1,
+        "ttl_seconds": 90,
+        "entries": [
+          {"kind": "tool", "name": "git", "status": "ready", "version": null, "project_id": null},
+          {"kind": "tool", "name": "GIT", "status": "unavailable", "version": null, "project_id": null}
+        ]
+      }
+    },
+    "age_seconds": 0,
+    "reason": "invalid_report",
+    "entries": null
+  }
+]

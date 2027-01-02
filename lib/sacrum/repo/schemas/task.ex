@@ -2,6 +2,7 @@ defmodule Sacrum.Repo.Schemas.Task do
   use Ecto.Schema
   import Ecto.Changeset
 
+  alias Sacrum.Repo.Schemas.PlacementPolicy
   alias Sacrum.Repo.Schemas.TaskDependency
   alias Sacrum.Repo.Schemas.TaskSection
   alias Sacrum.Repo.Schemas.TaskWorkspace
@@ -61,6 +62,7 @@ defmodule Sacrum.Repo.Schemas.Task do
     field :worktree, :string, virtual: true
     field :pinned_location_id, :binary_id
     field :placement_requirements, {:array, :string}, default: []
+    embeds_one :placement_additions, PlacementPolicy, on_replace: :delete
     field :workspace_daemon_id, :binary_id, read_after_writes: true
     embeds_one :workspace, TaskWorkspace, on_replace: :delete
     field :archived, :boolean, default: false

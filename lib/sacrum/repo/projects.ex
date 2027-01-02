@@ -26,6 +26,11 @@ defmodule Sacrum.Repo.Projects do
 
   use Sacrum.GenericRepo, schema: Sacrum.Repo.Schemas.Project
 
+  @spec owned_ids(String.t(), [Ecto.UUID.t()]) :: [Ecto.UUID.t()]
+  def owned_ids(user_id, ids) do
+    Repo.all(from p in Project, where: p.user_id == ^user_id and p.id in ^ids, select: p.id)
+  end
+
   @spec insert(User.t(), map()) :: {:ok, Project.t()} | {:error, Ecto.Changeset.t()}
   def insert(%User{id: user_id}, attrs), do: insert(user_id, attrs)
 
