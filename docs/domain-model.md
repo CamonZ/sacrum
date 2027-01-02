@@ -207,6 +207,15 @@ Queries and mutations are grouped by resource in `lib/sacrum_web/graphql/types/`
 | `updateProject` | `id!`, `name`, `description`, `slug`, `key_prefix` | `:project` |
 | `deleteProject` | `id!` | `:project` |
 
+**`placement_policy_types.ex`** — 5 mutations (via `Accounts.ProjectRepositories`, see [Placement Contract](placement-contract.md))
+| Mutation | Arguments | Returns |
+|----------|-----------|---------|
+| `createProjectRepository` | `project_id!`, `name!`, `origin!` | `:project_repository` |
+| `updateProjectRepository` | `id!`, `name`, `origin` | `:project_repository` |
+| `deleteProjectRepository` | `id!` | `:project_repository` |
+| `setProjectPlacementPolicy` | `project_id!`, `policy` (null clears) | `:project` |
+| `setTaskPlacementAdditions` | `task_id!`, `additions` (null clears) | `:task` |
+
 **`artifact_types.ex`** — 3 mutations (via `Accounts.Artifacts`)
 | Mutation | Arguments | Returns |
 |----------|-----------|---------|

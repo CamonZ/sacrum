@@ -79,11 +79,18 @@ reported amounts. A daemon that can attribute usage to Sacrum executions should
 therefore report memory and disk as if that usage were still available.
 Otherwise the usage counts twice and Sacrum admits less work than would fit.
 
+`evidence` is optional and versioned separately. It carries expiring tool and
+service observations, described in the
+[placement contract](placement-contract.md#capability-evidence). Unlike unknown
+top-level fields, an unknown field inside it rejects the message. Evidence does
+not affect `health` and is not part of `daemon_metrics`.
+
 The server rejects payloads over 32 KiB, payloads with more than 64 top-level
 keys, strings over 256 characters, and capability groups over 32 entries.
 Unknown top-level fields are ignored. Raw reports, credentials, token hashes,
-executable paths, diagnostics, project identifiers, resource budgets, active-work,
-slot, and queue counts are never persisted or projected.
+executable paths, diagnostics, resource budgets, active-work, slot, and queue
+counts are never persisted or projected. Project identifiers are accepted only
+inside `evidence`, for the daemon's own account.
 
 ## Live report and health
 

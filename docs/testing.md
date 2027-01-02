@@ -639,6 +639,25 @@ daemon channel with a real disconnect and reconnect.
 oracle never parses. Origin rules are pure string validation and have no formal
 model. Replay a property failure with the seed ExUnit prints.
 
+## Placement contract verification
+
+Repository observations follow the inventory rules above: they equal the newest
+accepted complete version 2 snapshot plus every later partial. Version 1
+snapshots never change them. A policy never references a repository that was
+deleted or belongs to another project.
+
+`formal/CheckoutInventory.tla` already covers the snapshot rule, because both
+versions advance one generation and sequence under the same row lock. Policies
+and version ranges are validated values without concurrent state, so they have
+no model.
+
+`placement_contract_test.exs` replays the fixtures shared with the clients over
+GraphQL and the daemon channel. `project_repositories_property_test.exs` compares
+delayed and repeated snapshots with an oracle that works from send order, and
+checks merging and version order. `project_repositories_concurrency_test.exs`
+races deletion against a policy that requires the repository. Replay a property
+failure with the printed `--seed`.
+
 ## Project location batch verification
 
 `Project.locations` returns exactly the caller's memberships of that project,

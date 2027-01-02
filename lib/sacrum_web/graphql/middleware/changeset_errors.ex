@@ -38,6 +38,13 @@ defmodule SacrumWeb.Graphql.Middleware.ChangesetErrors do
 
   defp flatten_messages(messages, path) when is_map(messages), do: flatten_errors(messages, path)
 
+  # A list embed yields one error map per element, empty for the valid ones.
+  defp flatten_messages([element | _] = elements, path) when is_map(element) do
+    elements
+    |> Enum.with_index()
+    |> Enum.flat_map(fn {errors, index} -> flatten_errors(errors, [index | path]) end)
+  end
+
   defp flatten_messages(messages, path) do
     Enum.map(messages, fn {message, code} ->
       field = path |> Enum.reverse() |> Enum.map_join(".", &to_string/1)

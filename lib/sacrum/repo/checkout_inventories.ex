@@ -7,13 +7,41 @@ defmodule Sacrum.Repo.CheckoutInventories do
   """
   import Ecto.Query
   alias Sacrum.Repo
-  alias Sacrum.Repo.Schemas.{CheckoutInventory, Daemon, Project, ProjectCheckout}
+
+  alias Sacrum.Repo.Schemas.{
+    CheckoutInventory,
+    Daemon,
+    Project,
+    ProjectCheckout,
+    ProjectRepository,
+    RepositoryCheckout
+  }
+
+  @typedoc "Declared repositories in a version 2 snapshot. Nil when the snapshot has none to cover."
+  @type repositories :: %{
+          ttl_seconds: pos_integer(),
+          entries: [
+            %{
+              id: binary(),
+              origin: String.t(),
+              ready: boolean() | nil,
+              revision: String.t() | nil
+            }
+          ]
+        }
 
   @type snapshot :: %{
           sequence: pos_integer(),
           complete: boolean(),
           associations: [binary()],
-          origins: [String.t()]
+          origins: [String.t()],
+          repositories: repositories() | nil
+        }
+
+  @type accepted :: %{
+          required(:sequence) => pos_integer(),
+          required(:project_ids) => [binary()],
+          optional(:repository_ids) => [binary()]
         }
 
   @spec open(Daemon.t()) :: {:ok, CheckoutInventory.t()} | {:error, Ecto.Changeset.t()}
@@ -28,15 +56,16 @@ defmodule Sacrum.Repo.CheckoutInventories do
   end
 
   @spec record(Daemon.t(), binary(), snapshot()) ::
-          {:ok, %{sequence: pos_integer(), project_ids: [binary()]}}
-          | {:error, :stale | {:unknown_projects, [binary()]}}
+          {:ok, accepted()}
+          | {:error,
+             :stale | {:unknown_projects, [binary()]} | {:unknown_repositories, [binary()]}}
   def record(daemon, generation, snapshot) do
     digest = digest(snapshot)
 
     Repo.transact(fn ->
       with %CheckoutInventory{} = inventory <- locked(daemon, generation),
            :ok <- advance(inventory, snapshot, digest) do
-        {:ok, %{sequence: snapshot.sequence, project_ids: discovered(inventory)}}
+        {:ok, accepted(inventory, snapshot)}
       else
         nil -> {:error, :stale}
         error -> error
@@ -47,8 +76,27 @@ defmodule Sacrum.Repo.CheckoutInventories do
   defp digest(snapshot) do
     :crypto.hash(
       :sha256,
-      Jason.encode!([snapshot.complete, snapshot.associations, snapshot.origins])
+      Jason.encode!([
+        snapshot.complete,
+        snapshot.associations,
+        snapshot.origins,
+        snapshot.repositories
+      ])
     )
+  end
+
+  defp accepted(inventory, %{repositories: nil} = snapshot),
+    do: %{sequence: snapshot.sequence, project_ids: discovered(inventory)}
+
+  defp accepted(inventory, snapshot) do
+    ids =
+      from c in repository_checkouts(inventory),
+        order_by: c.repository_id,
+        select: c.repository_id
+
+    inventory
+    |> accepted(%{snapshot | repositories: nil})
+    |> Map.put(:repository_ids, Repo.all(ids))
   end
 
   defp locked(daemon, generation) do
@@ -67,7 +115,8 @@ defmodule Sacrum.Repo.CheckoutInventories do
     do: {:error, :stale}
 
   defp advance(inventory, snapshot, digest) do
-    with {:ok, project_ids} <- resolve(inventory.user_id, snapshot) do
+    with {:ok, project_ids} <- resolve(inventory.user_id, snapshot),
+         :ok <- verify_repositories(inventory.user_id, snapshot.repositories) do
       now = DateTime.utc_now()
 
       upsert(inventory, project_ids, now)
@@ -77,7 +126,8 @@ defmodule Sacrum.Repo.CheckoutInventories do
         Ecto.Changeset.change(inventory,
           sequence: snapshot.sequence,
           digest: digest,
-          completed_at: if(snapshot.complete, do: now, else: inventory.completed_at)
+          completed_at: if(snapshot.complete, do: now, else: inventory.completed_at),
+          repositories_expire_at: record_repositories(inventory, snapshot, now)
         )
       )
 
@@ -101,6 +151,67 @@ defmodule Sacrum.Repo.CheckoutInventories do
       [] -> {:ok, project_ids}
       unknown -> {:error, {:unknown_projects, unknown}}
     end
+  end
+
+  defp verify_repositories(_, nil), do: :ok
+
+  # The share lock holds each declared origin until the observation commits.
+  defp verify_repositories(user_id, %{entries: entries}) do
+    declared =
+      Repo.all(
+        from r in ProjectRepository,
+          where: r.user_id == ^user_id and r.id in ^Enum.map(entries, & &1.id),
+          order_by: r.id,
+          select: {r.id, r.origin},
+          lock: "FOR SHARE"
+      )
+
+    case for(entry <- entries, {entry.id, entry.origin} not in declared, do: entry.id) do
+      [] -> :ok
+      unknown -> {:error, {:unknown_repositories, unknown}}
+    end
+  end
+
+  # Returns how long the location's list of repositories proves absence.
+  defp record_repositories(inventory, %{repositories: nil}, _),
+    do: inventory.repositories_expire_at
+
+  defp record_repositories(inventory, %{repositories: repositories} = snapshot, now) do
+    expires_at = DateTime.add(now, repositories.ttl_seconds)
+
+    rows =
+      for entry <- repositories.entries do
+        %{
+          user_id: inventory.user_id,
+          location_id: inventory.location_id,
+          repository_id: entry.id,
+          ready: entry.ready,
+          revision: entry.revision,
+          reported_at: now,
+          expires_at: expires_at
+        }
+      end
+
+    Repo.insert_all(RepositoryCheckout, rows,
+      on_conflict: {:replace, [:ready, :revision, :reported_at, :expires_at]},
+      conflict_target: [:repository_id, :location_id]
+    )
+
+    if snapshot.complete do
+      listed = Enum.map(rows, & &1.repository_id)
+
+      Repo.delete_all(
+        from c in repository_checkouts(inventory), where: c.repository_id not in ^listed
+      )
+
+      expires_at
+    else
+      inventory.repositories_expire_at
+    end
+  end
+
+  defp repository_checkouts(%{user_id: user_id, location_id: location_id}) do
+    from c in RepositoryCheckout, where: c.user_id == ^user_id and c.location_id == ^location_id
   end
 
   defp upsert(inventory, project_ids, now) do

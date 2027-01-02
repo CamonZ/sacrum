@@ -20,9 +20,9 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
   end
 
   enum :checkout_discovery do
-    value(:unknown, description: "No complete inventory has covered this location.")
-    value(:present, description: "An accepted inventory listed the project.")
-    value(:absent, description: "A complete inventory omitted the project.")
+    value(:unknown, description: "No current complete inventory covers this location.")
+    value(:present, description: "An accepted inventory listed it.")
+    value(:absent, description: "A complete inventory omitted it.")
   end
 
   enum :checkout_policy do
@@ -32,8 +32,8 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
   end
 
   enum :checkout_readiness do
-    value(:unknown, description: "No checkout report for the current policy generation.")
-    value(:stale, description: "The last checkout report is five minutes old or more.")
+    value(:unknown, description: "Nothing was reported, or the daemon could not decide.")
+    value(:stale, description: "The last report expired, five minutes after receipt at most.")
     value(:not_ready)
     value(:ready)
   end
@@ -70,6 +70,18 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
         end)
       end)
     end
+
+    @desc "Repositories the owner declared, ordered by name."
+    field :repositories, non_null(list_of(non_null(:project_repository))) do
+      resolve(fn project, _, %{context: %{current_user: user}} ->
+        batch({Accounts.ProjectRepositories, :by_project, user.id}, project.id, fn results ->
+          {:ok, Map.get(results, project.id, [])}
+        end)
+      end)
+    end
+
+    @desc "Default needs of every ticket. Recorded but not enforced by this server version."
+    field :placement_policy, :placement_policy
 
     @desc "Canonical Git remote (`host[:port]/path`) that checkout inventories match."
     field :origin, :string

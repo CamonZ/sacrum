@@ -36,10 +36,12 @@ defmodule Sacrum.Accounts.ProjectLocations do
 
   def report(_, _), do: {:error, :invalid_report}
 
-  defp valid_revision?(false, nil), do: true
+  @doc "Whether the revision is a full Git object ID, or absent from a checkout that is not ready."
+  @spec valid_revision?(boolean() | nil, term()) :: boolean()
+  def valid_revision?(ready, nil), do: ready != true
 
-  defp valid_revision?(_, revision) when is_binary(revision),
+  def valid_revision?(_, revision) when is_binary(revision),
     do: Regex.match?(~r/\A[0-9a-f]{40}(?:[0-9a-f]{24})?\z/, revision)
 
-  defp valid_revision?(_, _), do: false
+  def valid_revision?(_, _), do: false
 end

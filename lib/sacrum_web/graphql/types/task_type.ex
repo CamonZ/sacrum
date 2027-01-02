@@ -10,6 +10,7 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
 
   alias Sacrum.Accounts
   alias Sacrum.Orchestrator.TaskRegistry
+  alias Sacrum.Repo.Schemas.PlacementPolicy
   alias Sacrum.Repo.Schemas.Project
   alias Sacrum.Repo.Schemas.Task
   alias Sacrum.Repo.TaskDependencies
@@ -62,6 +63,20 @@ defmodule SacrumWeb.Graphql.Types.TaskType do
 
     field :pinned_location_id, :uuid4
     field :placement_requirements, list_of(non_null(:string))
+
+    @desc "What this ticket needs beyond its project's defaults."
+    field :placement_additions, :placement_policy
+
+    @desc "Project defaults combined with this ticket's additions. Null when neither is set."
+    field :effective_placement_policy, :placement_policy do
+      resolve(
+        dataloader(Accounts.Projects, :project,
+          callback: fn project, task, _args ->
+            {:ok, PlacementPolicy.merge(project.placement_policy, task.placement_additions)}
+          end
+        )
+      )
+    end
 
     field :workspace, :task_workspace do
       resolve(fn task, _args, _resolution ->

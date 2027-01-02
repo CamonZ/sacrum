@@ -1065,6 +1065,10 @@ closed. Use requirements such as `os:macos`, `tool:xcode`, `provider:openai`
 or `harness:codex`. Plain names also match. Xcode requires macOS or Darwin
 and a ready tool. A configured current-step provider is required automatically.
 
+Project-wide needs, version ranges, alternatives and required repositories are
+recorded separately and not yet enforced. See the
+[placement contract](placement-contract.md).
+
 ### Resource requests
 
 `placementRequirements` also accepts amounts to reserve while a step runs:

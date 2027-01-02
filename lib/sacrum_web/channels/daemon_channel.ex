@@ -18,8 +18,8 @@ defmodule SacrumWeb.DaemonChannel do
 
   use Phoenix.Channel
 
-  alias Sacrum.Accounts.{CheckoutInventories, ProjectLocations, WorkspaceReads}
-  alias Sacrum.DaemonHealth
+  alias Sacrum.Accounts.{CheckoutInventories, ProjectLocations, Projects, WorkspaceReads}
+  alias Sacrum.{CapabilityEvidence, DaemonHealth}
   alias Sacrum.Orchestrator.ExecutionPool
   alias Sacrum.Realtime.CommandBroadcaster
   alias Sacrum.Repo.Daemons, as: DaemonsRepo
@@ -74,15 +74,13 @@ defmodule SacrumWeb.DaemonChannel do
   def handle_in(event, payload, socket) when event in ["report", "heartbeat"] do
     case process_report(socket, event, payload) do
       {:ok, telemetry} ->
-        {:reply,
-         {:ok,
-          %{
-            accepted: true,
-            report_version: telemetry.report_version
-          }}, retry_deferred(socket)}
+        {:reply, {:ok, acknowledgement(telemetry, payload)}, retry_deferred(socket)}
 
       {:error, :invalid_report} ->
         {:reply, {:error, %{reason: "invalid_report"}}, socket}
+
+      {:error, {:unknown_projects, ids}} ->
+        {:reply, {:error, %{reason: "unknown_project", project_ids: ids}}, socket}
 
       {:error, :invalid_credentials} ->
         {:stop, :shutdown, socket}
@@ -259,7 +257,13 @@ defmodule SacrumWeb.DaemonChannel do
   defp reconcile("inventory_open", payload, daemon) when payload == %{} do
     case CheckoutInventories.open(daemon) do
       {:ok, inventory} ->
-        {:ok, %{version: 1, generation: inventory.generation, sequence: inventory.sequence}}
+        {:ok,
+         %{
+           version: 1,
+           versions: CheckoutInventories.versions(),
+           generation: inventory.generation,
+           sequence: inventory.sequence
+         }}
 
       {:error, :location_unbound} ->
         {:error, %{reason: "location_unbound"}}
@@ -276,6 +280,9 @@ defmodule SacrumWeb.DaemonChannel do
 
       {:error, {:unknown_projects, ids}} ->
         {:error, %{reason: "unknown_project", project_ids: ids}}
+
+      {:error, {:unknown_repositories, ids}} ->
+        {:error, %{reason: "unknown_repository", repository_ids: ids}}
 
       {:error, :stale} ->
         {:error, %{reason: "stale_report"}}
@@ -303,11 +310,29 @@ defmodule SacrumWeb.DaemonChannel do
     with :ok <- revalidate_report_session(socket),
          {:ok, report} <- DaemonReport.parse(payload),
          :ok <- report_identity_matches?(report, socket.assigns.daemon_id),
+         :ok <- owned_evidence(report, socket.assigns.user_id),
          {:ok, metrics} <- update_metrics(socket, event, report) do
       {:ok, metrics}
     else
       {:error, :invalid_report} -> {:error, :invalid_report}
       {:error, :invalid_credentials} -> {:error, :invalid_credentials}
+      {:error, {:unknown_projects, _}} = error -> error
+    end
+  end
+
+  # Acknowledges evidence by version, so a daemon can tell that an older server ignored it.
+  defp acknowledgement(telemetry, payload) do
+    reply = %{accepted: true, report_version: telemetry.report_version}
+
+    if payload["evidence"],
+      do: Map.put(reply, :evidence_version, CapabilityEvidence.version()),
+      else: reply
+  end
+
+  defp owned_evidence(report, user_id) do
+    case Projects.unknown_ids(user_id, CapabilityEvidence.project_ids(report.evidence)) do
+      [] -> :ok
+      ids -> {:error, {:unknown_projects, ids}}
     end
   end
 

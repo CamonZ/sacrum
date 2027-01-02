@@ -10,6 +10,10 @@ defmodule Sacrum.Tasks.Resources do
 
   @type amounts :: %{String.t() => non_neg_integer()}
 
+  @doc "Resources with a fixed name. Accelerators are named by kind."
+  @spec quantities() :: [String.t()]
+  def quantities, do: @quantities
+
   @doc """
   Separates resource requests such as `memory_mib:8192` or `accelerator:cuda:1`
   from capability requirements. Malformed and repeated requests are invalid.

@@ -3,6 +3,7 @@ defmodule SacrumWeb.Graphql.Types.DaemonTypes do
 
   use Absinthe.Schema.Notation
   alias Sacrum.Accounts.Daemons
+  alias Sacrum.CapabilityEvidence
   alias Sacrum.Repo.Schemas.Daemon
 
   object :daemon do
@@ -20,6 +21,14 @@ defmodule SacrumWeb.Graphql.Types.DaemonTypes do
     field :last_seen_at, :datetime
     field :report_version, :integer
     field :capabilities, :json
+
+    @desc "Tool and service observations. Null until this connection reports some."
+    field :capability_evidence, :capability_evidence do
+      resolve(fn daemon, _, _ ->
+        {:ok, CapabilityEvidence.at(daemon.evidence, DateTime.utc_now())}
+      end)
+    end
+
     field :connection_status, non_null(:string)
     field :health, non_null(:string)
     field :health_reason, :string

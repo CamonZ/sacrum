@@ -11,6 +11,7 @@ defmodule SacrumWeb.Graphql.Schema do
   # Import all type modules
   import_types(SacrumWeb.Graphql.Types.CustomScalars)
   import_types(SacrumWeb.Graphql.Types.ProjectType)
+  import_types(SacrumWeb.Graphql.Types.PlacementPolicyTypes)
   import_types(SacrumWeb.Graphql.Types.WorkflowType)
   import_types(SacrumWeb.Graphql.Types.WorkflowStepType)
   import_types(SacrumWeb.Graphql.Types.WorkflowBundleType)
@@ -47,6 +48,7 @@ defmodule SacrumWeb.Graphql.Schema do
     import_fields(:chat_catalog_mutations)
     import_fields(:review_thread_mutations)
     import_fields(:project_mutations)
+    import_fields(:placement_policy_mutations)
     import_fields(:artifact_mutations)
     import_fields(:workflow_mutations)
     import_fields(:workflow_step_mutations)

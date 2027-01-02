@@ -4,6 +4,7 @@ defmodule Sacrum.Repo.Schemas.CheckoutInventory do
 
   `completed_at` records the last complete snapshot and survives new
   generations. Until one is accepted, an unlisted project is unknown, not absent.
+  For repositories that proof of absence lasts until `repositories_expire_at`.
   """
   use Ecto.Schema
 
@@ -16,5 +17,6 @@ defmodule Sacrum.Repo.Schemas.CheckoutInventory do
     field :sequence, :integer, default: 0
     field :digest, :binary
     field :completed_at, :utc_datetime_usec
+    field :repositories_expire_at, :utc_datetime_usec
   end
 end

@@ -14,6 +14,11 @@ defmodule Sacrum.Accounts.Projects do
   alias Sacrum.Repo.Projects, as: ProjectsRepo
   alias Sacrum.Repo.Schemas.Project
 
+  @doc "Returns the IDs that are not projects of the user."
+  @spec unknown_ids(String.t(), [Ecto.UUID.t()]) :: [Ecto.UUID.t()]
+  def unknown_ids(_, []), do: []
+  def unknown_ids(user_id, ids), do: ids -- ProjectsRepo.owned_ids(user_id, ids)
+
   @doc """
   Insert a new project for a user.
 

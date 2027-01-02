@@ -2,6 +2,7 @@ defmodule Sacrum.Repo.Schemas.Project do
   use Ecto.Schema
   import Ecto.Changeset
 
+  alias Sacrum.Repo.Schemas.PlacementPolicy
   alias Sacrum.RepositoryOrigin
 
   @type t :: %__MODULE__{}
@@ -20,6 +21,7 @@ defmodule Sacrum.Repo.Schemas.Project do
     field :origin, :string
     field :require_capabilities, :boolean, default: false
     field :require_locations, :boolean, default: false
+    embeds_one :placement_policy, PlacementPolicy, on_replace: :delete
     # Prefix of human-readable task keys (`VTB-1`). Unset until the user chooses
     # one; setting it enables task numbering, after which it is immutable.
     field :key_prefix, :string
@@ -43,7 +45,7 @@ defmodule Sacrum.Repo.Schemas.Project do
     project
     |> cast(attrs, [:name, :slug, :description, :origin, :key_prefix])
     |> validate_required([:name])
-    |> canonicalize_origin()
+    |> RepositoryOrigin.canonicalize_change(:origin)
     |> maybe_generate_slug()
     |> validate_slug()
     |> validate_key_prefix()
@@ -69,7 +71,7 @@ defmodule Sacrum.Repo.Schemas.Project do
       :require_capabilities
     ])
     |> validate_required([:require_locations, :require_capabilities])
-    |> canonicalize_origin()
+    |> RepositoryOrigin.canonicalize_change(:origin)
     |> validate_slug_if_changed()
     |> validate_key_prefix()
     |> validate_key_prefix_unissued()
@@ -93,21 +95,6 @@ defmodule Sacrum.Repo.Schemas.Project do
     do: "#{prefix}-#{number}"
 
   def task_key(_prefix, _number), do: nil
-
-  # A rejected origin may embed credentials, so it is dropped from the changeset.
-  defp canonicalize_origin(%{changes: %{origin: origin}} = changeset) when is_binary(origin) do
-    case RepositoryOrigin.canonicalize(origin) do
-      {:ok, canonical} ->
-        put_change(changeset, :origin, canonical)
-
-      :error ->
-        changeset
-        |> delete_change(:origin)
-        |> add_error(:origin, "must be a Git remote URL without credentials")
-    end
-  end
-
-  defp canonicalize_origin(changeset), do: changeset
 
   defp validate_key_prefix(changeset) do
     changeset

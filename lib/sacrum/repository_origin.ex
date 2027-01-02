@@ -8,6 +8,8 @@ defmodule Sacrum.RepositoryOrigin do
   rejected because they can carry credentials.
   """
 
+  alias Ecto.Changeset
+
   @max_bytes 1024
   @default_ports %{"http" => 80, "https" => 443, "ssh" => 22, "git" => 9418}
 
@@ -23,6 +25,23 @@ defmodule Sacrum.RepositoryOrigin do
   end
 
   def canonicalize(_), do: :error
+
+  @doc "Canonicalizes a changed origin. A rejected one may embed credentials, so it is dropped."
+  @spec canonicalize_change(Changeset.t(), atom()) :: Changeset.t()
+  def canonicalize_change(changeset, field) do
+    with {:ok, origin} when is_binary(origin) <- Changeset.fetch_change(changeset, field),
+         {:canonical, {:ok, canonical}} <- {:canonical, canonicalize(origin)} do
+      Changeset.put_change(changeset, field, canonical)
+    else
+      {:canonical, :error} ->
+        changeset
+        |> Changeset.delete_change(field)
+        |> Changeset.add_error(field, "must be a Git remote URL without credentials")
+
+      _ ->
+        changeset
+    end
+  end
 
   defp parse(origin) do
     user = "[A-Za-z0-9._-]+"
