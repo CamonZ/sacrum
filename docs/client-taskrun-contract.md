@@ -1067,9 +1067,9 @@ closed. Use requirements such as `os:macos`, `tool:xcode`, `provider:openai`
 or `harness:codex`. Plain names also match. Xcode requires macOS or Darwin
 and a ready tool. A configured current-step provider is required automatically.
 
-Project-wide needs, version ranges, alternatives and required repositories are
-recorded separately and not yet enforced. See the
-[placement contract](placement-contract.md).
+Project-wide needs, version ranges, alternatives and required repositories come
+from the placement policy, which `requireCapabilities` enforces as well. See the
+[placement contract](placement-contract.md#how-a-policy-is-enforced).
 
 ### Resource requests
 
@@ -1088,8 +1088,8 @@ budget blocks new work but never revokes a held reservation. Dispatch checks
 again. If the reservations no longer fit, the run stays active without an
 execution and the recovery scan retries it. Once the execution is committed, a
 failed readiness check during delivery still fails the run, as for capabilities.
-The exception is `missing_execution_profile`, which keeps the execution `started`
-and sends it once the machine can launch it.
+The exceptions are `missing_execution_profile` and `placement_policy_unmet`, which
+keep the execution `started` and send it once the machine qualifies.
 
 Waiting requests are granted in order when they fit, so smaller requests can
 overtake a large one and there is no bound on its wait. Reservations live in
@@ -1111,7 +1111,7 @@ assigned workspace owner is the only row, and a pin excludes other locations. A
 location excluded by `requireLocations` alone is not listed. See
 `Project.availability` for those. Reasons are `daemon_unavailable`,
 `checkout_not_ready`, `location_offline`, `location_draining`,
-`missing_capability`, `missing_execution_profile`, `location_degraded`,
+`missing_capability`, `placement_policy_unmet`, `missing_execution_profile`, `location_degraded`,
 `location_saturated`,
 `resources_unknown` (no report in 90 seconds) and `insufficient_resources`.
 `unmet` names the requirements or resources involved. The query reserves nothing.
@@ -1138,6 +1138,7 @@ execution pool has no diagnosis.
       assignedDaemonId assignedLocationId
       expectedDaemonId expectedLocationId pinnedLocationId
       blockingSteps { taskId workflowName stepName harness provider model problem }
+      unmet
     }
   }
 }
@@ -1147,7 +1148,7 @@ execution pool has no diagnosis.
 | --- | --- | --- |
 | `DEPENDENCY` | `blocked` | When the blockers complete |
 | `OWNER_CONFLICT` | `child_daemon_conflict`, `pinned_location_conflict`, `workspace_locked`, `workspace_required`, `daemon_not_enrolled`, `daemon_not_found` | When an assignment, pin or enrollment changes, or on `runWorkflow` |
-| `MISSING_EVIDENCE` | `checkout_not_ready`, `resources_unknown`, `missing_capability`, `missing_execution_profile` | Every recovery scan |
+| `MISSING_EVIDENCE` | `checkout_not_ready`, `resources_unknown`, `missing_capability`, `placement_policy_unmet`, `missing_execution_profile` | Every recovery scan |
 | `HEALTH` | `daemon_unavailable`, `location_offline`, `location_draining`, `location_degraded` | Every recovery scan |
 | `CAPACITY` | `location_saturated`, `insufficient_resources` | Every recovery scan |
 | `INTERNAL` | Anything else | Every recovery scan |
@@ -1157,8 +1158,9 @@ display text. The assigned location comes from the task's workspace and the
 expected one from the run's tree. A null expected daemon means any eligible
 location will do, limited to the pin when there is one. `DEPENDENCY` names the
 incomplete direct blockers and leaves the locations null, because placement has
-not been checked. Use `placementDecisions` for the requirements behind a
-`MISSING_EVIDENCE` or `CAPACITY` code.
+not been checked. `unmet` lists what
+`placement_policy_unmet` found missing. For the other `MISSING_EVIDENCE` and
+`CAPACITY` codes, read `placementDecisions`.
 
 Repeating a check with the same result changes neither the run nor `recordedAt`
 and logs nothing. `runWorkflow` on the task checks an active run once more and

@@ -54,7 +54,7 @@ defmodule Sacrum.Repo.Schemas.PlacementPolicy do
       defaults
       | repository_ids: Enum.uniq(defaults.repository_ids ++ additions.repository_ids),
         requirements: Enum.uniq(defaults.requirements ++ additions.requirements),
-        resources: Map.merge(defaults.resources, additions.resources, fn _, a, b -> max(a, b) end)
+        resources: Resources.larger(defaults.resources, additions.resources)
     }
   end
 

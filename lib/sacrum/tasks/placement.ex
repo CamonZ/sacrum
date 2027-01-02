@@ -11,7 +11,7 @@ defmodule Sacrum.Tasks.Placement do
   alias Ecto.Multi
   alias Sacrum.DaemonConnectionRegistry
   alias Sacrum.Repo
-  alias Sacrum.Repo.ProjectLocations
+  alias Sacrum.Repo.{ProjectLocations, ProjectRepositories}
   alias Sacrum.Repo.Schemas.{Daemon, Project, StepExecution, Task, TaskRun, TaskWorkspace}
   alias Sacrum.Repo.Schemas.WorkflowStep
   alias Sacrum.TaskRuns.Status, as: TaskRunStatus
@@ -396,14 +396,14 @@ defmodule Sacrum.Tasks.Placement do
   @doc "Resource amounts to reserve with a slot. Empty unless the project checks capabilities."
   @spec reservation(Task.t()) :: Resources.amounts()
   def reservation(%Task{} = task) do
-    with {:ok, amounts, _} when amounts != %{} <- Resources.split(task.placement_requirements),
+    with {:ok, amounts, _} <- Resources.split(task.placement_requirements),
          true <-
            Repo.exists?(
              from p in Project,
                where: p.id == ^task.project_id and p.user_id == ^task.user_id,
                where: p.require_capabilities
            ) do
-      amounts
+      Resources.larger(amounts, ProjectRepositories.effective_policy(task).resources)
     else
       _ -> %{}
     end

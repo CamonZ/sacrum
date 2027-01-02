@@ -837,6 +837,9 @@ defmodule SacrumWeb.Graphql.Types.ExecutionTypes do
          "#{inspect(step.workflow_name)}: #{BlockingStep.requirement(step)} (#{step.problem})"}
     end
 
+    defp schedule_task_error(_, _, {:placement_policy_unmet, unmet}),
+      do: {:error, "No location meets the placement policy: #{Enum.join(unmet, ", ")}"}
+
     defp schedule_task_error(_operation, _task_id, :blocked),
       do: {:error, "Task has incomplete blockers"}
 

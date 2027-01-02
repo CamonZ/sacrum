@@ -36,6 +36,10 @@ defmodule Sacrum.Tasks.Resources do
     end
   end
 
+  @doc "Combines two requests into the larger amount of each resource."
+  @spec larger(amounts(), amounts()) :: amounts()
+  def larger(left, right), do: Map.merge(left, right, fn _, a, b -> max(a, b) end)
+
   @doc "Names the requested resources that do not fit beside the reserved amounts."
   @spec shortages(amounts(), amounts(), amounts()) :: [String.t()]
   def shortages(request, reserved, budget) do

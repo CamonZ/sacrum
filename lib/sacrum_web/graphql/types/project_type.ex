@@ -80,7 +80,7 @@ defmodule SacrumWeb.Graphql.Types.ProjectType do
       end)
     end
 
-    @desc "Default needs of every ticket. Recorded but not enforced by this server version."
+    @desc "Default needs of every ticket. Enforced while `requireCapabilities` is true."
     field :placement_policy, :placement_policy
 
     @desc "Canonical Git remote (`host[:port]/path`) that checkout inventories match."
