@@ -28,8 +28,12 @@ defmodule Sacrum.Orchestrator.TaskRuns.AdmissionTest do
     Map.merge(ctx, %{mac: enroll(user), omarchy: enroll(user)})
   end
 
-  describe "a Mac epic with a ticket on Omarchy" do
+  describe "a Mac epic with a ticket on Omarchy and root affinity" do
     setup ctx do
+      previous = Application.fetch_env!(:sacrum, :distributed_tickets)
+      on_exit(fn -> Application.put_env(:sacrum, :distributed_tickets, previous) end)
+      Application.put_env(:sacrum, :distributed_tickets, false)
+
       epic = task(ctx, %{level: "epic", workspace: %{daemon_id: ctx.mac.id}}, ctx.waiting)
       ticket = task(ctx, %{parent_id: epic.id, workspace: %{daemon_id: ctx.omarchy.id}})
       successor = task(ctx, %{parent_id: epic.id, depends_on_ids: [ticket.id]})

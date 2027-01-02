@@ -72,10 +72,7 @@ defmodule Sacrum.Orchestrator.TaskRunPlacementTest do
         workspace: %{daemon_id: ctx.other_daemon.id, worktree_path: "/tmp/other"}
       })
 
-    {:ok, root_run} =
-      Accounts.TaskRuns.insert(ctx.user.id, ctx.project.id, ctx.root_task.id, %{
-        status: :executing
-      })
+    root_run = root_affinity_run(ctx, %{status: :executing})
 
     {:ok, child_run} =
       Accounts.TaskRuns.insert(ctx.user.id, ctx.project.id, child.id, %{
@@ -112,7 +109,7 @@ defmodule Sacrum.Orchestrator.TaskRunPlacementTest do
              })
   end
 
-  property "admission and cancellation agree with walking parent links", ctx do
+  property "root affinity admission and cancellation agree with walking parent links", ctx do
     check all(
             intermediate_owners <-
               list_of(member_of([:same, :other, :none]), min_length: 1, max_length: 4),
@@ -120,11 +117,7 @@ defmodule Sacrum.Orchestrator.TaskRunPlacementTest do
             limit <- member_of([nil, 1, 4]),
             max_runs: 20
           ) do
-      {:ok, root} =
-        Accounts.TaskRuns.insert(ctx.user.id, ctx.project.id, ctx.root_task.id, %{
-          status: :completed,
-          max_concurrency: limit
-        })
+      root = root_affinity_run(ctx, %{status: :completed, max_concurrency: limit})
 
       owners = %{same: ctx.root_daemon.id, other: ctx.other_daemon.id, none: nil}
       tree = %{root.id => {root, ctx.root_task}}
@@ -184,6 +177,11 @@ defmodule Sacrum.Orchestrator.TaskRunPlacementTest do
           assert result == {:error, {:child_daemon_conflict, child_daemon, daemon_id}}
       end
     end
+  end
+
+  defp root_affinity_run(ctx, attrs) do
+    {:ok, run} = Accounts.TaskRuns.insert(ctx.user.id, ctx.project.id, ctx.root_task.id, attrs)
+    Repo.update!(Ecto.Changeset.change(run, distributed_tickets: false))
   end
 
   defp walk_to_root(tree, id) do

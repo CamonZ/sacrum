@@ -1248,7 +1248,9 @@ root even when `parent_task_run_id` points to an intermediate run; there is no
 separate per-parent budget.
 
 The in-memory execution pool admits work only when the selected daemon and root
-scope have capacity. It pins the root task-run tree and all child runs to that
+scope have capacity. Tickets directly under an epic choose their own daemon and
+their descendants follow them, all within the one root scope. A tree created with
+[root affinity](client-taskrun-contract.md#distributed-tickets) is pinned to one
 daemon while the coordinator is alive. There is no implicit fleet-wide limiter.
 A missing or `NULL` root limit leaves only daemon admission in force. The root
 limit is selected at root-run creation and is immutable for the active run;
